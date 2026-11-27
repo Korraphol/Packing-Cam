@@ -70,20 +70,20 @@ jobs:
             throw "No Windows installer bundles (.exe or .msi) were found."
           }
 
-          $notes = @"
-## Packing Cam $env:TAG_NAME (Windows 64-bit)
-
-ตัวติดตั้งสำหรับ **Windows 10 / Windows 11 (64-bit x86_64)** (Rust + Tauri v2 + Windows Media Foundation — ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม)
-
-### ไฟล์สำหรับดาวน์โหลด
-- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที)
-- **`.msi` (WiX Installer):** เหมาะสำหรับองค์กร / IT deploy
-
-### วิธีใช้งานเบื้องต้น
-1. ดาวน์โหลดไฟล์ `Packing Cam_*_x64-setup.exe` ไปติดตั้งบน Windows 10/11 64-bit
-2. หาก Windows SmartScreen แจ้งเตือน (เนื่องจากยังไม่ได้ลงนาม Code Signing Certificate) ให้กด **More info → Run anyway**
-3. เปิดโปรแกรม → ไปที่แท็บ **ตั้งค่า** เพื่อเลือกกล้อง, ความละเอียด, ชื่อสถานี และลิงก์เว็บงาน (ถ้ามี)
-"@
+          $notes = @(
+            "## Packing Cam $env:TAG_NAME (Windows 64-bit)"
+            ''
+            'ตัวติดตั้งสำหรับ **Windows 10 / Windows 11 (64-bit x86_64)** (Rust + Tauri v2 + Windows Media Foundation — ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม)'
+            ''
+            '### ไฟล์สำหรับดาวน์โหลด'
+            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที)'
+            '- **`.msi` (WiX Installer):** เหมาะสำหรับองค์กร / IT deploy'
+            ''
+            '### วิธีใช้งานเบื้องต้น'
+            '1. ดาวน์โหลดไฟล์ `Packing Cam_*_x64-setup.exe` ไปติดตั้งบน Windows 10/11 64-bit'
+            '2. หาก Windows SmartScreen แจ้งเตือน (เนื่องจากยังไม่ได้ลงนาม Code Signing Certificate) ให้กด **More info -> Run anyway**'
+            '3. เปิดโปรแกรม -> ไปที่แท็บ **ตั้งค่า** เพื่อเลือกกล้อง, ความละเอียด, ชื่อสถานี และลิงก์เว็บงาน (ถ้ามี)'
+          ) -join "`n"
 
           gh release view "$env:TAG_NAME" 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
