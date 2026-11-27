@@ -351,3 +351,8 @@
 ## [2026-11-28] Antigravity | release v1.0.5 — อัปเวอร์ชันและออก tag v1.0.5
 
 - อัปเวอร์ชันเป็น `1.0.5` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, และ `README.md` เพื่อปล่อยเวอร์ชันที่รวมการแก้ไขความปลอดภัยและเสถียรภาพรอบ 2+3 (`docs/08-security-review.md`)
+
+## [2026-11-28] Antigravity | fix(ci) upload-artifact SHA & audit-check inputs — re-trigger v1.0.5
+
+- แก้ SHA ของ `actions/upload-artifact` ใน job `build-windows` ของ `.github/workflows/build-windows.yml` เป็น `ea165f8d65b6e75b540449e92b4886f43607fa02` และปรับ input ของ `rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998` ให้ตรงสเปก (`working-directory: src-tauri` + `ignore`)
+- re-tag `v1.0.5` และ push ใหม่
