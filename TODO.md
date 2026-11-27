@@ -38,6 +38,16 @@
 - [x] L1/L5 ตรวจความยาว/control chars ของ `order` และขอบเขต `width`/`height`/`fps` ใน `commands.rs` + จำกัดความลึกและไม่ตาม symlink ใน `cleanup_orphan_temps`
 - [x] I3 แก้ปัญหา EFLOW ในโหมด Desktop ด้วยการลบ `EFLOW_PROXY_PORT` และเพิ่มคำสั่ง `open_work_window` (unprivileged native HTTPS WebView)
 
+## Security — รีวิวรอบ 2 (2026-11-27)
+
+- [ ] S1 จำกัด main window navigation เฉพาะ app origin (M1)
+- [ ] S2 แยก build/sign job ไม่ให้ build script เห็น PFX/password (M3)
+- [ ] S3 canonicalize + ตรวจ symlink/containment ใน media server และ Explorer (M4)
+- [ ] S4 allowlist โดเมน work-site + CSP `frame-src` (M2)
+- [ ] S5 ตรวจ SHA-256 ตอนเล่น/ดาวน์โหลด (L1)
+- [ ] S6 validate `db_file` + temp cleanup เฉพาะไฟล์ของแอป (L2/L3)
+- [ ] S7 เพิ่ม `cargo audit` และทดสอบ Windows จริง
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย

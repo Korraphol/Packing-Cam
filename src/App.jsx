@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import BrowserPanel from './components/BrowserPanel.jsx'
 import CameraPreview from './components/CameraPreview.jsx'
+import LicenseModal from './components/LicenseModal.jsx'
 import WorkSiteSettings from './components/WorkSiteSettings.jsx'
 import {
   getRuntimeInfo,
@@ -97,6 +98,7 @@ export default function App() {
   const [runtimeInfo, setRuntimeInfo] = useState(null)
   const [videoDirInput, setVideoDirInput] = useState('')
   const [videoDirMessage, setVideoDirMessage] = useState('')
+  const [licenseOpen, setLicenseOpen] = useState(false)
   const [initialSettings] = useState(() => loadSettings())
   const [ready, setReady] = useState(false)
   const [error, setError] = useState('')
@@ -705,8 +707,19 @@ export default function App() {
 
       <footer className="app-footer">
         <span>© 2026 Korraphol Dararattanasilp</span>
-        <span>Packing Cam v1.0.3 · Desktop Edition · All rights reserved</span>
+        <div className="footer-actions">
+          <span>Packing Cam v1.0.4 · Desktop Edition · All rights reserved</span>
+          <button
+            type="button"
+            className="footer-license-btn"
+            onClick={() => setLicenseOpen(true)}
+          >
+            ข้อตกลงการใช้งาน (License)
+          </button>
+        </div>
       </footer>
+
+      <LicenseModal open={licenseOpen} onClose={() => setLicenseOpen(false)} />
     </main>
   )
 }

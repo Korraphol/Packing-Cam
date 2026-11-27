@@ -63,6 +63,15 @@
 - `node --check server/eflow-proxy.js` — ผ่าน
 - `npm test` — 9 passed, 0 failed
 
+## [2026-11-27] Hermes | security review round 2
+
+- รีวิว v1.0.3 หลังตัด web stack/EFLOW proxy ออก
+- ไม่พบ Critical/High ใหม่; พบ Medium 4 และ Low 4
+- รายงานที่ `docs/07-security-review.md`
+- ตรวจ `npm ci` / `npm test` — 5 passed / `npm run build` ผ่าน / `npm audit` 0
+- ยังไม่ได้รัน `cargo test`/`cargo audit` เพราะเครื่องนี้ไม่มี cargo
+- ข้อเสนอหลัก: จำกัด main navigation, แยก signing job, canonicalize media/Explorer, allowlist work-site, ตรวจ SHA, validate `db_file`
+
 ## [2026-11-27] Hermes | order-based video filenames
 
 - เปลี่ยนชื่อไฟล์วิดีโอจาก `order-stamp-random` เป็น `order-YYYYMMDD-HHMMSS-mmm`
@@ -286,3 +295,19 @@
 
 - แก้ unit test `validate_video_dir_rejects_unsafe_paths` ใน `src-tauri/src/config.rs` ให้แยกกรณีทดสอบตาม OS (`#[cfg(target_os = "windows")]` ใช้ `C:\...` / `D:\PackingCam\videos` เนื่องจาก `/tmp/...` ไม่ถือเป็น absolute path บน Windows)
 - re-tag `v1.0.3` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่
+
+## [2026-11-27] Antigravity | อัปเดต License และหน้าต่างข้อตกลงการใช้งาน — ผ่าน
+
+- ปรับแก้ `LICENSE` เป็นข้อตกลงอนุญาตให้ใช้สิทธิซอฟต์แวร์แบบสองภาษา (ไทย + อังกฤษ) ระบุผู้พัฒนา **Korraphol Dararattanasilp**, พัฒนาด้วยทรัพยากรส่วนตัวทั้งหมด, ใช้งานฟรีเฉพาะองค์กรที่สังกัดในขณะนั้น, สิ้นสุดสิทธิ์เมื่อพ้นสภาพการสังกัดพร้อมระยะเวลาผ่อนผัน 30 วัน, คงกรรมสิทธิ์ไฟล์วิดีโอ/SQLite เป็นขององค์กร, ข้อกำหนด AS-IS และกฎหมายไทย
+- สร้าง `src-tauri/LICENSE.rtf` (pure 7-bit ASCII RTF แปลงจาก `LICENSE` ด้วย `\uN?`) และตั้งค่า `bundle.publisher`, `bundle.copyright`, `bundle.license`, `bundle.licenseFile: "LICENSE.rtf"` ใน `src-tauri/tauri.conf.json` เพื่อให้ตัวติดตั้ง NSIS (`.exe`) และ WiX (`.msi`) แสดงหน้ายอมรับข้อตกลง
+- เพิ่ม `src/components/LicenseModal.jsx` (ดึงข้อความจาก `LICENSE?raw`) พร้อมปุ่มเปิดอ่านจาก footer ใน `src/App.jsx` และสไตล์ใน `src/styles.css`
+- เพิ่มสรุปหัวข้อ License ใน `README.md`
+- ผลการตรวจสอบ:
+  - `npm test` — 5 passed, 0 failed (`src/lib/tauri.test.js`, `src/lib/workUrl.test.js`)
+  - `npm run build` — passed (39 modules transformed, `dist/` built in 301ms)
+  - ตรวจสอบ JSON `src-tauri/tauri.conf.json` และความถูกต้องของ `src-tauri/LICENSE.rtf` (23,765 bytes, pure ASCII, balanced braces) — passed
+  - หมายเหตุ: ไม่ได้แก้ไขโค้ด Rust ใน `src-tauri/src/` และไม่ได้รัน `cargo test` ในรอบนี้
+
+## [2026-11-27] Antigravity | release v1.0.4 — อัปเวอร์ชันและออก tag v1.0.4
+
+- อัปเวอร์ชันเป็น `1.0.4` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, และ `README.md` เพื่อปล่อยเวอร์ชันที่รวมข้อตกลง License ใหม่และหน้าต่าง `LicenseModal` พร้อมทั้งเอกสารรีวิวรอบ 2 (`docs/07-security-review.md`)
