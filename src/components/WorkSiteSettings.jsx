@@ -1,41 +1,53 @@
 import { useEffect, useState } from 'react'
-import { normalizeUrl } from '../lib/workUrl.js'
+import { isAllowedWorkHost, normalizeUrl } from '../lib/workUrl.js'
 
-export default function WorkSiteSettings({ url, onSave }) {
+export default function WorkSiteSettings({ url, allowedHosts = [], onSave }) {
   const [input, setInput] = useState(url || '')
   const [message, setMessage] = useState('')
   const [isError, setIsError] = useState(false)
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     setInput(url || '')
   }, [url])
 
-  function submit(event) {
+  async function submit(event) {
     event.preventDefault()
     const raw = input.trim()
     if (!raw) {
-      onSave('')
-      setIsError(false)
-      setMessage('ล้างลิงก์แล้ว')
+      await handlePersist('')
       return
     }
     const normalized = normalizeUrl(raw)
     if (!normalized) {
       setIsError(true)
-      setMessage('URL ไม่ถูกต้อง หรือไม่ได้ใช้ https://')
+      setMessage('URL ไม่ถูกต้อง (ต้องเป็น https:// และห้ามใช้ userinfo หรือ IP/localhost)')
       return
     }
-    onSave(normalized)
-    setInput(normalized)
-    setIsError(false)
-    setMessage('บันทึกลิงก์แล้ว — จะโหลดให้อัตโนมัติครั้งถัดไป')
+    if (allowedHosts.length && !isAllowedWorkHost(normalized, allowedHosts)) {
+      setIsError(true)
+      setMessage(`โดเมนไม่อยู่ในรายการที่อนุญาต (${allowedHosts.join(', ')})`)
+      return
+    }
+    await handlePersist(normalized)
   }
 
-  function clear() {
-    setInput('')
-    onSave('')
+  async function handlePersist(nextUrl) {
+    setSaving(true)
+    setMessage('')
     setIsError(false)
-    setMessage('ล้างลิงก์แล้ว')
+    try {
+      const saved = await onSave(nextUrl)
+      setInput(saved || '')
+      setMessage(
+        saved ? 'บันทึกลิงก์ลง config.json แล้ว' : 'ล้างลิงก์เว็บงานแล้ว',
+      )
+    } catch (err) {
+      setIsError(true)
+      setMessage(err.message)
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -47,9 +59,10 @@ export default function WorkSiteSettings({ url, onSave }) {
 
       <form className="work-site-form" onSubmit={submit}>
         <label>
-          URL ของระบบงาน (HTTPS เท่านั้น)
+          URL ของระบบงาน (HTTPS ตาม Allowlist)
           <input
             value={input}
+            disabled={saving}
             onChange={(event) => {
               setInput(event.target.value)
               setMessage('')
@@ -61,11 +74,16 @@ export default function WorkSiteSettings({ url, onSave }) {
           />
         </label>
         <div className="work-site-actions">
-          <button className="primary small" type="submit">
+          <button className="primary small" type="submit" disabled={saving}>
             บันทึก
           </button>
           {url && (
-            <button className="secondary small" type="button" onClick={clear}>
+            <button
+              className="secondary small"
+              type="button"
+              disabled={saving}
+              onClick={() => handlePersist('')}
+            >
               ล้าง
             </button>
           )}
@@ -73,7 +91,7 @@ export default function WorkSiteSettings({ url, onSave }) {
       </form>
 
       <p className="work-site-hint">
-        ใส่ครั้งเดียว จะถูกจำไว้ในเครื่องนี้และเปิดด้วย https:// เพื่อความปลอดภัย
+        โดเมนที่อนุญาต: <code>{allowedHosts.length ? allowedHosts.join(', ') : 'cloudapp.eflowsys.com'}</code>
       </p>
       {message && (
         <p className={isError ? 'result result-error' : 'work-site-ok'}>{message}</p>

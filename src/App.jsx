@@ -1,9 +1,11 @@
+import { listen } from '@tauri-apps/api/event'
 import { useEffect, useRef, useState } from 'react'
 import BrowserPanel from './components/BrowserPanel.jsx'
 import CameraPreview from './components/CameraPreview.jsx'
 import LicenseModal from './components/LicenseModal.jsx'
 import WorkSiteSettings from './components/WorkSiteSettings.jsx'
 import {
+  exportVideoAs,
   getRuntimeInfo,
   listNativeCameras,
   listVideos,
@@ -11,16 +13,20 @@ import {
   openVideoInExplorer,
   pickNativeVideoDir,
   setVideoDir,
+  setWorkUrl as persistWorkUrl,
   startNativeCamera,
   startNativeRecording,
   stopNativeCamera,
   stopNativeRecording,
   togglePinVideo,
+  verifyVideoIntegrity,
 } from './lib/api.js'
-import { loadWorkUrl, normalizeUrl, saveWorkUrl } from './lib/workUrl.js'
+import { isTauriRuntime } from './lib/tauri.js'
+import { EFLOW_HOST, loadWorkUrl, saveWorkUrl } from './lib/workUrl.js'
 
 const SETTINGS_STORAGE_KEY = 'packing-cam.settings'
-const CAMERA_STOP_COOLDOWN_MS = 2500
+const HISTORY_PAGE_SIZE = 30
+const LOW_DISK_WARNING_BYTES = 2 * 1024 * 1024 * 1024
 
 const RESOLUTIONS = [
   { id: '720p', label: '720p', width: 1280, height: 720 },
@@ -98,6 +104,7 @@ export default function App() {
   const [runtimeInfo, setRuntimeInfo] = useState(null)
   const [videoDirInput, setVideoDirInput] = useState('')
   const [videoDirMessage, setVideoDirMessage] = useState('')
+  const [videoDirError, setVideoDirError] = useState(false)
   const [licenseOpen, setLicenseOpen] = useState(false)
   const [initialSettings] = useState(() => loadSettings())
   const [ready, setReady] = useState(false)
@@ -108,6 +115,9 @@ export default function App() {
   const [activeOrder, setActiveOrder] = useState('')
   const [elapsed, setElapsed] = useState(0)
   const [lastVideo, setLastVideo] = useState(null)
+  const [verifyResult, setVerifyResult] = useState(null)
+  const [verifying, setVerifying] = useState(false)
+  const [exportMessage, setExportMessage] = useState('')
   const [devices, setDevices] = useState([])
   const [deviceId, setDeviceId] = useState(initialSettings.deviceId)
   const [restartToken, setRestartToken] = useState(0)
@@ -121,6 +131,7 @@ export default function App() {
   const [actualVideo, setActualVideo] = useState(null)
   const [search, setSearch] = useState('')
   const [history, setHistory] = useState([])
+  const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
 
@@ -133,6 +144,24 @@ export default function App() {
       const info = await getRuntimeInfo()
       setRuntimeInfo(info)
       setVideoDirInput(info.videoDir || '')
+      if (info.workUrl) {
+        setWorkUrl(info.workUrl)
+        saveWorkUrl(info.workUrl)
+      } else {
+        const legacyLocal = loadWorkUrl()
+        if (legacyLocal) {
+          try {
+            const migrated = await persistWorkUrl(legacyLocal)
+            setRuntimeInfo(migrated)
+            setWorkUrl(migrated.workUrl || '')
+            saveWorkUrl(migrated.workUrl || '')
+          } catch {
+            // Invalid or non-allowlisted legacy URL; keep cleared.
+            setWorkUrl('')
+            saveWorkUrl('')
+          }
+        }
+      }
     } catch {
       // Runtime info will be retried when needed.
     }
@@ -140,6 +169,30 @@ export default function App() {
 
   useEffect(() => {
     void refreshRuntimeInfo()
+  }, [])
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return undefined
+    let unlisten = null
+    let cancelled = false
+
+    listen('recording-close-blocked', () => {
+      setError('กรุณาจบคลิปที่กำลังอัดอยู่ก่อนปิดโปรแกรม เพื่อป้องกันไฟล์เสียหาย')
+      setActiveTab('capture')
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+      if (unlisten) unlisten()
+    }
   }, [])
 
   useEffect(() => {
@@ -198,12 +251,14 @@ export default function App() {
     return () => clearInterval(timer)
   }, [recording])
 
-  async function refreshHistory(query = '') {
+  async function refreshHistory(query = '', offset = 0, append = false) {
     setHistoryLoading(true)
     setHistoryError('')
     try {
-      const data = await listVideos(query, 30)
-      setHistory(data.items ?? [])
+      const data = await listVideos(query, HISTORY_PAGE_SIZE, offset)
+      const items = data.items ?? []
+      setHistory((prev) => (append ? [...prev, ...items] : items))
+      setHistoryHasMore(items.length === HISTORY_PAGE_SIZE)
     } catch (err) {
       setHistoryError(err.message)
     } finally {
@@ -212,34 +267,28 @@ export default function App() {
   }
 
   useEffect(() => {
-    void refreshHistory('')
+    void refreshHistory('', 0, false)
   }, [])
 
-  async function handleScan(rawValue, { source = 'manual' } = {}) {
+  function selectVideo(video) {
+    setLastVideo(video)
+    setVerifyResult(null)
+    setExportMessage('')
+  }
+
+  async function handleScan(rawValue) {
     const code = String(rawValue ?? '').trim()
     if (!code || processingRef.current) return
 
     if (recordingRef.current) {
-      if (source === 'camera') {
-        if (Date.now() - startedAtRef.current < CAMERA_STOP_COOLDOWN_MS) {
-          return
-        }
-        if (code !== activeOrderRef.current) {
-          setScanNotice(
-            `พบโค้ด ${code} (กำลังอัด ${activeOrderRef.current} — สแกนรหัสเดิมเพื่อจบคลิป)`,
-          )
-          return
-        }
-      }
-
       setScanNotice('')
       processingRef.current = true
       setSaving(true)
 
       try {
         const data = await stopNativeRecording()
-        setLastVideo(data)
-        await refreshHistory(search)
+        selectVideo(data)
+        await refreshHistory(search, 0, false)
         await refreshRuntimeInfo()
       } catch (err) {
         setError(err.message)
@@ -290,10 +339,21 @@ export default function App() {
         ? 'กำลังบันทึกไฟล์...'
         : 'กล้องพร้อม'
 
-  function handleWorkUrl(value) {
-    const next = normalizeUrl(value)
-    setWorkUrl(next)
-    saveWorkUrl(next)
+  const allowedWorkHosts = runtimeInfo?.allowedWorkHosts?.length
+    ? runtimeInfo.allowedWorkHosts
+    : [EFLOW_HOST]
+
+  const isLowDisk =
+    typeof runtimeInfo?.diskFreeBytes === 'number' &&
+    runtimeInfo.diskFreeBytes < LOW_DISK_WARNING_BYTES
+
+  async function handleSaveWorkUrl(value) {
+    const next = await persistWorkUrl(value)
+    setRuntimeInfo(next)
+    const saved = next.workUrl || ''
+    setWorkUrl(saved)
+    saveWorkUrl(saved)
+    return saved
   }
 
   return (
@@ -308,7 +368,7 @@ export default function App() {
 
       <section className="layout">
         <div className="main-column">
-          <BrowserPanel url={workUrl} />
+          <BrowserPanel url={workUrl} allowedHosts={allowedWorkHosts} />
         </div>
 
         <div className="side-column">
@@ -335,6 +395,13 @@ export default function App() {
               <span className={`status ${ready ? 'status-ok' : ''}`}>{statusText}</span>
             </div>
 
+            {isLowDisk && (
+              <p className="disk-warning">
+                พื้นที่ดิสก์คงเหลือต่ำ ({formatFreeSpace(runtimeInfo.diskFreeBytes)}) —
+                กรุณาเคลียร์พื้นที่ก่อนอัดคลิปเพิ่ม
+              </p>
+            )}
+
             <CameraPreview previewUrl={runtimeInfo?.previewUrl || ''} ready={ready} error={error} />
 
             {activeTab === 'settings' && (
@@ -348,14 +415,18 @@ export default function App() {
                       type="button"
                       className="danger small"
                       disabled={saving}
-                      onClick={() => handleScanRef.current?.(activeOrder, { source: 'manual' })}
+                      onClick={() => handleScanRef.current?.(activeOrder)}
                     >
                       จบคลิป
                     </button>
                   </div>
                 )}
 
-                <WorkSiteSettings url={workUrl} onSave={handleWorkUrl} />
+                <WorkSiteSettings
+                  url={workUrl}
+                  allowedHosts={allowedWorkHosts}
+                  onSave={handleSaveWorkUrl}
+                />
 
                 <div className="camera-toolbar">
                   <label>
@@ -453,13 +524,15 @@ export default function App() {
                     onSubmit={async (event) => {
                       event.preventDefault()
                       setVideoDirMessage('')
+                      setVideoDirError(false)
                       try {
                         const next = await setVideoDir(videoDirInput)
                         setRuntimeInfo(next)
                         setVideoDirInput(next.videoDir || '')
                         setVideoDirMessage('บันทึกโฟลเดอร์เก็บวิดีโอแล้ว')
-                        await refreshHistory(search)
+                        await refreshHistory(search, 0, false)
                       } catch (err) {
+                        setVideoDirError(true)
                         setVideoDirMessage(err.message)
                       }
                     }}
@@ -472,6 +545,7 @@ export default function App() {
                         onChange={(event) => {
                           setVideoDirInput(event.target.value)
                           setVideoDirMessage('')
+                          setVideoDirError(false)
                         }}
                         placeholder="D:\PackingCam\videos"
                       />
@@ -483,6 +557,7 @@ export default function App() {
                         disabled={recording || saving}
                         onClick={async () => {
                           setVideoDirMessage('')
+                          setVideoDirError(false)
                           try {
                             const picked = await pickNativeVideoDir()
                             if (!picked) return
@@ -491,8 +566,9 @@ export default function App() {
                             setRuntimeInfo(next)
                             setVideoDirInput(next.videoDir || '')
                             setVideoDirMessage('เปลี่ยนโฟลเดอร์เก็บวิดีโอแล้ว')
-                            await refreshHistory(search)
+                            await refreshHistory(search, 0, false)
                           } catch (err) {
+                            setVideoDirError(true)
                             setVideoDirMessage(err.message)
                           }
                         }}
@@ -510,14 +586,21 @@ export default function App() {
                         className="secondary small"
                         type="button"
                         onClick={() => {
-                          void openNativeVideoDir().catch((err) => setVideoDirMessage(err.message))
+                          void openNativeVideoDir().catch((err) => {
+                            setVideoDirError(true)
+                            setVideoDirMessage(err.message)
+                          })
                         }}
                       >
                         เปิดโฟลเดอร์
                       </button>
                     </div>
                   </form>
-                  {videoDirMessage && <p className="work-site-ok">{videoDirMessage}</p>}
+                  {videoDirMessage && (
+                    <p className={videoDirError ? 'result result-error' : 'work-site-ok'}>
+                      {videoDirMessage}
+                    </p>
+                  )}
                 </section>
               </div>
             )}
@@ -544,7 +627,7 @@ export default function App() {
                     event.preventDefault()
                     const code = manualCode.trim()
                     setManualCode('')
-                    if (code) handleScanRef.current?.(code, { source: 'manual' })
+                    if (code) handleScanRef.current?.(code)
                   }}
                 >
                   <input
@@ -561,7 +644,7 @@ export default function App() {
                       className="danger"
                       type="button"
                       disabled={saving}
-                      onClick={() => handleScanRef.current?.(activeOrder, { source: 'manual' })}
+                      onClick={() => handleScanRef.current?.(activeOrder)}
                     >
                       จบคลิป
                     </button>
@@ -591,10 +674,56 @@ export default function App() {
                           SHA-256: <code>{lastVideo.sha256.slice(0, 16)}…</code>
                         </p>
                       )}
+                      {verifyResult && (
+                        <p className={verifyResult.valid ? 'sha-status-ok' : 'sha-status-bad'}>
+                          {verifyResult.valid
+                            ? '✓ ไฟล์สมบูรณ์ (SHA-256 ตรงกับที่บันทึก)'
+                            : '✕ คำเตือน: ไฟล์ถูกแก้ไขหรือไม่ตรงกับ SHA-256 เดิม'}
+                        </p>
+                      )}
+                      {exportMessage && <p className="work-site-ok">{exportMessage}</p>}
                       <div className="video-actions">
-                        <a href={lastVideo.url} download>
-                          บันทึกคลิปเป็น...
-                        </a>
+                        {lastVideo.file && (
+                          <button
+                            type="button"
+                            className="secondary small"
+                            onClick={async () => {
+                              setExportMessage('')
+                              setError('')
+                              try {
+                                const savedPath = await exportVideoAs(lastVideo.file)
+                                if (savedPath) {
+                                  setExportMessage(`ส่งออกคลิปไปที่ ${savedPath} แล้ว`)
+                                }
+                              } catch (err) {
+                                setError(err.message)
+                              }
+                            }}
+                          >
+                            ส่งออกคลิปเป็น...
+                          </button>
+                        )}
+                        {lastVideo.file && (
+                          <button
+                            type="button"
+                            className="secondary small"
+                            disabled={verifying}
+                            onClick={async () => {
+                              setVerifying(true)
+                              setError('')
+                              try {
+                                const res = await verifyVideoIntegrity(lastVideo.file)
+                                setVerifyResult(res)
+                              } catch (err) {
+                                setError(err.message)
+                              } finally {
+                                setVerifying(false)
+                              }
+                            }}
+                          >
+                            {verifying ? 'กำลังตรวจ...' : 'ตรวจ SHA-256'}
+                          </button>
+                        )}
                         {typeof lastVideo.id === 'number' && (
                           <button
                             type="button"
@@ -604,7 +733,7 @@ export default function App() {
                                 const nextPinned = !lastVideo.pinned
                                 await togglePinVideo(lastVideo.id, nextPinned)
                                 setLastVideo({ ...lastVideo, pinned: nextPinned })
-                                await refreshHistory(search)
+                                await refreshHistory(search, 0, false)
                               } catch (err) {
                                 setError(err.message)
                               }
@@ -638,7 +767,7 @@ export default function App() {
                       className="history-search"
                       onSubmit={(event) => {
                         event.preventDefault()
-                        void refreshHistory(search)
+                        void refreshHistory(search, 0, false)
                       }}
                     >
                       <input
@@ -653,32 +782,46 @@ export default function App() {
                   </div>
 
                   {historyError && <p className="result result-error">{historyError}</p>}
-                  {historyLoading ? (
+                  {historyLoading && !history.length ? (
                     <p className="muted small-note">กำลังโหลด...</p>
                   ) : (
-                    <ul className="history-list">
-                      {history.map((item) => (
-                        <li key={item.file}>
+                    <>
+                      <ul className="history-list">
+                        {history.map((item) => (
+                          <li key={item.file}>
+                            <button
+                              type="button"
+                              className={
+                                lastVideo?.file === item.file ? 'history-item active' : 'history-item'
+                              }
+                              onClick={() => selectVideo(item)}
+                            >
+                              <span className="history-order">
+                                {item.order}
+                                {item.pinned && <span className="pin-badge">ปักหมุด</span>}
+                              </span>
+                              <span className="history-meta">
+                                {formatDate(item.created_at)} · {formatElapsed(item.duration_ms)}
+                                {item.operator ? ` · ${item.operator}` : ''}
+                              </span>
+                            </button>
+                          </li>
+                        ))}
+                        {!history.length && <li className="muted small-note">ยังไม่มีคลิป</li>}
+                      </ul>
+                      {historyHasMore && (
+                        <div className="history-more">
                           <button
                             type="button"
-                            className={
-                              lastVideo?.file === item.file ? 'history-item active' : 'history-item'
-                            }
-                            onClick={() => setLastVideo(item)}
+                            className="secondary small"
+                            disabled={historyLoading}
+                            onClick={() => void refreshHistory(search, history.length, true)}
                           >
-                            <span className="history-order">
-                              {item.order}
-                              {item.pinned && <span className="pin-badge">ปักหมุด</span>}
-                            </span>
-                            <span className="history-meta">
-                              {formatDate(item.created_at)} · {formatElapsed(item.duration_ms)}
-                              {item.operator ? ` · ${item.operator}` : ''}
-                            </span>
+                            {historyLoading ? 'กำลังโหลด...' : 'โหลดเพิ่มเติม'}
                           </button>
-                        </li>
-                      ))}
-                      {!history.length && <li className="muted small-note">ยังไม่มีคลิป</li>}
-                    </ul>
+                        </div>
+                      )}
+                    </>
                   )}
                 </section>
               </>
@@ -699,7 +842,7 @@ export default function App() {
             <ul>
               <li>รองรับเครื่องสแกนบาร์โค้ด USB และกล้องเว็บแคม/USB บน Windows 10/11</li>
               <li>เปลี่ยนโฟลเดอร์เก็บไฟล์วิดีโอได้ในแท็บ ตั้งค่า</li>
-              <li>เว็บงานเปิดผ่าน HTTPS และใช้ปุ่ม “เปิดหน้าต่างเว็บงาน” สำหรับ EFLOW</li>
+              <li>เว็บงานเปิดผ่านหน้าต่างแยกแบบ HTTPS-only ตาม allowlist</li>
             </ul>
           </aside>
         </div>

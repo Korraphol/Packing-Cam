@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-export-video-as"
+description = "Enables the export_video_as command without any pre-configured scope."
+commands.allow = ["export_video_as"]
+
+[[permission]]
+identifier = "deny-export-video-as"
+description = "Denies the export_video_as command without any pre-configured scope."
+commands.deny = ["export_video_as"]

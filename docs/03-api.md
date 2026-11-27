@@ -8,19 +8,22 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes` |
-| `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation |
-| `start_camera` | `{ deviceId, width, height, fps }` | `ActualCameraFormat` | ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
-| `stop_camera` | — | `()` | ปิดกล้อง (และปิดคลิปที่อัดอยู่ถ้ามี) |
-| `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars |
-| `stop_recording` | — | `VideoItemDto` | ปิดไฟล์, rename atomic, คำนวณ `sha256`, บันทึก SQLite |
-| `list_videos` | `{ order?, limit? }` | `VideoListDto` | ค้นหารายการคลิป (จำกัดสูงสุด 200 รายการ) |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts` |
+| `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (RAII `ComDeviceArray`) |
+| `start_camera` | `{ deviceId, width, height, fps }` | `ActualCameraFormat` | ปฏิเสธขณะกำลังอัด; ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
+| `stop_camera` | — | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง |
+| `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars; เช็กพื้นที่ดิสก์ >= 500 MB |
+| `stop_recording` | — | `VideoItemDto` | ปิดไฟล์, rename atomic, คำนวณ `sha256`, บันทึก SQLite ด้วย `base_dir` ตอนเริ่มอัด |
+| `list_videos` | `{ order?, limit?, offset? }` | `VideoListDto` | ค้นหารายการคลิป (escape LIKE wildcards + pagination offset, limit สูงสุด 200) |
 | `toggle_pin_video` | `{ id, pinned }` | `()` | ปักหมุดกันลบอัตโนมัติ |
-| `open_video_in_explorer` | `{ file }` | `()` | `sanitize_rel_video_path` ก่อนเปิด `explorer /select,...` |
+| `open_video_in_explorer` | `{ file }` | `()` | DB lookup + `resolve_safe_video_path` + `SHOpenFolderAndSelectItems` บน Windows |
+| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ตรวจ SHA-256 + Save dialog + `fs::copy` |
+| `verify_video_integrity` | `{ file }` | `VerifyIntegrityDto` | DB lookup + `resolve_safe_video_path` + คำนวณและเทียบ SHA-256 (`{ valid, expected, actual }`) |
 | `pick_video_dir` | — | `string \| null` | เปิด native folder dialog |
-| `open_video_dir` | — | `()` | เปิดโฟลเดอร์เก็บวิดีโอปัจจุบันใน Explorer |
-| `set_video_dir` | `{ path }` | `RuntimeInfo` | ตรวจผ่าน `validate_video_dir` + write probe ก่อนบันทึก |
-| `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, `https://` only) |
+| `open_video_dir` | — | `()` | ตรวจ `validate_video_dir` ก่อนเปิดโฟลเดอร์ใน Explorer |
+| `set_video_dir` | `{ path }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตรวจ `validate_video_dir` + write probe + atomic save |
+| `set_work_url` | `{ url }` | `RuntimeInfo` | ตรวจ `validate_work_url` (`https://` + `allowed_work_hosts`, ห้าม userinfo/IP/localhost) แล้วบันทึกใน `config.json` |
+| `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, allowlist-only, deny popups นอก allowlist และ deny permissions) |
 
 ## โครงสร้าง `VideoItemDto`
 
@@ -45,5 +48,6 @@
 
 ## Local Media Server (`axum`, `127.0.0.1:0`)
 
-- `GET /media/:token/preview.mjpeg` — MJPEG live camera stream พร้อม `X-Content-Type-Options: nosniff`
-- `GET` / `HEAD /media/:token/videos/*rel_path` — video playback พร้อม Range `206 Partial Content`, `sanitize_rel_video_path`, `X-Content-Type-Options: nosniff` (ไม่มี `Access-Control-Allow-Origin: *`)
+- ทุก endpoint ตรวจ `Host: 127.0.0.1:<port>` และ constant-time `token`
+- `GET /media/:token/preview.mjpeg` — MJPEG live camera stream (จำกัดสูงสุด 4 concurrent clients, `X-Content-Type-Options: nosniff`)
+- `GET` / `HEAD /media/:token/videos/*rel_path` — DB-backed video playback พร้อม `resolve_safe_video_path`, Range `206 Partial Content`, `X-Content-Type-Options: nosniff` (ไม่มี `Access-Control-Allow-Origin: *`)

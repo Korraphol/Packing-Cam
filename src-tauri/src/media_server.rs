@@ -1,3 +1,4 @@
+use crate::config::resolve_safe_video_path;
 use crate::db::Database;
 use axum::{
     body::Body,
@@ -12,15 +13,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio_util::io::ReaderStream;
+
+const MAX_MJPEG_STREAMS: usize = 4;
 
 #[derive(Clone)]
 struct MediaState {
     token: String,
+    expected_host: String,
     video_dir: Arc<RwLock<PathBuf>>,
     db: Arc<Database>,
     preview_rx: watch::Receiver<Vec<u8>>,
+    mjpeg_slots: Arc<Semaphore>,
 }
 
 pub struct MediaServerHandle {
@@ -28,17 +33,47 @@ pub struct MediaServerHandle {
     pub token: String,
 }
 
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn validate_host_header(headers: &HeaderMap, expected_host: &str) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    host.trim().eq_ignore_ascii_case(expected_host)
+}
+
 pub async fn start_media_server(
     video_dir: Arc<RwLock<PathBuf>>,
     db: Arc<Database>,
     preview_rx: watch::Receiver<Vec<u8>>,
 ) -> Result<MediaServerHandle, String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("เปิด local media server ไม่สำเร็จ: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| e.to_string())?
+        .port();
+
     let token = uuid::Uuid::new_v4().to_string();
     let state = MediaState {
         token: token.clone(),
+        expected_host: format!("127.0.0.1:{port}"),
         video_dir,
         db,
         preview_rx,
+        mjpeg_slots: Arc::new(Semaphore::new(MAX_MJPEG_STREAMS)),
     };
 
     let app = Router::new()
@@ -48,14 +83,6 @@ pub async fn start_media_server(
             get(video_handler).head(video_handler),
         )
         .with_state(state);
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("เปิด local media server ไม่สำเร็จ: {e}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .port();
 
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
@@ -72,19 +99,28 @@ pub async fn start_media_server(
 async fn mjpeg_handler(
     State(state): State<MediaState>,
     AxumPath(token): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Response {
-    if token != state.token {
+    if !validate_host_header(&headers, &state.expected_host) || !constant_time_eq(&token, &state.token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
 
+    let Ok(permit) = state.mjpeg_slots.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+
     let rx = state.preview_rx.clone();
-    let stream = stream::unfold((rx, true), |(mut rx, mut first)| async move {
+    let stream = stream::unfold((rx, true, permit), |(mut rx, mut first, permit)| async move {
         loop {
             if first {
                 first = false;
                 let current = rx.borrow().clone();
                 if !current.is_empty() {
-                    return Some((Ok::<_, std::io::Error>(frame_packet(&current)), (rx, false)));
+                    return Some((
+                        Ok::<_, std::io::Error>(frame_packet(&current)),
+                        (rx, false, permit),
+                    ));
                 }
             }
             if rx.changed().await.is_err() {
@@ -94,7 +130,10 @@ async fn mjpeg_handler(
             if frame.is_empty() {
                 continue;
             }
-            return Some((Ok::<_, std::io::Error>(frame_packet(&frame)), (rx, false)));
+            return Some((
+                Ok::<_, std::io::Error>(frame_packet(&frame)),
+                (rx, false, permit),
+            ));
         }
     });
 
@@ -127,7 +166,8 @@ async fn video_handler(
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    if token != state.token {
+    if !validate_host_header(&headers, &state.expected_host) || !constant_time_eq(&token, &state.token)
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -135,18 +175,29 @@ async fn video_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    let current_dir = state
-        .video_dir
-        .read()
-        .map(|g| g.clone())
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let current_dir = match state.video_dir.read() {
+        Ok(g) => g.clone(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
-    let full_path = state
-        .db
-        .find_base_dir(&rel_str)
-        .map(|base| PathBuf::from(base).join(&clean_rel))
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| current_dir.join(&clean_rel));
+    let db = state.db.clone();
+    let clean_rel_for_lookup = clean_rel.clone();
+
+    let resolved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
+        let rec = db.find_video_record(&rel_str)?;
+        let base_dir = if rec.base_dir.trim().is_empty() {
+            current_dir
+        } else {
+            PathBuf::from(rec.base_dir)
+        };
+        resolve_safe_video_path(&base_dir, &clean_rel_for_lookup).ok()
+    })
+    .await;
+
+    let full_path = match resolved {
+        Ok(Some(path)) => path,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
 
     let mut file = match File::open(&full_path).await {
         Ok(f) => f,
@@ -294,5 +345,19 @@ mod tests {
         assert_eq!(parse_range("bytes=-4", 16), Some((12, 15)));
         assert_eq!(parse_range("bytes=99-", 16), None);
         assert_eq!(parse_range("bytes=5-2", 16), None);
+    }
+
+    #[test]
+    fn constant_time_eq_and_host_validation_work() {
+        assert!(constant_time_eq("abc-123", "abc-123"));
+        assert!(!constant_time_eq("abc-123", "abc-124"));
+        assert!(!constant_time_eq("abc", "abcd"));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:54321"));
+        assert!(validate_host_header(&headers, "127.0.0.1:54321"));
+        assert!(!validate_host_header(&headers, "127.0.0.1:9999"));
+        headers.insert(header::HOST, HeaderValue::from_static("evil.example"));
+        assert!(!validate_host_header(&headers, "127.0.0.1:54321"));
     }
 }

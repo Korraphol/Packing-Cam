@@ -1,7 +1,7 @@
 import { tauriInvoke } from './tauri.js'
 
-export function listVideos(order = '', limit = 50) {
-  return tauriInvoke('list_videos', { order, limit })
+export function listVideos(order = '', limit = 50, offset = 0) {
+  return tauriInvoke('list_videos', { order, limit, offset })
 }
 
 export function getRuntimeInfo() {
@@ -36,6 +36,14 @@ export function openVideoInExplorer(file) {
   return tauriInvoke('open_video_in_explorer', { file })
 }
 
+export function exportVideoAs(file) {
+  return tauriInvoke('export_video_as', { file })
+}
+
+export function verifyVideoIntegrity(file) {
+  return tauriInvoke('verify_video_integrity', { file })
+}
+
 export function pickNativeVideoDir() {
   return tauriInvoke('pick_video_dir')
 }
@@ -46,6 +54,10 @@ export function openNativeVideoDir() {
 
 export function setVideoDir(path) {
   return tauriInvoke('set_video_dir', { path })
+}
+
+export function setWorkUrl(url) {
+  return tauriInvoke('set_work_url', { url })
 }
 
 export function openWorkWindow(url) {

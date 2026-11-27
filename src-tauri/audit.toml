@@ -1,0 +1,5 @@
+[advisories]
+# Linux/GTK-only transitive dependency from Tauri (not compiled or linked on Windows x64)
+ignore = [
+  "RUSTSEC-2024-0429",
+]

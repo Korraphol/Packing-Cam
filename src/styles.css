@@ -636,6 +636,40 @@ code { color: #7dd3fc; }
   word-break: break-all;
 }
 
+.sha-status-ok {
+  margin: 4px 0 0;
+  color: #6ee7b7;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.sha-status-bad {
+  margin: 4px 0 0;
+  color: #fca5a5;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.disk-warning {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid #b45309;
+  border-radius: 10px;
+  background: #451a03;
+  color: #fde68a;
+  font-size: 12px;
+}
+
+.browser-empty-actions {
+  margin-top: 12px;
+}
+
+.history-more {
+  margin-top: 8px;
+  display: flex;
+  justify-content: center;
+}
+
 .app-footer {
   display: flex;
   justify-content: space-between;

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-work-url"
+description = "Enables the set_work_url command without any pre-configured scope."
+commands.allow = ["set_work_url"]
+
+[[permission]]
+identifier = "deny-set-work-url"
+description = "Denies the set_work_url command without any pre-configured scope."
+commands.deny = ["set_work_url"]

@@ -24,29 +24,38 @@
 - [x] ตัดส่วน Web-only (`server/`, API, EFLOW HTTP proxy, browser `MediaRecorder`) ออกทั้งหมด ให้เป็นโปรแกรมติดตั้งเดสก์ท็อปโดยสมบูรณ์
 - [x] รองรับหน้าต่างเว็บงานแยก (`open_work_window`) แบบ HTTPS-only และ unprivileged สำหรับ EFLOW
 - [ ] ทดสอบติดตั้ง `.exe`/`.msi` และเปิดกล้อง USB จริงบน Windows 10/11 64-bit
-- [ ] Barcode USB Serial fallback / auth & roles สำหรับ 10–15 users
+- [ ] Barcode USB Serial fallback / auth & roles สำหรับ 10–15 users (`L4`)
 
 ## Security — จากรีวิว [`docs/06-security-review.md`](docs/06-security-review.md)
 
 - [x] H1 sanitize + canonicalize `meta.file` ใน `import_legacy_sidecars` และตรวจ containment + symlink ก่อนลบใน `retention.rs`
 - [x] H2/H3/M1/M2 ตัด `server/server.js` และ `server/eflow-proxy.js` (Web server + reverse proxy) ออกจากโปรเจกต์ทั้งหมด
-- [x] M3 ชื่อไฟล์วิดีโอเติม random 8-hex suffix + ตรวจไฟล์ซ้ำ + จอง `.tmp.mp4` แบบ `create_new(true)` + คำนวณ SHA-256
-- [x] M4 Tauri: ตั้ง Strict CSP, ปิด `withGlobalTauri`, เพิ่ม iframe `sandbox` + `referrerPolicy`, เพิ่ม `AppManifest` ใน `build.rs` + explicit allowlist ใน `capabilities/default.json`, `on_navigation` guard, และ `validate_video_dir` + write probe ใน `set_video_dir`
+- [x] M3 ชื่อไฟล์วิดีโอเติม random 8-hex suffix + ตรวจไฟล์ซ้ำ + จอง `.pcam-*.tmp.mp4` + คำนวณ SHA-256
+- [x] M4 Tauri: ตั้ง Strict CSP, ปิด `withGlobalTauri`, เพิ่ม `AppManifest` ใน `build.rs` + explicit allowlist ใน `capabilities/default.json`, `on_navigation` guard, และ `validate_video_dir` + write probe ใน `set_video_dir`
 - [x] M5 ตัดการใช้งาน ffmpeg/webm transcode ออก (อัดตรงผ่าน Windows Media Foundation)
 - [x] M6 CI: pin GitHub Action commit SHAs ครบทุก action, แยกสิทธิ์ `contents: write` เฉพาะ job `release`, ใช้ `npx --no-install tauri`, รัน `npm audit`, และใช้ `Import-PfxCertificate` + `/sha1` แทน `/p` บน CLI
 - [x] M7 ปรับ `scripts/windows-self-sign.ps1` ให้รับรหัสผ่านผ่าน `SecureString` เท่านั้น, ลดอายุใบรับรองเหลือ 2 ปี, เขียน Base64 ลงไฟล์ `.pfx.b64` แทน stdout และลบ key ออกจาก `CurrentUser\My`
 - [x] L1/L5 ตรวจความยาว/control chars ของ `order` และขอบเขต `width`/`height`/`fps` ใน `commands.rs` + จำกัดความลึกและไม่ตาม symlink ใน `cleanup_orphan_temps`
 - [x] I3 แก้ปัญหา EFLOW ในโหมด Desktop ด้วยการลบ `EFLOW_PROXY_PORT` และเพิ่มคำสั่ง `open_work_window` (unprivileged native HTTPS WebView)
 
-## Security — รีวิวรอบ 2 (2026-11-27)
+## Security — รีวิวรอบ 2 & 3 ([`docs/07-security-review.md`](docs/07-security-review.md) · [`docs/08-security-review.md`](docs/08-security-review.md))
 
-- [ ] S1 จำกัด main window navigation เฉพาะ app origin (M1)
-- [ ] S2 แยก build/sign job ไม่ให้ build script เห็น PFX/password (M3)
-- [ ] S3 canonicalize + ตรวจ symlink/containment ใน media server และ Explorer (M4)
-- [ ] S4 allowlist โดเมน work-site + CSP `frame-src` (M2)
-- [ ] S5 ตรวจ SHA-256 ตอนเล่น/ดาวน์โหลด (L1)
-- [ ] S6 validate `db_file` + temp cleanup เฉพาะไฟล์ของแอป (L2/L3)
-- [ ] S7 เพิ่ม `cargo audit` และทดสอบ Windows จริง
+- [x] S1 จำกัด main window navigation เฉพาะ app origin (`tauri:`, `tauri.localhost`, dev Vite) และตัด embedded iframe ออก (CSP `frame-src 'none'`)
+- [x] S2 แยก CI เป็น job `build-windows` (ไม่มี PFX secrets) และ `sign-and-bundle` (`npm ci --ignore-scripts`, `tauri bundle --no-binary-patching`)
+- [x] S3 canonicalize + ตรวจ symlink/containment (`resolve_safe_video_path`) + DB-backed lookup ใน media server และ Explorer (Win32 `SHOpenFolderAndSelectItems`)
+- [x] S4 allowlist โดเมน `work-site` (`allowed_work_hosts` ใน `config.json`) + `validate_work_url`
+- [x] S5 บังคับคำนวณ SHA-256 สำเร็จตอนจบคลิป, ตรวจเทียบ hash ตอนส่งออก (`export_video_as`) และเพิ่มปุ่ม/command `verify_video_integrity` ใน UI
+- [x] S6 validate `db_file` ใน `config.json` + temp cleanup เฉพาะไฟล์ `.pcam-*.tmp.mp4`
+- [x] S7 เพิ่ม `rustsec/audit-check` และ `cargo clippy -- -D warnings` ใน CI (หมายเหตุ: ยังรอทดสอบ runtime จริงบน Windows 10/11)
+- [x] S8 validate `created_at` (RFC 3339 / fallback `modified()`), คำนวณ SHA-256 ใหม่เสมอ และจำกัดขนาดไฟล์ JSON `<= 64 KB` ใน `import_legacy_sidecars` (N1)
+- [x] S9 clamp `retention_days` (`0..=3650`) ใน `AppConfig::load()` และใช้ `checked_sub_signed` ใน `retention.rs` (N2)
+- [x] S10 อัปเกรด `rusqlite` เป็น `0.41` (`libsqlite3-sys >= 0.39.0` แก้ `CVE-2026-119375`) (N3 — วางแผนย้ายจาก `chrono` ใน Phase 3)
+- [x] S11 เพิ่ม `.on_new_window()` guard, `.on_permission_request()` deny และบล็อก URL userinfo / localhost / IP literals ใน `validate_work_url` และ `workUrl.js` (N4)
+- [x] S12 แก้ `recorder.rs` / `commands.rs`: `ComDeviceArray` release COM elements, `TempFileGuard` ลบ temp เมื่อล้มเหลว, `encode_preview_jpeg` stride/overflow bounds, บล็อกสลับ/ปิดกล้องขณะอัด และเก็บ `base_dir` ใน `RecordingMeta` (N5)
+- [x] S13 ปรับค่าเริ่มต้น NSIS ใน `hooks.nsh` เป็น `$LOCALAPPDATA\PackingCam\videos` (N6) และ canonicalize ancestor + ตรวจ trailing `.`/8.3 short names ใน `is_blocked_system_dir` (N7)
+- [x] S14 เปลี่ยน `<a download>` เป็น command `export_video_as` + harden `media_server.rs` (`Host` check, constant-time token, MJPEG Semaphore limit 4, `spawn_blocking`, no `"."` fallback) (N8)
+- [x] S15 SQLite `PRAGMA busy_timeout = 5000`, escape `LIKE` wildcards (`ESCAPE '\'`) + pagination `offset`, และ atomic `AppConfig::save()` (N9)
+- [x] S16 Close guard ขณะอัดคลิป (`CloseRequested`), เช็กพื้นที่ดิสก์ขั้นต่ำ 500 MB + เตือน < 2 GB, ย้าย `work_url` เข้า `config.json`, ลบ dead code และเพิ่ม `https://` timestamp + `SHA256SUMS.txt` ใน CI (N10)
 
 ## หมายเหตุการทำงาน
 

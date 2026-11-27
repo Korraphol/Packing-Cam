@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tokio::sync::watch;
 
@@ -38,12 +39,14 @@ pub struct RecordingMeta {
     pub station: String,
     pub final_path: PathBuf,
     pub rel_path: String,
+    pub base_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompletedRecording {
     pub rel_path: String,
+    pub base_dir: String,
     pub order: String,
     pub operator: String,
     pub station: String,
@@ -88,7 +91,7 @@ enum EngineCommand {
         reply: Sender<Result<ActualCameraFormat, String>>,
     },
     StopCamera {
-        reply: Sender<()>,
+        reply: Sender<Result<(), String>>,
     },
     StartRecording {
         meta: RecordingMeta,
@@ -102,28 +105,42 @@ enum EngineCommand {
 pub struct CameraEngine {
     tx: Mutex<Sender<EngineCommand>>,
     preview_rx: watch::Receiver<Vec<u8>>,
+    recording_flag: Arc<AtomicBool>,
+}
+
+impl Default for CameraEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CameraEngine {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
         let (preview_tx, preview_rx) = watch::channel::<Vec<u8>>(Vec::new());
+        let recording_flag = Arc::new(AtomicBool::new(false));
+        let loop_flag = Arc::clone(&recording_flag);
 
         thread::Builder::new()
             .name("packing-cam-capture".to_string())
             .spawn(move || {
-                platform::run_capture_loop(cmd_rx, preview_tx);
+                platform::run_capture_loop(cmd_rx, preview_tx, loop_flag);
             })
             .expect("failed to spawn camera capture thread");
 
         Self {
             tx: Mutex::new(cmd_tx),
             preview_rx,
+            recording_flag,
         }
     }
 
     pub fn preview_receiver(&self) -> watch::Receiver<Vec<u8>> {
         self.preview_rx.clone()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording_flag.load(Ordering::Acquire)
     }
 
     pub fn list_cameras(&self) -> Result<Vec<CameraDevice>, String> {
@@ -141,11 +158,12 @@ impl CameraEngine {
             .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้".to_string())?
     }
 
-    pub fn stop_camera(&self) {
+    pub fn stop_camera(&self) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        if self.send(EngineCommand::StopCamera { reply: reply_tx }).is_ok() {
-            let _ = reply_rx.recv();
-        }
+        self.send(EngineCommand::StopCamera { reply: reply_tx })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้".to_string())?
     }
 
     pub fn start_recording(&self, meta: RecordingMeta) -> Result<(), String> {
@@ -237,6 +255,56 @@ mod platform {
         }
     }
 
+    struct ComDeviceArray {
+        ptr: *mut Option<IMFActivate>,
+        count: u32,
+    }
+
+    impl ComDeviceArray {
+        fn slice(&self) -> &[Option<IMFActivate>] {
+            if self.ptr.is_null() || self.count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(self.ptr, self.count as usize) }
+            }
+        }
+    }
+
+    impl Drop for ComDeviceArray {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe {
+                    for i in 0..(self.count as usize) {
+                        std::ptr::drop_in_place(self.ptr.add(i));
+                    }
+                    CoTaskMemFree(Some(self.ptr as *const c_void));
+                }
+            }
+        }
+    }
+
+    struct TempFileGuard {
+        path: Option<PathBuf>,
+    }
+
+    impl TempFileGuard {
+        fn new(path: PathBuf) -> Self {
+            Self { path: Some(path) }
+        }
+
+        fn disarm(&mut self) {
+            self.path = None;
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.path {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+
     struct ActiveCamera {
         reader: IMFSourceReader,
         format: ActualCameraFormat,
@@ -264,8 +332,7 @@ mod platform {
         }
     }
 
-    pub fn list_cameras() -> Result<Vec<CameraDevice>, String> {
-        let _guard = ComGuard::init()?;
+    fn enum_video_devices() -> Result<ComDeviceArray, String> {
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 1).map_err(|e| e.to_string())?;
@@ -282,69 +349,52 @@ mod platform {
             MFEnumDeviceSources(&attrs, &mut ptr, &mut count)
                 .map_err(|e| format!("ค้นหากล้องไม่สำเร็จ: {e}"))?;
 
-            let mut devices = Vec::new();
-            if !ptr.is_null() && count > 0 {
-                let slice = std::slice::from_raw_parts(ptr, count as usize);
-                for (idx, item) in slice.iter().enumerate() {
-                    if let Some(activate) = item {
-                        let label = read_attr_string(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
-                            .unwrap_or_else(|| format!("กล้อง {}", idx + 1));
-                        let id = read_attr_string(
-                            activate,
-                            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                        )
-                        .unwrap_or_else(|| idx.to_string());
-                        devices.push(CameraDevice { id, label });
-                    }
-                }
-                CoTaskMemFree(Some(ptr as *const c_void));
-            }
-            Ok(devices)
+            Ok(ComDeviceArray { ptr, count })
         }
+    }
+
+    pub fn list_cameras() -> Result<Vec<CameraDevice>, String> {
+        let _guard = ComGuard::init()?;
+        let arr = enum_video_devices()?;
+        let mut devices = Vec::new();
+        for (idx, item) in arr.slice().iter().enumerate() {
+            if let Some(activate) = item {
+                let label = read_attr_string(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                    .unwrap_or_else(|| format!("กล้อง {}", idx + 1));
+                let id = read_attr_string(
+                    activate,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                )
+                .unwrap_or_else(|| idx.to_string());
+                devices.push(CameraDevice { id, label });
+            }
+        }
+        Ok(devices)
     }
 
     fn open_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
         unsafe {
-            let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 1).map_err(|e| e.to_string())?;
-            let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
-            attrs
-                .SetGUID(
-                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-                )
-                .map_err(|e| e.to_string())?;
-
-            let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            MFEnumDeviceSources(&attrs, &mut ptr, &mut count)
-                .map_err(|e| format!("เปิดรายการกล้องไม่สำเร็จ: {e}"))?;
-
-            if ptr.is_null() || count == 0 {
-                if !ptr.is_null() {
-                    CoTaskMemFree(Some(ptr as *const c_void));
-                }
+            let arr = enum_video_devices()?;
+            let slice = arr.slice();
+            if slice.is_empty() {
                 return Err("ไม่พบกล้องที่เชื่อมต่ออยู่".to_string());
             }
 
-            let slice = std::slice::from_raw_parts(ptr, count as usize);
             let mut selected: Option<&IMFActivate> = None;
-            for item in slice {
-                if let Some(activate) = item {
-                    if config.device_id.is_empty() {
-                        selected = Some(activate);
-                        break;
-                    }
-                    if read_attr_string(
-                        activate,
-                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                    )
-                    .as_deref()
-                        == Some(config.device_id.as_str())
-                    {
-                        selected = Some(activate);
-                        break;
-                    }
+            for activate in slice.iter().flatten() {
+                if config.device_id.is_empty() {
+                    selected = Some(activate);
+                    break;
+                }
+                if read_attr_string(
+                    activate,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                )
+                .as_deref()
+                    == Some(config.device_id.as_str())
+                {
+                    selected = Some(activate);
+                    break;
                 }
             }
             if selected.is_none() {
@@ -355,11 +405,12 @@ mod platform {
                 .ok_or_else(|| "ไม่พบกล้องที่เลือก".to_string())?
                 .ActivateObject()
                 .map_err(|e| format!("เปิดใช้งานกล้องไม่สำเร็จ: {e}"))?;
-            CoTaskMemFree(Some(ptr as *const c_void));
+            drop(arr);
 
             let mut reader_attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut reader_attrs, 1).map_err(|e| e.to_string())?;
-            let reader_attrs = reader_attrs.unwrap();
+            let reader_attrs =
+                reader_attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
             reader_attrs
                 .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
                 .map_err(|e| e.to_string())?;
@@ -433,18 +484,17 @@ mod platform {
                 .map_err(|e| format!("สร้างโฟลเดอร์ปลายทางไม่สำเร็จ: {e}"))?;
         }
         let tmp_name = format!(
-            ".{}.tmp.mp4",
+            ".pcam-{}.tmp.mp4",
             meta.final_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("clip")
         );
         let tmp_path = meta.final_path.with_file_name(tmp_name);
-        fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| format!("จองไฟล์ชั่วคราวไม่สำเร็จ: {e}"))?;
+        if tmp_path.exists() {
+            return Err("พบไฟล์ชั่วคราวซ้ำในปลายทาง กรุณาสแกนใหม่อีกครั้ง".to_string());
+        }
+        let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
         let wide_url: Vec<u16> = tmp_path
             .as_os_str()
@@ -455,7 +505,7 @@ mod platform {
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
             MFCreateAttributes(&mut attrs, 2).map_err(|e| e.to_string())?;
-            let attrs = attrs.unwrap();
+            let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
             let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
             let _ = attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
 
@@ -524,6 +574,8 @@ mod platform {
                 .BeginWriting()
                 .map_err(|e| format!("เริ่มบันทึก MP4 ไม่สำเร็จ: {e}"))?;
 
+            tmp_guard.disarm();
+
             Ok(ActiveRecording {
                 writer,
                 stream_index,
@@ -538,12 +590,12 @@ mod platform {
 
     fn finish_sink_writer(rec: ActiveRecording) -> Result<CompletedRecording, String> {
         let duration_ms = rec.started_at.elapsed().as_millis() as u64;
-        unsafe {
-            rec.writer
-                .Finalize()
-                .map_err(|e| format!("ปิดไฟล์ MP4 ไม่สำเร็จ: {e}"))?;
-        }
+        let finalize_res = unsafe { rec.writer.Finalize() };
         drop(rec.writer);
+        if let Err(e) = finalize_res {
+            let _ = fs::remove_file(&rec.tmp_path);
+            return Err(format!("ปิดไฟล์ MP4 ไม่สำเร็จ: {e}"));
+        }
 
         if let Err(err) = fs::rename(&rec.tmp_path, &rec.meta.final_path) {
             let _ = fs::remove_file(&rec.tmp_path);
@@ -551,12 +603,13 @@ mod platform {
         }
 
         let bytes = fs::metadata(&rec.meta.final_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let sha256 = compute_file_sha256(&rec.meta.final_path).unwrap_or_default();
+            .map_err(|e| format!("อ่านขนาดไฟล์ MP4 ไม่สำเร็จ: {e}"))?
+            .len();
+        let sha256 = compute_file_sha256(&rec.meta.final_path)?;
 
         Ok(CompletedRecording {
             rel_path: rec.meta.rel_path,
+            base_dir: rec.meta.base_dir.to_string_lossy().to_string(),
             order: rec.meta.order,
             operator: rec.meta.operator,
             station: rec.meta.station,
@@ -588,12 +641,17 @@ mod platform {
             }
             let slice = std::slice::from_raw_parts(raw_ptr, cur_len as usize);
             let row_bytes = stride.unsigned_abs() as usize;
+            let row_width_bytes = (width as usize).checked_mul(4)?;
+            if row_bytes < row_width_bytes {
+                return None;
+            }
             let needed = row_bytes.checked_mul(height as usize)?;
             if slice.len() < needed {
                 return None;
             }
 
-            let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+            let rgb_len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+            let mut rgb = Vec::with_capacity(rgb_len);
             let bottom_up = stride < 0;
             for y in 0..(height as usize) {
                 let src_y = if bottom_up {
@@ -601,8 +659,10 @@ mod platform {
                 } else {
                     y
                 };
-                let row = &slice[src_y * row_bytes..src_y * row_bytes + (width as usize) * 4];
-                for px in row.chunks_exact(4) {
+                let start = src_y.checked_mul(row_bytes)?;
+                let end = start.checked_add(row_width_bytes)?;
+                let row = slice.get(start..end)?;
+                for px in row.as_chunks::<4>().0 {
                     rgb.push(px[2]); // R
                     rgb.push(px[1]); // G
                     rgb.push(px[0]); // B
@@ -621,6 +681,7 @@ mod platform {
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
         preview_tx: watch::Sender<Vec<u8>>,
+        recording_flag: Arc<AtomicBool>,
     ) {
         let _guard = match ComGuard::init() {
             Ok(g) => g,
@@ -638,8 +699,11 @@ mod platform {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     EngineCommand::StartCamera { config, reply } => {
-                        if let Some(rec) = recording.take() {
-                            let _ = finish_sink_writer(rec);
+                        if recording.is_some() {
+                            let _ = reply.send(Err(
+                                "กรุณาจบคลิปก่อนเปลี่ยนกล้องหรือความละเอียด".to_string(),
+                            ));
+                            continue;
                         }
                         camera = None;
                         match open_camera(&config) {
@@ -654,11 +718,12 @@ mod platform {
                         }
                     }
                     EngineCommand::StopCamera { reply } => {
-                        if let Some(rec) = recording.take() {
-                            let _ = finish_sink_writer(rec);
+                        if recording.is_some() {
+                            let _ = reply.send(Err("กรุณาจบคลิปก่อนปิดกล้อง".to_string()));
+                            continue;
                         }
                         camera = None;
-                        let _ = reply.send(());
+                        let _ = reply.send(Ok(()));
                     }
                     EngineCommand::StartRecording { meta, reply } => {
                         if recording.is_some() {
@@ -672,6 +737,7 @@ mod platform {
                         match begin_sink_writer(meta, &cam.format) {
                             Ok(rec) => {
                                 recording = Some(rec);
+                                recording_flag.store(true, Ordering::Release);
                                 let _ = reply.send(Ok(()));
                             }
                             Err(err) => {
@@ -684,6 +750,7 @@ mod platform {
                             let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
                             continue;
                         };
+                        recording_flag.store(false, Ordering::Release);
                         let _ = reply.send(finish_sink_writer(rec));
                     }
                 }
@@ -736,35 +803,32 @@ mod platform {
                 }
             } else {
                 match cmd_rx.recv() {
-                    Ok(cmd) => {
-                        match cmd {
-                            EngineCommand::StartCamera { config, reply } => {
-                                match open_camera(&config) {
-                                    Ok(cam) => {
-                                        let fmt = cam.format.clone();
-                                        camera = Some(cam);
-                                        let _ = reply.send(Ok(fmt));
-                                    }
-                                    Err(err) => {
-                                        let _ = reply.send(Err(err));
-                                    }
-                                }
+                    Ok(cmd) => match cmd {
+                        EngineCommand::StartCamera { config, reply } => match open_camera(&config) {
+                            Ok(cam) => {
+                                let fmt = cam.format.clone();
+                                camera = Some(cam);
+                                let _ = reply.send(Ok(fmt));
                             }
-                            EngineCommand::StopCamera { reply } => {
-                                let _ = reply.send(());
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
                             }
-                            EngineCommand::StartRecording { reply, .. } => {
-                                let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
-                            }
-                            EngineCommand::StopRecording { reply } => {
-                                let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
-                            }
+                        },
+                        EngineCommand::StopCamera { reply } => {
+                            let _ = reply.send(Ok(()));
                         }
-                    }
+                        EngineCommand::StartRecording { reply, .. } => {
+                            let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
+                        }
+                        EngineCommand::StopRecording { reply } => {
+                            let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
+                        }
+                    },
                     Err(_) => break,
                 }
             }
         }
+        recording_flag.store(false, Ordering::Release);
     }
 }
 
@@ -779,6 +843,7 @@ mod platform {
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
         _preview_tx: watch::Sender<Vec<u8>>,
+        _recording_flag: Arc<AtomicBool>,
     ) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -788,7 +853,7 @@ mod platform {
                     ));
                 }
                 EngineCommand::StopCamera { reply } => {
-                    let _ = reply.send(());
+                    let _ = reply.send(Ok(()));
                 }
                 EngineCommand::StartRecording { reply, .. } => {
                     let _ = reply.send(Err(

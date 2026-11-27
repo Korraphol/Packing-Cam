@@ -1,3 +1,4 @@
+use crate::config::{validate_video_dir, MAX_RETENTION_DAYS};
 use crate::db::Database;
 use crate::media_server::sanitize_rel_video_path;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -19,7 +20,11 @@ pub fn cleanup_expired_videos(
         return Ok(removed);
     }
 
-    let cutoff = (Utc::now() - ChronoDuration::days(i64::from(retention_days))).to_rfc3339();
+    let capped_days = retention_days.min(MAX_RETENTION_DAYS);
+    let cutoff_dt = Utc::now()
+        .checked_sub_signed(ChronoDuration::days(i64::from(capped_days)))
+        .ok_or_else(|| "คำนวณวันหมดอายุไม่สำเร็จ".to_string())?;
+    let cutoff = cutoff_dt.to_rfc3339();
     let expired_paths = db.delete_expired_unpinned(&cutoff)?;
     for (base_dir, rel) in expired_paths {
         let Some(clean_rel) = sanitize_rel_video_path(&rel) else {
@@ -30,6 +35,9 @@ pub fn cleanup_expired_videos(
         } else {
             Path::new(&base_dir)
         };
+        if validate_video_dir(base).is_err() {
+            continue;
+        }
         let Ok(canon_base) = fs::canonicalize(base) else {
             continue;
         };
@@ -88,7 +96,7 @@ fn cleanup_orphan_temps_depth(dir: &Path, depth: usize) -> usize {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !(name.ends_with(".tmp.mp4") || name.ends_with(".source.webm")) {
+        if !(name.starts_with(".pcam-") && name.ends_with(".tmp.mp4")) {
             continue;
         }
         let Ok(modified) = meta.modified() else {
@@ -112,10 +120,12 @@ pub fn spawn_retention_task(
         let mut interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
         loop {
             interval.tick().await;
-            let current_dir = video_dir
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let Ok(guard) = video_dir.read() else {
+                tracing::error!("retention skipped: video_dir lock poisoned");
+                continue;
+            };
+            let current_dir = guard.clone();
+            drop(guard);
             match cleanup_expired_videos(&db, &current_dir, retention_days) {
                 Ok(n) if n > 0 => tracing::info!("retention cleanup removed {n} file(s)"),
                 Ok(_) => {}
@@ -162,6 +172,36 @@ mod tests {
         let removed = cleanup_expired_videos(&db, &videos_dir, 30).unwrap();
         assert_eq!(removed, 0);
         assert!(outside_file.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_expired_videos_handles_extreme_retention_days_without_panic() {
+        let db = Database::open_in_memory().unwrap();
+        let res = cleanup_expired_videos(&db, Path::new("/tmp/nonexistent-pcam-ret"), u32::MAX);
+        assert!(res.is_ok());
+    }
+
+    #[test]
+    fn cleanup_orphan_temps_only_targets_prefixed_pcam_files() {
+        let root = std::env::temp_dir().join(format!("packing-cam-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let foreign_tmp = root.join("other-app.tmp.mp4");
+        let foreign_webm = root.join("clip.source.webm");
+        let pcam_tmp = root.join(".pcam-ORD-1.tmp.mp4");
+        fs::write(&foreign_tmp, b"x").unwrap();
+        fs::write(&foreign_webm, b"x").unwrap();
+        fs::write(&pcam_tmp, b"x").unwrap();
+
+        // Fresh files are < 1 hour old, so none are removed yet, and foreign patterns stay untouched.
+        let removed = cleanup_orphan_temps(&root);
+        assert_eq!(removed, 0);
+        assert!(foreign_tmp.exists());
+        assert!(foreign_webm.exists());
+        assert!(pcam_tmp.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

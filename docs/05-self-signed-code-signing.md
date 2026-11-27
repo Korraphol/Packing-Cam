@@ -36,7 +36,7 @@
 | `WINDOWS_SIGN_PFX_BASE64` | เนื้อหาในไฟล์ `packing-cam-signing.pfx.b64` (เมื่อใส่เสร็จให้ลบไฟล์ `.pfx.b64` ทิ้ง) |
 | `WINDOWS_SIGN_PFX_PASSWORD` | รหัสผ่านที่ตั้งไว้สำหรับไฟล์ `.pfx` |
 
-เมื่อตั้งค่าแล้ว ทุกครั้งที่รัน workflow `Build Windows 64-bit Installer` (หรือ push tag `v*`) ตัวติดตั้ง `.exe` และ `.msi` จะถูกเซ็นด้วย SHA-256 + Timestamp (`http://timestamp.digicert.com`) ให้อัตโนมัติ
+เมื่อตั้งค่าแล้ว ทุกครั้งที่รัน workflow `Build Windows 64-bit Installer` (หรือ push tag `v*`) ตัวติดตั้ง `.exe` และ `.msi` จะถูกเซ็นด้วย SHA-256 + Timestamp (`https://timestamp.digicert.com`) ให้อัตโนมัติใน job `sign-and-bundle` แยกจาก job build พร้อมสร้าง `SHA256SUMS.txt`
 
 *(ถ้ายังไม่ได้ใส่ Secrets ทั้งสองตัว workflow จะยัง build ไฟล์แบบ unsigned ให้ตามปกติ)*
 

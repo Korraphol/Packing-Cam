@@ -11,25 +11,29 @@ use db::Database;
 use recorder::CameraEngine;
 use std::fs;
 use std::sync::{Arc, Mutex, RwLock};
+use tauri::{
+    webview::{NewWindowResponse, PermissionResponse},
+    Emitter, Manager, WindowEvent,
+};
 
 fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
     let scheme = url.scheme();
-    if scheme == "tauri" || scheme == "https" {
+    if scheme == "tauri" {
         return true;
     }
     if scheme == "about" {
         return url.as_str() == "about:blank";
     }
-    if scheme == "http" {
-        if url.host_str() == Some("tauri.localhost") {
-            return true;
-        }
-        if cfg!(debug_assertions)
-            && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1"))
-            && url.port() == Some(5173)
-        {
-            return true;
-        }
+    let host = url.host_str().map(|h| h.to_ascii_lowercase());
+    if matches!(scheme, "http" | "https") && host.as_deref() == Some("tauri.localhost") {
+        return true;
+    }
+    if cfg!(debug_assertions)
+        && scheme == "http"
+        && matches!(host.as_deref(), Some("localhost") | Some("127.0.0.1"))
+        && url.port() == Some(5173)
+    {
+        return true;
     }
     false
 }
@@ -75,6 +79,17 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let app_state = window.state::<AppState>();
+                    if app_state.engine.is_recording() {
+                        api.prevent_close();
+                        let _ = window.emit("recording-close-blocked", ());
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let main_url = if cfg!(debug_assertions) {
                 tauri::WebviewUrl::External(
@@ -91,7 +106,9 @@ pub fn run() {
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(960.0, 640.0)
                 .resizable(true)
-                .on_navigation(|url| is_allowed_main_navigation(url))
+                .on_navigation(is_allowed_main_navigation)
+                .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
                 .build()?;
 
             Ok(())
@@ -106,9 +123,12 @@ pub fn run() {
             commands::list_videos,
             commands::toggle_pin_video,
             commands::open_video_in_explorer,
+            commands::export_video_as,
+            commands::verify_video_integrity,
             commands::pick_video_dir,
             commands::open_video_dir,
             commands::set_video_dir,
+            commands::set_work_url,
             commands::open_work_window,
         ])
         .run(tauri::generate_context!())
@@ -120,11 +140,20 @@ mod tests {
     use super::is_allowed_main_navigation;
 
     #[test]
-    fn navigation_guard_allows_app_and_https_blocks_file_and_plain_http() {
+    fn navigation_guard_allows_only_app_origins_and_blocks_external_sites() {
         assert!(is_allowed_main_navigation(
             &"http://tauri.localhost/index.html".parse().unwrap()
         ));
         assert!(is_allowed_main_navigation(
+            &"https://tauri.localhost/index.html".parse().unwrap()
+        ));
+        assert!(is_allowed_main_navigation(
+            &"tauri://localhost/index.html".parse().unwrap()
+        ));
+        assert!(is_allowed_main_navigation(
+            &"about:blank".parse().unwrap()
+        ));
+        assert!(!is_allowed_main_navigation(
             &"https://cloudapp.eflowsys.com/app".parse().unwrap()
         ));
         assert!(!is_allowed_main_navigation(

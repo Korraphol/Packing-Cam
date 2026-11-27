@@ -2,7 +2,15 @@ use chrono::{DateTime, Local};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf, Prefix};
+
+pub const MAX_RETENTION_DAYS: u32 = 3650;
+
+pub fn default_allowed_work_hosts() -> Vec<String> {
+    vec!["cloudapp.eflowsys.com".to_string()]
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -10,6 +18,10 @@ pub struct AppConfig {
     pub video_dir: PathBuf,
     pub retention_days: u32,
     pub db_file: PathBuf,
+    #[serde(default)]
+    pub work_url: String,
+    #[serde(default = "default_allowed_work_hosts")]
+    pub allowed_work_hosts: Vec<String>,
 }
 
 impl AppConfig {
@@ -20,17 +32,34 @@ impl AppConfig {
             video_dir: data_dir.join("videos"),
             retention_days: 30,
             db_file: data_dir.join("packing-cam.db"),
+            work_url: String::new(),
+            allowed_work_hosts: default_allowed_work_hosts(),
         };
 
         if let Ok(raw) = fs::read_to_string(&config_path) {
             if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
+                parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
                 if parsed.video_dir.as_os_str().is_empty()
                     || validate_video_dir(&parsed.video_dir).is_err()
                 {
                     parsed.video_dir = defaults.video_dir.clone();
                 }
-                if parsed.db_file.as_os_str().is_empty() {
+                if parsed.db_file.as_os_str().is_empty()
+                    || validate_db_file(&parsed.db_file).is_err()
+                {
                     parsed.db_file = defaults.db_file.clone();
+                }
+                parsed.allowed_work_hosts = sanitize_allowed_hosts(&parsed.allowed_work_hosts);
+                if !parsed.work_url.trim().is_empty() {
+                    if let Ok(valid_url) =
+                        validate_work_url(&parsed.work_url, &parsed.allowed_work_hosts)
+                    {
+                        parsed.work_url = valid_url.to_string();
+                    } else {
+                        parsed.work_url = String::new();
+                    }
+                } else {
+                    parsed.work_url = String::new();
                 }
                 return parsed;
             }
@@ -59,18 +88,95 @@ impl AppConfig {
         let config_path = config_dir.join("config.json");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("แปลง config ไม่สำเร็จ: {e}"))?;
-        fs::write(config_path, json).map_err(|e| format!("บันทึก config ไม่สำเร็จ: {e}"))
+        let tmp_path = config_dir.join(format!(
+            ".config.json.{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(json.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &config_path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("บันทึก config ไม่สำเร็จ: {err}"));
+        }
+        Ok(())
     }
 }
 
-pub fn validate_video_dir(raw: &Path) -> Result<PathBuf, String> {
+fn sanitize_allowed_hosts(hosts: &[String]) -> Vec<String> {
+    let cleaned: Vec<String> = hosts
+        .iter()
+        .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .collect();
+    if cleaned.is_empty() {
+        default_allowed_work_hosts()
+    } else {
+        cleaned
+    }
+}
+
+pub fn validate_work_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("รูปแบบ URL ของเว็บงานไม่ถูกต้อง".to_string());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "รูปแบบ URL ของเว็บงานไม่ถูกต้อง".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("เว็บงานต้องเป็น https:// เท่านั้น".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("ไม่อนุญาตให้ใส่ username/password ใน URL".to_string());
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("URL ไม่มีชื่อโฮสต์".to_string());
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return Err("ไม่อนุญาตให้ใช้ localhost หรือโดเมนภายในในเว็บงาน".to_string());
+    }
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if ip_candidate.parse::<IpAddr>().is_ok() {
+        return Err("ไม่อนุญาตให้ใช้ IP address เป็น URL เว็บงาน".to_string());
+    }
+
+    let allowed = sanitize_allowed_hosts(allowed_hosts);
+    let is_allowed = allowed
+        .iter()
+        .any(|pattern| host == *pattern || host.ends_with(&format!(".{pattern}")));
+    if !is_allowed {
+        return Err(format!(
+            "โดเมน '{host}' ไม่อยู่ในรายการเว็บงานที่อนุญาต ({})",
+            allowed.join(", ")
+        ));
+    }
+
+    Ok(parsed)
+}
+
+fn validate_path_structure(raw: &Path, empty_msg: &str) -> Result<(String, PathBuf), String> {
     let raw_str = raw.to_string_lossy();
     let trimmed = raw_str.trim();
     if trimmed.is_empty() {
-        return Err("ต้องระบุโฟลเดอร์เก็บวิดีโอ".to_string());
+        return Err(empty_msg.to_string());
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("เส้นทางโฟลเดอร์มีอักขระควบคุมที่ไม่อนุญาต".to_string());
+    if raw_str.chars().any(|c| c.is_control()) {
+        return Err("เส้นทางไฟล์มีอักขระควบคุมที่ไม่อนุญาต".to_string());
     }
     if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
         return Err("ไม่อนุญาตให้ใช้โฟลเดอร์เครือข่าย (UNC path)".to_string());
@@ -78,7 +184,7 @@ pub fn validate_video_dir(raw: &Path) -> Result<PathBuf, String> {
 
     let path = Path::new(trimmed);
     if !path.is_absolute() {
-        return Err("ต้องระบุเป็นเส้นทางแบบเต็ม (เช่น D:\\PackingCam\\videos)".to_string());
+        return Err("ต้องระบุเป็นเส้นทางแบบเต็ม (absolute path)".to_string());
     }
     if path.parent().is_none() {
         return Err("ไม่อนุญาตให้ใช้โฟลเดอร์รากของไดรฟ์โดยตรง".to_string());
@@ -96,33 +202,124 @@ pub fn validate_video_dir(raw: &Path) -> Result<PathBuf, String> {
                 _ => {}
             },
             Component::ParentDir => {
-                return Err("ไม่อนุญาตให้มี '..' ในเส้นทางโฟลเดอร์".to_string());
+                return Err("ไม่อนุญาตให้มี '..' ในเส้นทาง".to_string());
             }
             _ => {}
         }
     }
 
-    if is_blocked_system_dir(trimmed) {
-        return Err("ไม่อนุญาตให้เก็บวิดีโอในโฟลเดอร์ระบบ".to_string());
-    }
-
-    Ok(path.to_path_buf())
+    Ok((trimmed.to_string(), path.to_path_buf()))
 }
 
-fn is_blocked_system_dir(trimmed: &str) -> bool {
-    let normalized = trimmed.replace('\\', "/");
-    let without_drive = if normalized.as_bytes().get(1) == Some(&b':') {
-        &normalized[2..]
-    } else {
-        normalized.as_str()
-    };
-    let lower = without_drive.trim_end_matches('/').to_ascii_lowercase();
+pub fn validate_video_dir(raw: &Path) -> Result<PathBuf, String> {
+    let (trimmed, path) = validate_path_structure(raw, "ต้องระบุโฟลเดอร์เก็บวิดีโอ")?;
+    if is_blocked_system_dir(&trimmed) {
+        return Err("ไม่อนุญาตให้เก็บวิดีโอในโฟลเดอร์ระบบ".to_string());
+    }
+    Ok(path)
+}
 
+pub fn validate_db_file(raw: &Path) -> Result<PathBuf, String> {
+    let (trimmed, path) = validate_path_structure(raw, "ต้องระบุที่เก็บฐานข้อมูล")?;
+    let is_db_ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("db"))
+        .unwrap_or(false);
+    if !is_db_ext {
+        return Err("ไฟล์ฐานข้อมูลต้องมีนามสกุล .db".to_string());
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err("ไม่อนุญาตให้ใช้ symlink เป็นไฟล์ฐานข้อมูล".to_string());
+        }
+    }
+    if is_blocked_system_dir(&trimmed) {
+        return Err("ไม่อนุญาตให้เก็บฐานข้อมูลในโฟลเดอร์ระบบ".to_string());
+    }
+    Ok(path)
+}
+
+pub fn resolve_safe_video_path(base_dir: &Path, clean_rel: &Path) -> Result<PathBuf, String> {
+    validate_video_dir(base_dir)?;
+    let canon_base = fs::canonicalize(base_dir)
+        .map_err(|_| "ไม่พบโฟลเดอร์เก็บวิดีโอ".to_string())?;
+    let candidate = canon_base.join(clean_rel);
+    let sym_meta = fs::symlink_metadata(&candidate)
+        .map_err(|_| "ไม่พบไฟล์วิดีโอในเครื่อง".to_string())?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err("ไฟล์วิดีโอไม่ถูกต้องหรือเป็น symlink".to_string());
+    }
+    let canon_file = fs::canonicalize(&candidate)
+        .map_err(|_| "ไม่พบไฟล์วิดีโอในเครื่อง".to_string())?;
+    if !canon_file.starts_with(&canon_base) {
+        return Err("เส้นทางไฟล์อยู่นอกโฟลเดอร์วิดีโอที่อนุญาต".to_string());
+    }
+    Ok(canon_file)
+}
+
+fn strip_verbatim_prefix(raw: &str) -> &str {
+    raw.strip_prefix("\\\\?\\").unwrap_or(raw)
+}
+
+fn normalize_for_system_check(raw: &str) -> (String, String) {
+    let stripped = strip_verbatim_prefix(raw);
+    let replaced = stripped.replace('\\', "/");
+    let (drive_prefix, rest) = if replaced.as_bytes().get(1) == Some(&b':') {
+        (replaced[..2].to_ascii_lowercase(), &replaced[2..])
+    } else {
+        (String::new(), replaced.as_str())
+    };
+
+    let cleaned_segments: Vec<String> = rest
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| seg.trim_end_matches(['.', ' ']).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let rel_lower = if cleaned_segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", cleaned_segments.join("/"))
+    };
+    let full_lower = if drive_prefix.is_empty() {
+        rel_lower.clone()
+    } else {
+        format!("{drive_prefix}{rel_lower}")
+    };
+    (rel_lower, full_lower)
+}
+
+fn resolve_via_existing_ancestor(path: &Path) -> Option<String> {
+    let mut remainder: Vec<String> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if cursor.exists() {
+            let canon = fs::canonicalize(cursor).ok()?;
+            let mut joined = canon;
+            for seg in remainder.iter().rev() {
+                joined.push(seg);
+            }
+            return Some(strip_verbatim_prefix(&joined.to_string_lossy()).to_string());
+        }
+        let name = cursor.file_name()?.to_string_lossy().into_owned();
+        remainder.push(name);
+        cursor = cursor.parent()?;
+    }
+}
+
+fn is_blocked_normalized(rel_lower: &str, full_lower: &str) -> bool {
     const BLOCKED_PREFIXES: &[&str] = &[
         "/windows",
         "/program files",
         "/program files (x86)",
         "/programdata",
+        "/progra~1",
+        "/progra~2",
+        "/progra~3",
+        "/docume~1",
+        "/documents and settings",
         "/recovery",
         "/system volume information",
         "/$recycle.bin",
@@ -136,31 +333,63 @@ fn is_blocked_system_dir(trimmed: &str) -> bool {
     ];
 
     for prefix in BLOCKED_PREFIXES {
-        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+        if rel_lower == *prefix || rel_lower.starts_with(&format!("{prefix}/")) {
             return true;
         }
     }
 
-    if lower == "/var" || lower == "/private/var" || lower == "/private/etc" || lower.starts_with("/private/etc/") {
+    if rel_lower == "/var"
+        || rel_lower == "/private/var"
+        || rel_lower == "/private/etc"
+        || rel_lower.starts_with("/private/etc/")
+    {
         return true;
     }
 
-    let full_lower = normalized.trim_end_matches('/').to_ascii_lowercase();
-    for env_key in ["WINDIR", "SYSTEMROOT", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"] {
+    for env_key in [
+        "WINDIR",
+        "SYSTEMROOT",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "PROGRAMDATA",
+    ] {
         if let Some(val) = std::env::var_os(env_key) {
-            let env_norm = val
-                .to_string_lossy()
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
-            if !env_norm.is_empty()
-                && (full_lower == env_norm || full_lower.starts_with(&format!("{env_norm}/")))
+            let val_str = val.to_string_lossy();
+            let (_, env_full) = normalize_for_system_check(&val_str);
+            if !env_full.is_empty()
+                && env_full != "/"
+                && (full_lower == env_full || full_lower.starts_with(&format!("{env_full}/")))
             {
                 return true;
+            }
+            if let Ok(canon_env) = fs::canonicalize(Path::new(&*val_str)) {
+                let (_, canon_env_full) =
+                    normalize_for_system_check(&canon_env.to_string_lossy());
+                if !canon_env_full.is_empty()
+                    && canon_env_full != "/"
+                    && (full_lower == canon_env_full
+                        || full_lower.starts_with(&format!("{canon_env_full}/")))
+                {
+                    return true;
+                }
             }
         }
     }
 
+    false
+}
+
+fn is_blocked_system_dir(trimmed: &str) -> bool {
+    let (rel_lower, full_lower) = normalize_for_system_check(trimmed);
+    if is_blocked_normalized(&rel_lower, &full_lower) {
+        return true;
+    }
+    if let Some(canon_str) = resolve_via_existing_ancestor(Path::new(trimmed)) {
+        let (canon_rel, canon_full) = normalize_for_system_check(&canon_str);
+        if is_blocked_normalized(&canon_rel, &canon_full) {
+            return true;
+        }
+    }
     false
 }
 
@@ -181,7 +410,9 @@ pub fn read_installer_video_dir(path: &Path) -> Option<PathBuf> {
     let bytes = fs::read(path).ok()?;
     let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -301,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_video_dir_rejects_unsafe_paths() {
+    fn validate_video_dir_rejects_unsafe_and_obfuscated_system_paths() {
         assert!(validate_video_dir(Path::new("")).is_err());
         assert!(validate_video_dir(Path::new("relative/videos")).is_err());
         assert!(validate_video_dir(Path::new("\\\\fileserver\\share\\videos")).is_err());
@@ -311,6 +542,8 @@ mod tests {
         {
             assert!(validate_video_dir(Path::new("C:\\")).is_err());
             assert!(validate_video_dir(Path::new("C:\\Windows\\System32")).is_err());
+            assert!(validate_video_dir(Path::new("C:\\Windows.\\Temp")).is_err());
+            assert!(validate_video_dir(Path::new("C:\\PROGRA~1\\PackingCam")).is_err());
             assert!(validate_video_dir(Path::new("C:\\Program Files\\PackingCam")).is_err());
             assert!(validate_video_dir(Path::new("D:\\PackingCam\\videos")).is_ok());
         }
@@ -319,9 +552,42 @@ mod tests {
         {
             assert!(validate_video_dir(Path::new("/")).is_err());
             assert!(validate_video_dir(Path::new("/etc/packing-cam")).is_err());
+            assert!(validate_video_dir(Path::new("/etc./packing-cam")).is_err());
             assert!(validate_video_dir(Path::new("/System/Library")).is_err());
             assert!(validate_video_dir(Path::new("/tmp/packing-cam-videos")).is_ok());
         }
+    }
+
+    #[test]
+    fn validate_db_file_requires_db_extension_and_safe_path() {
+        assert!(validate_db_file(Path::new("")).is_err());
+        assert!(validate_db_file(Path::new("relative.db")).is_err());
+        assert!(validate_db_file(Path::new("\\\\server\\share\\x.db")).is_err());
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(validate_db_file(Path::new("/tmp/packing-cam.txt")).is_err());
+            assert!(validate_db_file(Path::new("/etc/packing-cam.db")).is_err());
+            assert!(validate_db_file(Path::new("/tmp/packing-cam.db")).is_ok());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert!(validate_db_file(Path::new("D:\\PackingCam\\data.txt")).is_err());
+            assert!(validate_db_file(Path::new("C:\\Windows\\packing-cam.db")).is_err());
+            assert!(validate_db_file(Path::new("D:\\PackingCam\\packing-cam.db")).is_ok());
+        }
+    }
+
+    #[test]
+    fn validate_work_url_enforces_https_allowlist_and_blocks_userinfo_and_ips() {
+        let allowed = default_allowed_work_hosts();
+        assert!(validate_work_url("https://cloudapp.eflowsys.com/cm_login/index", &allowed).is_ok());
+        assert!(validate_work_url("https://sub.cloudapp.eflowsys.com/wms", &allowed).is_ok());
+        assert!(validate_work_url("http://cloudapp.eflowsys.com", &allowed).is_err());
+        assert!(validate_work_url("https://evil.example/phish", &allowed).is_err());
+        assert!(validate_work_url("https://cloudapp.eflowsys.com@evil.example/", &allowed).is_err());
+        assert!(validate_work_url("https://127.0.0.1:8443/", &allowed).is_err());
+        assert!(validate_work_url("https://192.168.1.10/", &allowed).is_err());
+        assert!(validate_work_url("https://localhost/app", &allowed).is_err());
     }
 
     #[test]

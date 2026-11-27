@@ -10,9 +10,12 @@ fn main() {
             "list_videos",
             "toggle_pin_video",
             "open_video_in_explorer",
+            "export_video_as",
+            "verify_video_integrity",
             "pick_video_dir",
             "open_video_dir",
             "set_video_dir",
+            "set_work_url",
             "open_work_window",
         ]),
     );

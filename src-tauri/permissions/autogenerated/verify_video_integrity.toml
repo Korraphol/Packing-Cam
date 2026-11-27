@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-verify-video-integrity"
+description = "Enables the verify_video_integrity command without any pre-configured scope."
+commands.allow = ["verify_video_integrity"]
+
+[[permission]]
+identifier = "deny-verify-video-integrity"
+description = "Denies the verify_video_integrity command without any pre-configured scope."
+commands.deny = ["verify_video_integrity"]

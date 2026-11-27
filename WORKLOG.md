@@ -311,3 +311,39 @@
 ## [2026-11-27] Antigravity | release v1.0.4 — อัปเวอร์ชันและออก tag v1.0.4
 
 - อัปเวอร์ชันเป็น `1.0.4` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, และ `README.md` เพื่อปล่อยเวอร์ชันที่รวมข้อตกลง License ใหม่และหน้าต่าง `LicenseModal` พร้อมทั้งเอกสารรีวิวรอบ 2 (`docs/07-security-review.md`)
+
+## [2026-11-28] Antigravity | security review round 3 (v1.0.4) — ยืนยันรอบ 2 + พบช่องโหว่/บั๊กเพิ่มใน `docs/08-security-review.md` (ไม่ได้แก้โค้ด)
+
+- ยืนยันผลรีวิวรอบ 2 (`docs/07-security-review.md`): `M1–M4` และ `L1–L4` (`S1–S7`) ยังเปิดอยู่ทั้งหมดใน v1.0.4 (`7f875bc`); ส่วนที่เพิ่มใหม่ใน v1.0.4 (`LICENSE`, `src-tauri/LICENSE.rtf`, `LicenseModal.jsx`) ปลอดภัยดี
+- พบประเด็นใหม่ `N1–N9` และจุดปรับปรุงต่อยอด `N10`:
+  - `N1`: `import_legacy_sidecars` ไม่ validate `created_at` (ทำให้ลบคลิปทันทีใน tick แรกหรือข้าม retention ได้), เชื่อ `sha256` จาก JSON โดยไม่ verify, และอ่าน JSON ไม่จำกัดขนาด
+  - `N2`: `retention_days` ใน `config.json` ไม่จำกัดขอบเขตทำให้ `retention.rs` panic (`DateTime - TimeDelta overflowed`) จน background task ตายเงียบ ๆ
+  - `N3`: `libsqlite3-sys 0.30.1` (`rusqlite 0.32.1`) ติด `RUSTSEC-2026-0459` (`CVE-2026-119375` — uninitialized page-cache memory เมื่อเปิด DB กับ `-wal` ที่คราฟต์มา); `chrono 0.4.45` ติดสถานะ `unmaintained` (`RUSTSEC-2026-0543`)
+  - `N4`: ขาด `.on_new_window()` guard, ไม่จำกัด WebView2 `PermissionRequested`, และ `normalizeUrl`/`open_work_window` ยังรับ URL userinfo (`user@host`) กับ loopback/private IP
+  - `N5`: บั๊กใน `recorder.rs`/`commands.rs` (COM `IMFActivate` refcount leak, `.tmp.mp4` 0-byte leak, `StopCamera`/`StartCamera` ระหว่างอัดทำให้คลิปไม่เข้า SQLite, `encode_preview_jpeg` ขาดตรวจ `row_bytes >= width * 4`, `stop_recording` อ่าน `video_dir` ตอนจบคลิป)
+  - `N6–N9`: NSIS default `$INSTDIR\videos` ชน `validate_video_dir` แบบ Per-Machine, `is_blocked_system_dir` ข้ามได้ด้วย 8.3/trailing dot, cross-origin `<a download>` + media server hardening, และ SQLite `busy_timeout`/atomic config save
+- ผลการตรวจสอบ:
+  - `npm test` — 5 passed, 0 failed
+  - `npm audit` — 0 vulnerabilities
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 11 passed, 0 failed
+  - OSV.dev advisory scan (543 crates ใน `Cargo.lock`) — พบ 7 affected crates (รายละเอียดใน `docs/08-security-review.md`)
+  - Isolated PoC unit tests (scratch copy นอก repo) — ยืนยัน `N1`, `N2` และ `N7`
+  - หมายเหตุ: ยังไม่ได้ทดสอบรันจริงบน Windows 10/11 64-bit
+
+## [2026-11-28] Antigravity | security & stability hardening round 2+3 (`docs/08-security-review.md`) — ผ่าน
+
+- แก้ไขประเด็นจากรีวิวรอบ 2 และ 3 (`S1`–`S16` / `N1`–`N10`) ครบทุกส่วน:
+  - **Sidecars & Retention (`N1`, `N2`, `S6`, `S8`, `S9`):** validate `created_at` (RFC 3339 / fallback `modified()`), คำนวณ SHA-256 ใหม่เสมอ, จำกัด JSON <= 64 KB; clamp `retention_days` (0..=3650) + `checked_sub_signed`, validate `base_dir`, ลบ temp เฉพาะ `.pcam-*.tmp.mp4`
+  - **SQLite & Config (`N3`, `N7`, `N9`, `S6`, `S10`, `S13`, `S15`):** อัปเกรด `rusqlite 0.41.1` (`libsqlite3-sys 0.39.1` แก้ `CVE-2026-119375`), `PRAGMA busy_timeout = 5000`, escape `LIKE` (`ESCAPE '\'`) + pagination `offset`, validate `db_file`, canonicalize ancestor + trailing `.` / 8.3 names ใน `is_blocked_system_dir`, atomic `AppConfig::save()` และปรับ `nsis/hooks.nsh` ใช้ `$LOCALAPPDATA\PackingCam\videos`
+  - **Tauri / WebView2 Hardening (`S1`, `S4`, `S11`, `S16`, `N4`):** จำกัด `is_allowed_main_navigation` เฉพาะ origin ของแอป, CSP `frame-src 'none'`, ตัด iframe ในหน้าหลักเป็นปุ่มเปิดหน้าต่าง `work-site`, เพิ่ม `.on_new_window()` + `.on_permission_request(Deny)`, allowlist `allowed_work_hosts` + `validate_work_url` (บล็อก userinfo/localhost/IP), close guard (`CloseRequested`) ขณะกำลังอัด
+  - **Recorder, Media Server & Commands (`S3`, `S5`, `S12`, `S14`, `N5`, `N8`, `N10`):** RAII `ComDeviceArray`, `TempFileGuard`, `encode_preview_jpeg` bounds, บล็อกเปลี่ยน/ปิดกล้อง/เปลี่ยนโฟลเดอร์ขณะอัด, เก็บ `base_dir` ใน `RecordingMeta`, คืน error หาก SHA-256 ล้มเหลว, `SHOpenFolderAndSelectItems`, media server ตรวจ `Host` + constant-time token + MJPEG Semaphore 4 + `spawn_blocking` + DB-backed containment, เพิ่ม `export_video_as`, `verify_video_integrity`, `set_work_url`, low-disk guard (< 500 MB block / < 2 GB warn), pagination UI และแยก `videoDirError`
+  - **CI Hardening (`S2`, `S7`, `N10`):** เพิ่ม `src-tauri/audit.toml`, แยก `build-windows` (ไม่มี secrets) กับ `sign-and-bundle` (`npm ci --ignore-scripts`, `https://timestamp.digicert.com`, `tauri bundle --no-binary-patching`, `SHA256SUMS.txt`), `rustsec/audit-check@v2.0.0`, `cargo clippy -- -D warnings`
+- ผลการตรวจสอบหลังแก้ไขสุดท้าย (ก่อนลบ build caches `src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `ruby -ryaml` (`.github/workflows/build-windows.yml`) + JSON check — OK
+  - `npm audit` — 0 vulnerabilities
+  - `npm test` — 5 passed, 0 failed
+  - `npm run build` — passed (40 modules, built in 309ms)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 16 passed, 0 failed
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)
