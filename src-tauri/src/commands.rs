@@ -1,6 +1,5 @@
 use crate::config::{build_video_rel_path, disk_free_bytes, AppConfig};
 use crate::db::{Database, NewVideo, VideoRecord};
-use crate::license::{activate_license as activate_lic, read_license_status, LicenseStatus};
 use crate::recorder::{ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine, RecordingMeta};
 use chrono::Local;
 use serde::Serialize;
@@ -25,7 +24,6 @@ pub struct RuntimeInfo {
     pub preview_url: String,
     pub video_dir: String,
     pub retention_days: u32,
-    pub enforce_license: bool,
     pub disk_free_bytes: Option<u64>,
 }
 
@@ -93,7 +91,6 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Strin
         preview_url: format!("{}/media/{}/preview.mjpeg", state.media_base_url, state.media_token),
         video_dir: cfg.video_dir.to_string_lossy().to_string(),
         retention_days: cfg.retention_days,
-        enforce_license: cfg.enforce_license,
         disk_free_bytes: free,
     })
 }
@@ -142,13 +139,6 @@ pub fn start_recording(
         .lock()
         .map_err(|_| "config lock poisoned".to_string())?
         .clone();
-
-    if cfg.enforce_license {
-        let status = read_license_status(&cfg.license_file, cfg.enforce_license);
-        if !status.valid {
-            return Err("ต้องเปิดใช้งาน license ก่อนบันทึกวิดีโอ".to_string());
-        }
-    }
 
     let rel_path = build_video_rel_path(&trimmed_order, Local::now());
     let final_path = cfg.video_dir.join(&rel_path);
@@ -240,26 +230,6 @@ pub fn open_video_in_explorer(state: State<'_, AppState>, file: String) -> Resul
     {
         Err("คำสั่งเปิด Explorer รองรับบน Windows เท่านั้น".to_string())
     }
-}
-
-#[tauri::command]
-pub fn get_license(state: State<'_, AppState>) -> Result<LicenseStatus, String> {
-    let cfg = state
-        .config
-        .lock()
-        .map_err(|_| "config lock poisoned".to_string())?
-        .clone();
-    Ok(read_license_status(&cfg.license_file, cfg.enforce_license))
-}
-
-#[tauri::command]
-pub fn activate_license(state: State<'_, AppState>, key: String) -> Result<LicenseStatus, String> {
-    let cfg = state
-        .config
-        .lock()
-        .map_err(|_| "config lock poisoned".to_string())?
-        .clone();
-    activate_lic(&cfg.license_file, &key, cfg.enforce_license)
 }
 
 #[tauri::command]

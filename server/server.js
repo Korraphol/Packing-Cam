@@ -8,7 +8,6 @@ import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:
 import { extname, join, resolve, sep } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
-import { activateLicense, isEnforced, LicenseError, readLicenseStatus } from './license.js'
 
 const HOST = '127.0.0.1'
 const PORT = Number(process.env.PORT ?? 3001)
@@ -430,39 +429,6 @@ export function createApp(options = {}) {
       return sendJson(res, 200, {
         data: { status: 'ok', service: 'packing-cam' },
       })
-    }
-
-    if (req.method === 'GET' && url.pathname === '/api/license') {
-      return sendJson(res, 200, { data: await readLicenseStatus() })
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/license') {
-      try {
-        const body = await readJson(req)
-        const key = typeof body.key === 'string' ? body.key.trim() : ''
-        if (!key) {
-          return sendError(res, 400, 'MISSING_LICENSE_KEY', 'ต้องระบุ license key')
-        }
-        return sendJson(res, 201, { data: await activateLicense(key) })
-      } catch (err) {
-        const code = err instanceof LicenseError ? err.code : 'INVALID_LICENSE'
-        const message = err instanceof Error ? err.message : 'เปิดใช้งาน license ไม่สำเร็จ'
-        return sendError(res, 400, code, message)
-      }
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/captures' && isEnforced()) {
-      const license = await readLicenseStatus()
-      if (!license.valid) {
-        return sendError(res, 402, 'LICENSE_REQUIRED', 'ต้องเปิดใช้งาน license ก่อนบันทึกภาพ')
-      }
-    }
-
-    if (req.method === 'POST' && url.pathname === '/api/videos' && isEnforced()) {
-      const license = await readLicenseStatus()
-      if (!license.valid) {
-        return sendError(res, 402, 'LICENSE_REQUIRED', 'ต้องเปิดใช้งาน license ก่อนบันทึกวิดีโอ')
-      }
     }
 
     if (req.method === 'GET' && url.pathname === '/api/videos') {

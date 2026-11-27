@@ -22,8 +22,6 @@ tokio-util = { version = "0.7", features = ["io"] }
 futures-util = "0.3"
 axum = "0.7"
 rusqlite = { version = "0.32", features = ["bundled"] }
-ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem"] }
-base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 directories = "5"

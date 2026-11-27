@@ -26,14 +26,6 @@ videos/*.mp4 + *.json metadata
 - ไม่มี dependency ฐานข้อมูลใน v1
 - เริ่มง่ายและต่อยอดได้
 
-## License
-
-- License key เซ็นด้วย Ed25519; private key อยู่บนเครื่องเจ้าของเท่านั้น
-- Server ตรวจด้วย public key ที่ `server/license-public.pem`
-- สถานะเก็บใน `license.json` (local, ไม่ commit)
-- `LICENSE_ENFORCE=true` → บล็อก POST captures/videos ถ้า license ไม่ valid
-- UI อยู่ในแท็บตั้งค่า → License; footer แสดงเครดิตเจ้าของ
-
 ## ข้อจำกัด
 
 - ไม่มี auth

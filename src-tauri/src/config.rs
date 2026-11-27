@@ -9,8 +9,6 @@ use std::path::{Path, PathBuf};
 pub struct AppConfig {
     pub video_dir: PathBuf,
     pub retention_days: u32,
-    pub enforce_license: bool,
-    pub license_file: PathBuf,
     pub db_file: PathBuf,
 }
 
@@ -21,10 +19,6 @@ impl AppConfig {
         let defaults = Self {
             video_dir: data_dir.join("videos"),
             retention_days: 30,
-            enforce_license: std::env::var("LICENSE_ENFORCE")
-                .map(|v| v == "true")
-                .unwrap_or(false),
-            license_file: config_dir.join("license.json"),
             db_file: data_dir.join("packing-cam.db"),
         };
 
@@ -32,9 +26,6 @@ impl AppConfig {
             if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
                 if parsed.video_dir.as_os_str().is_empty() {
                     parsed.video_dir = defaults.video_dir.clone();
-                }
-                if parsed.license_file.as_os_str().is_empty() {
-                    parsed.license_file = defaults.license_file.clone();
                 }
                 if parsed.db_file.as_os_str().is_empty() {
                     parsed.db_file = defaults.db_file.clone();

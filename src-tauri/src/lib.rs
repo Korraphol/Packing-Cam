@@ -1,7 +1,6 @@
 pub mod commands;
 pub mod config;
 pub mod db;
-pub mod license;
 pub mod media_server;
 pub mod recorder;
 pub mod retention;
@@ -64,8 +63,6 @@ pub fn run() {
             commands::list_videos,
             commands::toggle_pin_video,
             commands::open_video_in_explorer,
-            commands::get_license,
-            commands::activate_license,
             commands::set_video_dir,
         ])
         .run(tauri::generate_context!())

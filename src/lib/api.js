@@ -56,34 +56,6 @@ export async function listVideos(order = '', limit = 50) {
   return body.data
 }
 
-export async function getLicense() {
-  if (isTauriRuntime()) {
-    return tauriInvoke('get_license')
-  }
-  const res = await fetch('/api/license')
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    throw new Error(body?.error?.message ?? `HTTP ${res.status}`)
-  }
-  return body.data
-}
-
-export async function activateLicense(key) {
-  if (isTauriRuntime()) {
-    return tauriInvoke('activate_license', { key })
-  }
-  const res = await fetch('/api/license', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ key }),
-  })
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    throw new Error(body?.error?.message ?? `HTTP ${res.status}`)
-  }
-  return body.data
-}
-
 export function getRuntimeInfo() {
   return tauriInvoke('get_runtime_info')
 }

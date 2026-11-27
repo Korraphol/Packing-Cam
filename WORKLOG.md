@@ -221,3 +221,13 @@
 - `npm run build` — success (36 modules, `dist/` built in 332ms)
 - `cargo test --manifest-path src-tauri/Cargo.toml` — 6 passed, 0 failed, 0 warnings
 - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)
+
+## [2026-11-27] Antigravity | remove license + add internal self-signed code signing — ถอดระบบ license และเพิ่ม Self-Signed Code Signing ใช้ภายใน
+
+- ถอดระบบ license activation ออกทั้งหมดทั้งฝั่ง Node.js/React (`server/license.js`, `server/license.test.js`, `server/license-public.pem`, `scripts/issue-license.mjs`, `src/components/LicenseSettings.jsx`) และฝั่ง Rust (`src-tauri/src/license.rs`, `ed25519-dalek`, `base64`)
+- อัปเดต `server/server.js`, `src/lib/api.js`, `src/App.jsx`, `src/styles.css`, `src-tauri/src/config.rs`, `src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `.env.example`, `package.json` และเอกสาร (`docs/02-architecture.md`, `docs/03-api.md`, `docs/04-windows-rust-port-plan.md`, `README.md`, `TODO.md`)
+- เพิ่มสคริปต์สร้าง/ติดตั้ง Self-Signed Code Signing Certificate สำหรับใช้ภายในองค์กร (`scripts/windows-self-sign.ps1`), คู่มือ (`docs/05-self-signed-code-signing.md`), อัปเดต `.gitignore` กันไฟล์ `*.pfx` / `*.cer` และเพิ่ม step เซ็นไฟล์อัตโนมัติใน `.github/workflows/build-windows.yml` เมื่อตั้งค่า GitHub Secrets (`WINDOWS_SIGN_PFX_BASE64`, `WINDOWS_SIGN_PFX_PASSWORD`)
+- `npm test` — 15 passed, 0 failed, 0 skipped
+- `npm run build` — success (35 modules, `dist/` built in 305ms)
+- `cargo test --manifest-path src-tauri/Cargo.toml` — 5 passed, 0 failed, 0 warnings
+- `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)

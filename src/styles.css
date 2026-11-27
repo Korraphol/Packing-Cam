@@ -550,12 +550,6 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 .notes li + li { margin-top: 4px; }
 code { color: #7dd3fc; }
 
-.license-settings {
-  margin-top: 14px;
-  padding-top: 12px;
-  border-top: 1px solid #1e293b;
-}
-
 .work-site-settings {
   margin-bottom: 14px;
   padding-bottom: 12px;
@@ -621,69 +615,6 @@ code { color: #7dd3fc; }
   color: #6ee7b7;
   font-size: 11px;
 }
-
-.license-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.license-head h3 {
-  margin: 0;
-  font-size: 13px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: #94a3b8;
-}
-
-.license-badge {
-  border-radius: 999px;
-  padding: 3px 8px;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.license-badge.valid { background: #052e2b; color: #6ee7b7; }
-.license-badge.invalid { background: #3f1d1d; color: #fca5a5; }
-
-.license-details {
-  margin: 10px 0 0;
-  display: grid;
-  gap: 7px;
-}
-
-.license-details div { display: grid; gap: 2px; }
-.license-details dt { color: #94a3b8; font-size: 11px; }
-.license-details dd { margin: 0; color: #e2e8f0; font-size: 12px; }
-
-.license-form {
-  display: grid;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.license-form label {
-  display: grid;
-  gap: 5px;
-  color: #94a3b8;
-  font-size: 11px;
-}
-
-.license-form input {
-  min-width: 0;
-  padding: 8px 9px;
-  border: 1px solid #334155;
-  border-radius: 9px;
-  background: #0f172a;
-  color: #e2e8f0;
-  font: inherit;
-}
-
-.license-muted { margin: 0; color: #94a3b8; font-size: 11px; }
-.license-warning { margin: 0; color: #fbbf24; font-size: 11px; }
-.license-ok { margin: 8px 0 0; color: #6ee7b7; font-size: 11px; }
-.license-error { margin: 8px 0 0; color: #fca5a5; font-size: 11px; }
 
 .app-footer {
   display: flex;

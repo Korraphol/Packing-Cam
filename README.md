@@ -2,7 +2,7 @@
 
 กล้องสำหรับสถานีแพ็กสินค้า — เปิดกล้องผ่านเบราว์เซอร์ สแกนบาร์โค้ด/QR เพื่อเริ่ม–จบคลิป และบันทึกวิดีโอลงเครื่อง
 
-**ฟีเจอร์:** camera preview · เลือกกล้อง · ปรับความละเอียด 720p–4K · FPS 15–60 · แท็บตั้งค่า · สแกนบาร์โค้ด/QR เริ่ม–จบคลิป · อัดวิดีโอ · ค้นหาคลิปย้อนหลัง · preview/ดาวน์โหลด · retention 30 วัน · **เว็บงานในหน้าเดียว (iframe)** · **auto-fill + เต็มจอ** · **ลิงก์เว็บงานจำในเครื่อง** · **EFLOW proxy สำหรับ cloudapp.eflowsys.com** · **license activation**
+**ฟีเจอร์:** camera preview · เลือกกล้อง · ปรับความละเอียด 720p–4K · FPS 15–60 · แท็บตั้งค่า · สแกนบาร์โค้ด/QR เริ่ม–จบคลิป · อัดวิดีโอ · ค้นหาคลิปย้อนหลัง · preview/ดาวน์โหลด · retention 30 วัน · **เว็บงานในหน้าเดียว (iframe)** · **auto-fill + เต็มจอ** · **ลิงก์เว็บงานจำในเครื่อง** · **EFLOW proxy สำหรับ cloudapp.eflowsys.com**
 
 > สถานะ: **v1 prototype** · P0 ครบ · ยังไม่มี auth (ใช้ในเครื่อง/วง LAN ที่ควบคุมได้)
 
@@ -35,24 +35,6 @@ Chrome จะไม่ส่ง cookie ทำให้หน้า login สั�
 ถ้าเปิดแอปจากเครื่องอื่นใน LAN ให้ตั้ง `EFLOW_PROXY_HOST=0.0.0.0` และเปิดพอร์ต 3002
 **ห้าม expose proxy นี้ออกอินเทอร์เน็ต** เพราะเป็นช่องทางผ่านไปยังระบบงานโดยไม่มี auth ของ proxy เอง
 
-## License
-
-ซอฟต์แวร์นี้เป็น proprietary ของ **Korraphol Dararattanasilp** ตามไฟล์ `LICENSE`
-หน้าเว็บแสดงเครดิตที่ footer และมีระบบ activation key ในแท็บ **ตั้งค่า → License**
-
-ออก license key (ทำบนเครื่องเจ้าของเท่านั้น):
-
-```sh
-npm run license:issue -- --name "ชื่อผู้ถือ license" --days 365
-```
-
-- private key อยู่ที่ `~/.packing-cam-license-private.pem` (ไม่เข้า git)
-- public key อยู่ที่ `server/license-public.pem`
-- key ที่ออกแล้วนำไปวางในช่อง License แล้วกดเปิดใช้งาน
-- ไฟล์ `license.json` เก็บสถานะบนเครื่องและไม่เข้า git
-- ค่าเริ่มต้น `LICENSE_ENFORCE=false` (แสดงสถานะแต่ยังไม่บล็อก)
-- ตั้ง `LICENSE_ENFORCE=true` ใน `.env` เพื่อบังคับใช้ก่อนบันทึกภาพ/วิดีโอ
-
 ## คำสั่ง
 
 | คำสั่ง | ทำอะไร |
@@ -60,13 +42,14 @@ npm run license:issue -- --name "ชื่อผู้ถือ license" --days 
 | `npm run dev` | รัน API + EFLOW proxy + Vite พร้อมกัน |
 | `npm run server` | รันเฉพาะ API (โหลด `.env` อัตโนมัติถ้ามี และเสิร์ฟ `dist/` ในโหมด production) |
 | `npm run proxy` | รันเฉพาะ EFLOW proxy (โหลด `.env` อัตโนมัติถ้ามี) |
-| `npm test` | ทดสอบ API, License, EFLOW proxy และ URL helpers |
+| `npm test` | ทดสอบ API, EFLOW proxy และ URL helpers |
 | `npm run build` | build production ลง `dist/` |
 
 ## เอกสาร
 
 - [Requirements](docs/01-requirements.md) · [Architecture](docs/02-architecture.md) · [API Contract](docs/03-api.md)
 - [แผนพอร์ต Windows 64-bit (Rust + Tauri v2)](docs/04-windows-rust-port-plan.md)
+- [คู่มือ Self-Signed Code Signing ใช้ภายในองค์กร](docs/05-self-signed-code-signing.md)
 
 ## Windows 64-bit Desktop (Rust + Tauri v2)
 

@@ -1,10 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import BrowserPanel from './components/BrowserPanel.jsx'
 import CameraPreview from './components/CameraPreview.jsx'
-import LicenseSettings from './components/LicenseSettings.jsx'
 import WorkSiteSettings from './components/WorkSiteSettings.jsx'
 import {
-  getLicense,
   getRuntimeInfo,
   listNativeCameras,
   listVideos,
@@ -150,7 +148,6 @@ export default function App() {
   const [fps, setFps] = useState(initialSettings.fps)
   const [activeTab, setActiveTab] = useState('capture')
   const [workUrl, setWorkUrl] = useState(() => loadWorkUrl())
-  const [licenseStatus, setLicenseStatus] = useState(null)
   const [actualVideo, setActualVideo] = useState(null)
   const [search, setSearch] = useState('')
   const [history, setHistory] = useState([])
@@ -177,20 +174,6 @@ export default function App() {
       void refreshRuntimeInfo()
     }
   }, [isDesktop])
-
-  useEffect(() => {
-    let cancelled = false
-    getLicense()
-      .then((data) => {
-        if (!cancelled) setLicenseStatus(data)
-      })
-      .catch(() => {
-        // LicenseSettings or API error handling will surface issues when needed.
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [])
 
   useEffect(() => {
     let cancelled = false
@@ -485,11 +468,6 @@ export default function App() {
       return
     }
 
-    if (licenseStatus?.enforced && !licenseStatus?.valid) {
-      setError('ต้องเปิดใช้งาน license ในแท็บ “ตั้งค่า” ก่อนบันทึกวิดีโอ')
-      return
-    }
-
     if (isDesktop) {
       if (!ready) {
         setError('กล้องยังไม่พร้อม — รอสักครู่แล้วลองใหม่')
@@ -768,8 +746,6 @@ export default function App() {
                 {videoDirMessage && <p className="work-site-ok">{videoDirMessage}</p>}
               </section>
             )}
-
-            <LicenseSettings onStatusChange={setLicenseStatus} />
             </div>
             )}
 

@@ -1,12 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cleanupOldVideos, createApp } from './server.js'
-import { signLicensePayload } from './license.js'
 
 const HAS_FFMPEG = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0
 
@@ -172,76 +170,6 @@ test('POST /api/videos converts webm to mp4', { skip: !HAS_FFMPEG }, async () =>
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {})
   }
-})
-
-test('GET/POST /api/license and LICENSE_ENFORCE=true block and allow video saves', async () => {
-  const prevEnforce = process.env.LICENSE_ENFORCE
-  const prevFile = process.env.LICENSE_FILE
-  const prevPub = process.env.LICENSE_PUBLIC_KEY
-
-  const { publicKey, privateKey } = generateKeyPairSync('ed25519')
-  const pubPem = publicKey.export({ type: 'spki', format: 'pem' })
-  const privPem = privateKey.export({ type: 'pkcs8', format: 'pem' })
-
-  await withServer(async (base, { workDir }) => {
-    process.env.LICENSE_ENFORCE = 'true'
-    process.env.LICENSE_FILE = join(workDir, 'license.json')
-    process.env.LICENSE_PUBLIC_KEY = pubPem
-
-    try {
-      const statusBefore = await fetch(`${base}/api/license`)
-      assert.equal(statusBefore.status, 200)
-      const beforeJson = await statusBefore.json()
-      assert.equal(beforeJson.data.enforced, true)
-      assert.equal(beforeJson.data.valid, false)
-
-      const blocked = await fetch(`${base}/api/videos?order=ORD-LOCK`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'video/mp4' },
-        body: Buffer.from('mp4'),
-      })
-      assert.equal(blocked.status, 402)
-      const blockedJson = await blocked.json()
-      assert.equal(blockedJson.error.code, 'LICENSE_REQUIRED')
-
-      const key = signLicensePayload(
-        {
-          product: 'packing-cam',
-          id: 'lic-1',
-          licensee: 'Warehouse QA',
-          issuedAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-        },
-        privPem,
-      )
-
-      const activateRes = await fetch(`${base}/api/license`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key }),
-      })
-      assert.equal(activateRes.status, 201)
-      const activateJson = await activateRes.json()
-      assert.equal(activateJson.data.valid, true)
-      assert.equal(activateJson.data.licensee, 'Warehouse QA')
-
-      const allowed = await fetch(`${base}/api/videos?order=ORD-LOCK`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'video/mp4' },
-        body: Buffer.from('mp4'),
-      })
-      assert.equal(allowed.status, 201)
-    } finally {
-      if (prevEnforce === undefined) delete process.env.LICENSE_ENFORCE
-      else process.env.LICENSE_ENFORCE = prevEnforce
-
-      if (prevFile === undefined) delete process.env.LICENSE_FILE
-      else process.env.LICENSE_FILE = prevFile
-
-      if (prevPub === undefined) delete process.env.LICENSE_PUBLIC_KEY
-      else process.env.LICENSE_PUBLIC_KEY = prevPub
-    }
-  })
 })
 
 test('cleanupOldVideos deletes expired videos and old orphaned temp files while keeping recent videos', async () => {

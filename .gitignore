@@ -9,5 +9,7 @@ videos/*
 !videos/.gitkeep
 license.json
 licenses/
+*.pfx
+*.cer
 src-tauri/target/
 src-tauri/gen/

@@ -10,60 +10,6 @@ Response 200:
 { "data": { "status": "ok", "service": "packing-cam" } }
 ```
 
-## GET /api/license
-
-ตรวจสถานะ license ปัจจุบันจาก `license.json`
-
-Response 200 (เปิดใช้งานแล้ว):
-
-```json
-{
-  "data": {
-    "product": "packing-cam",
-    "enforced": false,
-    "licensed": true,
-    "valid": true,
-    "licenseId": "uuid",
-    "licensee": "Warehouse A",
-    "issuedAt": "2026-11-27T00:00:00.000Z",
-    "expiresAt": "2027-11-27T00:00:00.000Z",
-    "daysLeft": 365,
-    "activatedAt": "2026-11-27T01:00:00.000Z"
-  }
-}
-```
-
-Response 200 (ยังไม่เปิดใช้งานหรือไม่ถูกต้อง):
-
-```json
-{
-  "data": {
-    "product": "packing-cam",
-    "enforced": true,
-    "licensed": false,
-    "valid": false,
-    "reason": "NOT_ACTIVATED",
-    "message": "ยังไม่ได้เปิดใช้งาน license"
-  }
-}
-```
-
-## POST /api/license
-
-เปิดใช้งาน license key (Ed25519) และบันทึกลง `license.json`
-
-Request:
-
-```json
-{ "key": "<base64url-payload>.<base64url-signature>" }
-```
-
-Response 201: คืนโครงสร้างเดียวกับ `GET /api/license`
-
-Errors:
-- `400 MISSING_LICENSE_KEY`
-- `400 INVALID_KEY` / `INVALID_SIGNATURE` / `INVALID_PAYLOAD` / `WRONG_PRODUCT` / `EXPIRED`
-
 ## POST /api/captures
 
 Request:
@@ -85,7 +31,6 @@ Errors:
 
 - `400 INVALID_IMAGE`
 - `400 INVALID_JSON`
-- `402 LICENSE_REQUIRED` (เมื่อ `LICENSE_ENFORCE=true` และ license ไม่ valid)
 - `413 IMAGE_TOO_LARGE`
 - `413 BODY_TOO_LARGE`
 - `500 INTERNAL_ERROR`
@@ -146,7 +91,6 @@ Metadata sidecar (`videos/<name>.json`):
 Errors:
 - `400 MISSING_ORDER`
 - `400 EMPTY_VIDEO`
-- `402 LICENSE_REQUIRED` (เมื่อ `LICENSE_ENFORCE=true` และ license ไม่ valid)
 - `413 BODY_TOO_LARGE` — เกิน 200 MB
 - `415 UNSUPPORTED_MEDIA`
 - `500 TRANSCODE_FAILED` — แปลง WebM เป็น MP4 ไม่สำเร็จ

@@ -9,7 +9,6 @@
     "dev": "concurrently -n server,proxy,vite -c yellow,magenta,cyan \"npm run server\" \"npm run proxy\" \"vite\"",
     "server": "node --env-file-if-exists=.env server/server.js",
     "proxy": "node --env-file-if-exists=.env server/eflow-proxy.js",
-    "license:issue": "node scripts/issue-license.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "test": "node --test server/*.test.js src/lib/*.test.js"

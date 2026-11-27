@@ -27,12 +27,9 @@
   - ใช้ Tauri Custom Protocol (`packing-video://`) ที่รองรับ Range header
 - **การจัดการไฟล์ภาพนิ่ง (`captures/`):** หากยังใช้ สามารถเขียนผ่าน Tauri command หรือตัดออกถ้าโฟกัสวิดีโอเป็นหลัก
 
-### 2.2 ระบบ License (`server/license.js`) → `ed25519-dalek`
-- **Verify:** ใช้ crate `ed25519-dalek` + `base64` + `serde_json` ใช้ **public key (`server/license-public.pem`) และ format `<base64url(payload)>.<base64url(signature)>` เดิมได้ 100%** (ใช้ `scripts/issue-license.mjs` หรือ CLI Rust ออก key ร่วมกันได้ทันที)
-- **ที่เก็บไฟล์บน Windows:**
-  - License ระดับเครื่อง (per-machine): `%ProgramData%\PackingCam\license.json`
-  - หรือระดับผู้ใช้ (per-user): `%APPDATA%\PackingCam\license.json`
-- **ต่อยอด (Optional):** เพิ่ม hardware fingerprint (เช่น Windows MachineGuid จาก Registry `HKLM\SOFTWARE\Microsoft\Cryptography`) ใน payload หากต้องการผูก 1 license ต่อ 1 เครื่องแพ็ก
+### 2.2 การตั้งค่าและการจัดเก็บ Config
+- ถอดระบบ activation license ออกสำหรับเวอร์ชันใช้งานภายใน
+- เก็บ config (`videoDir`, `retentionDays`, `dbFile`) ใน `%APPDATA%\PackingCam\config.json` และ SQLite ใน `%LOCALAPPDATA%\PackingCam\packing-cam.db`
 
 ### 2.3 EFLOW Embed (`server/eflow-proxy.js`) → Tauri v2 Native Multi-WebView
 - **แนวทางหลัก (แนะนำ):** ใช้ **Tauri v2 Multi-WebView (`tauri::WebviewBuilder`)** สร้าง child WebView วางซ้อนในพื้นที่ฝั่งซ้ายของหน้าต่างหลัก (คำนวณ bounds ตาม `BrowserPanel`)
@@ -57,7 +54,7 @@
 
 ### 2.7 โครงสร้างที่สร้างแล้วในโปรเจกต์
 - `src-tauri/`: `Cargo.toml`, `build.rs`, `tauri.conf.json` (NSIS + WiX + `embedBootstrapper`), `capabilities/default.json`, `icons/` (`32x32.png`, `128x128.png`, `icon.ico`)
-- `src-tauri/src/`: `main.rs`, `lib.rs`, `config.rs`, `license.rs`, `db.rs`, `recorder.rs`, `media_server.rs`, `retention.rs`, `commands.rs`
+- `src-tauri/src/`: `main.rs`, `lib.rs`, `config.rs`, `db.rs`, `recorder.rs`, `media_server.rs`, `retention.rs`, `commands.rs`
 - Frontend dual-mode: `src/lib/tauri.js`, `src/lib/api.js`, `src/components/CameraPreview.jsx`, `src/App.jsx`
 - CI Build: `.github/workflows/build-windows.yml` สำหรับ build บน `windows-latest` (`x86_64-pc-windows-msvc`)
 
@@ -94,7 +91,6 @@ Packing-Cam/
       ├─ lib.rs                  # Setup app, state, tray, background cleanup
       ├─ config.rs               # Path config, settings persistence
       ├─ db.rs                   # SQLite schema & queries (rusqlite)
-      ├─ license.rs              # Ed25519 verification (ed25519-dalek)
       ├─ media_server.rs         # Local axum server สำหรับ upload stream + Range 206 playback
       ├─ transcode.rs            # FFmpeg runner (CREATE_NO_WINDOW)
       ├─ retention.rs            # Cleanup job ทุก 6 ชม.
