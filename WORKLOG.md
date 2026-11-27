@@ -212,3 +212,12 @@
 - `cargo test --manifest-path src-tauri/Cargo.toml` (macOS) — 6 passed, 0 failed, 0 warnings (`config`, `license`, `db`, `media_server`)
 - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)
 - `cargo xwin build --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — คอมไพล์และลิงก์ได้ `packing-cam.exe` (Windows 64-bit PE32+ executable) สำเร็จ
+
+## [2026-11-27] Antigravity | release v1.0.0 — เตรียมแพ็คเกจ Windows 64-bit และ GitHub Release
+
+- ปรับเวอร์ชันเป็น `1.0.0` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` และ footer ใน `src/App.jsx`
+- อัปเกรด `.github/workflows/build-windows.yml` เพิ่มสิทธิ์ `contents: write` และ step สร้าง/อัปเดต GitHub Release อัตโนมัติพร้อมแนบตัวติดตั้ง `.exe` (NSIS) และ `.msi` (WiX) เมื่อ push tag `v*`
+- `npm test` — 20 passed, 0 failed, 0 skipped
+- `npm run build` — success (36 modules, `dist/` built in 332ms)
+- `cargo test --manifest-path src-tauri/Cargo.toml` — 6 passed, 0 failed, 0 warnings
+- `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)

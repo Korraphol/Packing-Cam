@@ -46,7 +46,8 @@
 - [x] แผนพอร์ตเป็นโปรแกรมติดตั้ง Windows 64-bit ด้วย Rust (Tauri v2) ใน `docs/04-windows-rust-port-plan.md`
 - [x] วางโครง Rust + Tauri v2 (`src-tauri/`) แบบ B (Windows Media Foundation `IMFSinkWriter`, SQLite, Ed25519 license, local media server Range `206`, retention + pin/Explorer) + dual-mode frontend + GitHub Actions `.github/workflows/build-windows.yml`
 - [x] ตรวจคอมไพล์และลิงก์ Windows 64-bit (`cargo xwin build --target x86_64-pc-windows-msvc`) + รัน Rust unit tests (`cargo test`) บน macOS ผ่านแล้ว
-- [ ] build ตัวติดตั้ง `.exe`/`.msi` บน Windows 64-bit (`windows-latest`) และทดสอบเปิดกล้อง USB จริง
+- [x] ตั้งค่าเวอร์ชัน v1.0.0 และ workflow ออก GitHub Release อัตโนมัติเมื่อ push tag `v*`
+- [ ] ทดสอบติดตั้ง `.exe`/`.msi` และเปิดกล้อง USB จริงบน Windows 10/11 64-bit
 - [ ] ย้าย EFLOW เป็น Tauri Native Multi-WebView (Phase 2) + Barcode fallback (`rxing`/USB Serial)
 - [ ] auth/roles สำหรับ 10–15 users
 - [ ] deployment plan / Code Signing
