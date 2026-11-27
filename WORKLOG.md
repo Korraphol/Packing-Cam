@@ -347,3 +347,7 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 16 passed, 0 failed
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
   - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)
+
+## [2026-11-28] Antigravity | release v1.0.5 — อัปเวอร์ชันและออก tag v1.0.5
+
+- อัปเวอร์ชันเป็น `1.0.5` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, และ `README.md` เพื่อปล่อยเวอร์ชันที่รวมการแก้ไขความปลอดภัยและเสถียรภาพรอบ 2+3 (`docs/08-security-review.md`)

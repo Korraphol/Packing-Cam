@@ -4,7 +4,7 @@
 
 **ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding (ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม) · เลือกกล้อง ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · เปิดหน้าต่างเว็บงานแยกแบบ unprivileged สำหรับระบบ EFLOW (`cloudapp.eflowsys.com`)
 
-> สถานะ: **v1.0.4 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยตาม [`docs/06-security-review.md`](docs/06-security-review.md)
+> สถานะ: **v1.0.5 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยตาม [`docs/06-security-review.md`](docs/06-security-review.md)
 
 ## การติดตั้งใช้งาน (Windows 10/11 64-bit)
 
