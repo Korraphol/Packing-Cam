@@ -277,3 +277,7 @@
   - `ruby -ryaml` (`.github/workflows/build-windows.yml`) — YAML OK
   - `cargo test --manifest-path src-tauri/Cargo.toml` — 11 passed, 0 failed, 0 warnings
   - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)
+
+## [2026-11-27] Antigravity | release v1.0.3 — อัปเวอร์ชันและออก tag v1.0.3
+
+- อัปเวอร์ชันเป็น `1.0.3` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, และ `README.md` เพื่อ trigger workflow ออก GitHub Release สำหรับเวอร์ชัน Desktop-only + Security hardening
