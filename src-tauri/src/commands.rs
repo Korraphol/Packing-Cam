@@ -1,12 +1,15 @@
-use crate::config::{build_video_rel_path, disk_free_bytes, AppConfig};
+use crate::config::{
+    build_video_rel_path, disk_free_bytes, ensure_dir_writable, validate_video_dir, AppConfig,
+};
 use crate::db::{Database, NewVideo, VideoRecord};
-use crate::recorder::{ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine, RecordingMeta};
+use crate::recorder::{
+    ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine, RecordingMeta,
+};
 use chrono::Local;
 use serde::Serialize;
-use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use tauri::State;
+use tauri::{Manager, State};
 
 pub struct AppState {
     pub config: Mutex<AppConfig>,
@@ -42,6 +45,7 @@ pub struct VideoItemDto {
     pub url: String,
     pub created_at: String,
     pub pinned: bool,
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +78,7 @@ impl AppState {
             url,
             created_at: rec.created_at,
             pinned: rec.pinned,
+            sha256: rec.sha256,
         }
     }
 }
@@ -108,8 +113,18 @@ pub fn start_camera(
     height: u32,
     fps: u32,
 ) -> Result<ActualCameraFormat, String> {
+    if width != 0 && !(160..=4096).contains(&width) {
+        return Err("ความกว้างวิดีโอไม่ถูกต้อง (160–4096)".to_string());
+    }
+    if height != 0 && !(120..=2160).contains(&height) {
+        return Err("ความสูงวิดีโอไม่ถูกต้อง (120–2160)".to_string());
+    }
+    if fps != 0 && !(1..=120).contains(&fps) {
+        return Err("ค่า FPS ไม่ถูกต้อง (1–120)".to_string());
+    }
+    let clean_device_id: String = device_id.trim().chars().take(512).collect();
     state.engine.start_camera(CameraConfig {
-        device_id,
+        device_id: clean_device_id,
         width,
         height,
         fps,
@@ -133,6 +148,12 @@ pub fn start_recording(
     if trimmed_order.is_empty() {
         return Err("ต้องระบุเลขออเดอร์".to_string());
     }
+    if trimmed_order.chars().count() > 64 {
+        return Err("เลขออเดอร์ยาวเกิน 64 ตัวอักษร".to_string());
+    }
+    if trimmed_order.chars().any(|c| c.is_control()) {
+        return Err("เลขออเดอร์มีอักขระควบคุมที่ไม่อนุญาต".to_string());
+    }
 
     let cfg = state
         .config
@@ -145,8 +166,8 @@ pub fn start_recording(
 
     state.engine.start_recording(RecordingMeta {
         order: trimmed_order,
-        operator: operator.trim().chars().take(80).collect(),
-        station: station.trim().chars().take(80).collect(),
+        operator: operator.trim().chars().filter(|c| !c.is_control()).take(80).collect(),
+        station: station.trim().chars().filter(|c| !c.is_control()).take(80).collect(),
         final_path,
         rel_path,
     })
@@ -172,6 +193,7 @@ pub fn stop_recording(state: State<'_, AppState>) -> Result<VideoItemDto, String
         rel_path: completed.rel_path,
         base_dir,
         created_at: completed.created_at,
+        sha256: completed.sha256,
     })?;
     Ok(state.map_record(inserted))
 }
@@ -273,7 +295,7 @@ pub fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
         .map(|g| g.clone())
         .map_err(|_| "video_dir lock poisoned".to_string())?;
     if !current_dir.exists() {
-        fs::create_dir_all(&current_dir)
+        std::fs::create_dir_all(&current_dir)
             .map_err(|e| format!("ไม่สามารถสร้างโฟลเดอร์ปลายทาง: {e}"))?;
     }
 
@@ -294,13 +316,8 @@ pub fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_video_dir(state: State<'_, AppState>, path: String) -> Result<RuntimeInfo, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("ต้องระบุโฟลเดอร์เก็บวิดีโอ".to_string());
-    }
-    let next_dir = PathBuf::from(trimmed);
-    fs::create_dir_all(&next_dir)
-        .map_err(|e| format!("ไม่สามารถสร้าง/เข้าถึงโฟลเดอร์ปลายทาง: {e}"))?;
+    let next_dir = validate_video_dir(&PathBuf::from(path.trim()))?;
+    ensure_dir_writable(&next_dir)?;
 
     {
         let mut cfg = state
@@ -311,8 +328,34 @@ pub fn set_video_dir(state: State<'_, AppState>, path: String) -> Result<Runtime
         cfg.save()?;
     }
     if let Ok(mut guard) = state.video_dir.write() {
-        *guard = next_dir;
+        *guard = next_dir.clone();
     }
-    let _ = state.db.import_legacy_sidecars(&PathBuf::from(trimmed));
+    let _ = state.db.import_legacy_sidecars(&next_dir);
     get_runtime_info(state)
+}
+
+#[tauri::command]
+pub async fn open_work_window(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|_| "รูปแบบ URL ของเว็บงานไม่ถูกต้อง".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err("เว็บงานต้องเป็น https:// เท่านั้น".to_string());
+    }
+
+    if let Some(win) = app.get_webview_window("work-site") {
+        win.navigate(parsed)
+            .map_err(|e| format!("ไม่สามารถเปิด URL ในหน้าต่างเว็บงาน: {e}"))?;
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    tauri::WebviewWindowBuilder::new(&app, "work-site", tauri::WebviewUrl::External(parsed))
+        .title("เว็บงาน — Packing Cam")
+        .inner_size(1200.0, 820.0)
+        .on_navigation(|nav_url| nav_url.scheme() == "https")
+        .build()
+        .map_err(|e| format!("เปิดหน้าต่างเว็บงานไม่สำเร็จ: {e}"))?;
+
+    Ok(())
 }

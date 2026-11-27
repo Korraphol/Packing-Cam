@@ -4,52 +4,40 @@
 
 ## โปรเจกต์คืออะไร
 
-**Packing Cam** — เว็บแอปสำหรับสถานีแพ็กสินค้า เปิดกล้อง ถ่ายภาพ และเก็บภาพไว้ตรวจย้อนหลัง
+**Packing Cam** — โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน Windows 10/11 64-bit เปิดกล้อง USB อัดวิดีโอ H.264 MP4 และเก็บ metadata ใน SQLite เพื่อตรวจย้อนหลัง
 
-- path: `~/my-project/Packing-Cam`
+- path: `~/My-Project/Packing-Cam`
 - เริ่ม: 2026-11-27
-- ผู้ใช้: ทีมแพ็ก/คลังสินค้า (ยังไม่ยืนยันจำนวนคน)
+- ผู้ใช้: ทีมแพ็ก/คลังสินค้า (1 station, 10–15 users; มี operator/station field)
 
 ## สแตก
 
-- React 19 + Vite 7
-- Node 24 (API ใช้ `node:http`)
-- เก็บภาพเป็นไฟล์ใน `captures/`
-- เก็บวิดีโอ + metadata ใน `videos/`
-- v1 ยังไม่มีฐานข้อมูล
+- Frontend: React 19 + Vite 7 + `@tauri-apps/api` v2 (`withGlobalTauri: false`, Strict CSP)
+- Desktop / Backend: Rust + Tauri v2 + Windows Media Foundation (`IMFSinkWriter`)
+- Metadata DB: SQLite (`rusqlite` bundled) + SHA-256 integrity hash
+- Local Media Stream: `axum` ฟังเฉพาะ `127.0.0.1:0` พร้อม random per-session token และ Range `206`
+- ตัดส่วน Web-only server / Node API / EFLOW reverse proxy (`server/`) ออกทั้งหมด
 
 ## Flow หลัก
 
-1. สแกนบาร์โค้ด/QR ที่เป็นเลขออเดอร์
-2. เริ่มอัดวิดีโอทันที
-3. สแกนบาร์โค้ด/QR อีกครั้ง
-4. ตัดจบคลิปและบันทึกไฟล์ + metadata
-5. ดู/ดาวน์โหลดคลิปย้อนหลัง
+1. ยิงบาร์โค้ด/QR ด้วยเครื่องสแกน USB (หรือพิมพ์เลขออเดอร์)
+2. `start_recording` เริ่มอัด MP4 (H.264) ทันทีผ่าน Windows Media Foundation
+3. ยิงบาร์โค้ด/QR อีกครั้ง (หรือกด "จบคลิป")
+4. `stop_recording` ปิดไฟล์แบบ atomic (`create_new` tmp + rename), คำนวณ SHA-256 และบันทึก metadata ลง SQLite
+5. ค้นหา/ดูคลิปย้อนหลัง ปักหมุดกันลบ หรือเปิดใน Windows Explorer
 
 ## สถาปัตยกรรม
 
 ```text
-เบราว์เซอร์ [React + Vite]
-   ├── HTTP /api, /videos ──▶ API [server/server.js — Node] ──▶ captures/ & videos/*.mp4 + *.json
-   └── iframe (EFLOW) ───────▶ Proxy [server/eflow-proxy.js] ─▶ cloudapp.eflowsys.com
+Tauri WebView2 [React + Vite]
+   ├── Tauri IPC (AppManifest + capability) ──▶ Rust Backend [commands / recorder / SQLite] ──▶ video_dir/YYYY/MM/DD/*.mp4
+   ├── HTTP/Range (127.0.0.1 + token) ────────▶ Local Media Server [axum MJPEG + MP4]
+   └── Multi-WebView / Sandboxed HTTPS ───────▶ หน้าต่างเว็บงาน (unprivileged, https:// only)
 ```
 
-- API และ proxy ฟังเฉพาะ `127.0.0.1` โดยค่าเริ่มต้น
-- `server/server.js` เสิร์ฟ `dist/` ในโหมด production ได้ด้วย
-- หน้าเว็บไม่เขียนไฟล์เอง
-- ไม่มี auth ใน v1 (ใช้ในเครื่อง/วง LAN ที่ควบคุมได้)
+## กติกาโดเมนและ Security
 
-## P0 ที่ยังต้องตอบ
-
-1. ภาพหนึ่งภาพต้องเก็บข้อมูลอะไร — **answered:** order code จากบาร์โค้ด/QR + เวลาเริ่ม/จบ + duration + ไฟล์วิดีโอ
-2. ต้องอ่านบาร์โค้ด/QR หรือไม่ — **answered:** ใช่; ใช้เป็น trigger เริ่ม/จบคลิป
-3. เก็บภาพนานแค่ไหน และลบอัตโนมัติไหม — **answered:** 30 วัน; server cleanup ทุก 6 ชม.
-4. ต้องทำงานแบบ offline หรือไม่ — **answered:** online only
-5. ใช้กล้องมือถือ/เว็บแคม/กล้อง USB — **answered:** USB webcam + กล้องมือถือผ่านเบราว์เซอร์
-6. ต้องมีหลายสถานี/หลายผู้ใช้หรือไม่ — **answered:** 1 station, 10–15 users; มี operator field แต่ยังไม่มี auth
-
-## กติกาโดเมน
-
-- ห้ามสร้าง schema ฐานข้อมูลก่อนปิด P0
-- ห้ามเก็บภาพจริงหรือข้อมูลลูกค้าใน repo
-- ถ้าจะเพิ่ม metadata ให้เพิ่ม API contract ใน `docs/03-api.md` ก่อน
+- ห้ามเก็บภาพ/วิดีโอจริง ข้อมูลลูกค้า หรือ private keys (`.pfx`, `.cer`, `.b64`) ใน repo
+- ทุก Tauri command ต้องประกาศใน `src-tauri/build.rs` (`AppManifest`) และ `src-tauri/capabilities/default.json`
+- หน้าต่างเว็บงาน (`work-site`) ต้องเปิดเฉพาะ `https://` และห้ามได้รับ Tauri IPC capability
+- ถ้าเพิ่ม command หรือเปลี่ยนแปลง metadata contract ให้ปรับใน `docs/03-api.md` ด้วย

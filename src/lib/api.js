@@ -1,59 +1,7 @@
-import { isTauriRuntime, tauriInvoke } from './tauri.js'
+import { tauriInvoke } from './tauri.js'
 
-export async function saveCapture(dataUrl) {
-  const res = await fetch('/api/captures', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ image: dataUrl }),
-  })
-
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    throw new Error(body?.error?.message ?? `HTTP ${res.status}`)
-  }
-  return body.data
-}
-
-export async function saveVideo(blob, order, durationMs, meta = {}) {
-  const params = new URLSearchParams({
-    order,
-    duration: String(Math.max(0, Math.round(durationMs))),
-    operator: meta.operator ?? '',
-    station: meta.station ?? '',
-    width: String(meta.width ?? 0),
-    height: String(meta.height ?? 0),
-    fps: String(meta.fps ?? 0),
-  })
-
-  const res = await fetch(`/api/videos?${params.toString()}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': blob.type || 'video/webm',
-    },
-    body: blob,
-  })
-
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    throw new Error(body?.error?.message ?? `HTTP ${res.status}`)
-  }
-  return body.data
-}
-
-export async function listVideos(order = '', limit = 50) {
-  if (isTauriRuntime()) {
-    return tauriInvoke('list_videos', { order, limit })
-  }
-  const params = new URLSearchParams({
-    order,
-    limit: String(limit),
-  })
-  const res = await fetch(`/api/videos?${params.toString()}`)
-  const body = await res.json().catch(() => ({}))
-  if (!res.ok) {
-    throw new Error(body?.error?.message ?? `HTTP ${res.status}`)
-  }
-  return body.data
+export function listVideos(order = '', limit = 50) {
+  return tauriInvoke('list_videos', { order, limit })
 }
 
 export function getRuntimeInfo() {
@@ -98,4 +46,8 @@ export function openNativeVideoDir() {
 
 export function setVideoDir(path) {
   return tauriInvoke('set_video_dir', { path })
+}
+
+export function openWorkWindow(url) {
+  return tauriInvoke('open_work_window', { url })
 }

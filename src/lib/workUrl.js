@@ -1,32 +1,31 @@
 export const WORK_URL_STORAGE_KEY = 'packing-cam.work-url'
 export const EFLOW_HOST = 'cloudapp.eflowsys.com'
-export const EFLOW_PROXY_PORT = 3002
 
 export function normalizeUrl(value) {
-  const trimmed = String(value ?? '').trim()
-  if (!trimmed) return ''
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+  const input = String(value ?? '')
+  if (/[\u0000-\u001f\u007f]/.test(input)) return ''
+  const raw = input.trim()
+  if (!raw) return ''
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !/^https:\/\//i.test(raw)) {
     return ''
   }
-  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`
+  const withScheme = /^https:\/\//i.test(raw) ? raw : `https://${raw}`
   try {
-    const parsed = new URL(candidate)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
-    return parsed.href
+    const parsed = new URL(withScheme)
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return ''
+    return parsed.toString()
   } catch {
     return ''
   }
 }
 
-export function resolveFrameUrl(value) {
+export function isEflowUrl(value) {
+  const normalized = normalizeUrl(value)
+  if (!normalized) return false
   try {
-    const parsed = new URL(String(value ?? ''))
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
-    if (parsed.hostname !== EFLOW_HOST) return parsed.href
-    const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost'
-    return `http://${host}:${EFLOW_PROXY_PORT}${parsed.pathname}${parsed.search}${parsed.hash}`
+    return new URL(normalized).hostname.toLowerCase() === EFLOW_HOST
   } catch {
-    return ''
+    return false
   }
 }
 
@@ -39,10 +38,15 @@ export function loadWorkUrl() {
 }
 
 export function saveWorkUrl(value) {
+  const normalized = normalizeUrl(value)
   try {
-    if (!value) localStorage.removeItem(WORK_URL_STORAGE_KEY)
-    else localStorage.setItem(WORK_URL_STORAGE_KEY, value)
+    if (normalized) {
+      localStorage.setItem(WORK_URL_STORAGE_KEY, normalized)
+    } else {
+      localStorage.removeItem(WORK_URL_STORAGE_KEY)
+    }
   } catch {
-    // localStorage may be unavailable; the in-memory URL still works.
+    // localStorage may be unavailable; ignore.
   }
+  return normalized
 }

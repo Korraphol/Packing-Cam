@@ -53,6 +53,32 @@ pub struct CompletedRecording {
     pub duration_ms: u64,
     pub bytes: u64,
     pub created_at: String,
+    pub sha256: String,
+}
+
+pub fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("เปิดไฟล์เพื่อคำนวณ SHA-256 ไม่สำเร็จ: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("อ่านไฟล์เพื่อคำนวณ SHA-256 ไม่สำเร็จ: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -399,6 +425,9 @@ mod platform {
         meta: RecordingMeta,
         format: &ActualCameraFormat,
     ) -> Result<ActiveRecording, String> {
+        if meta.final_path.exists() {
+            return Err("พบไฟล์ชื่อซ้ำในปลายทาง กรุณาสแกนใหม่อีกครั้ง".to_string());
+        }
         if let Some(parent) = meta.final_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("สร้างโฟลเดอร์ปลายทางไม่สำเร็จ: {e}"))?;
@@ -411,6 +440,11 @@ mod platform {
                 .unwrap_or("clip")
         );
         let tmp_path = meta.final_path.with_file_name(tmp_name);
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("จองไฟล์ชั่วคราวไม่สำเร็จ: {e}"))?;
 
         let wide_url: Vec<u16> = tmp_path
             .as_os_str()
@@ -519,6 +553,7 @@ mod platform {
         let bytes = fs::metadata(&rec.meta.final_path)
             .map(|m| m.len())
             .unwrap_or(0);
+        let sha256 = compute_file_sha256(&rec.meta.final_path).unwrap_or_default();
 
         Ok(CompletedRecording {
             rel_path: rec.meta.rel_path,
@@ -531,6 +566,7 @@ mod platform {
             duration_ms,
             bytes,
             created_at: Utc::now().to_rfc3339(),
+            sha256,
         })
     }
 
@@ -766,5 +802,22 @@ mod platform {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_file_sha256_matches_known_digest() {
+        let path = std::env::temp_dir().join(format!("packing-cam-sha-{}.bin", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let hex = compute_file_sha256(&path).unwrap();
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

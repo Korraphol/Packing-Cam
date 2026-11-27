@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-video-in-explorer"
+description = "Enables the open_video_in_explorer command without any pre-configured scope."
+commands.allow = ["open_video_in_explorer"]
+
+[[permission]]
+identifier = "deny-open-video-in-explorer"
+description = "Denies the open_video_in_explorer command without any pre-configured scope."
+commands.deny = ["open_video_in_explorer"]

@@ -616,6 +616,26 @@ code { color: #7dd3fc; }
   font-size: 11px;
 }
 
+.browser-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border: 1px solid #1e3a8a;
+  border-radius: 10px;
+  background: #0f172a;
+  color: #bfdbfe;
+  font-size: 12px;
+}
+
+.sha-line {
+  font-size: 12px;
+  color: #94a3b8;
+  word-break: break-all;
+}
+
 .app-footer {
   display: flex;
   justify-content: space-between;

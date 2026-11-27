@@ -4,6 +4,19 @@
   "description": "Default capability for Packing Cam main window",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-get-runtime-info",
+    "allow-list-cameras",
+    "allow-start-camera",
+    "allow-stop-camera",
+    "allow-start-recording",
+    "allow-stop-recording",
+    "allow-list-videos",
+    "allow-toggle-pin-video",
+    "allow-open-video-in-explorer",
+    "allow-pick-video-dir",
+    "allow-open-video-dir",
+    "allow-set-video-dir",
+    "allow-open-work-window"
   ]
 }

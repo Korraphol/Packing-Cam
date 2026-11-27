@@ -1,78 +1,32 @@
-# 03 — API Contract
+# 03 — Tauri Commands & Local Media Contract
 
-Base: `http://127.0.0.1:3001`
+> โปรเจกต์เป็น Desktop-only (Rust + Tauri v2) ไม่มี Node HTTP API ภายนอกอีกต่อไป
 
-## GET /api/health
+## Tauri IPC Commands (Strict AppManifest Allowlist)
 
-Response 200:
+ทุกคำสั่งต้องประกาศใน `src-tauri/build.rs` และอนุญาตใน `src-tauri/capabilities/default.json` เฉพาะหน้าต่าง `main`
 
-```json
-{ "data": { "status": "ok", "service": "packing-cam" } }
-```
+| Command | Arguments | Return | หมายเหตุ |
+|---|---|---|---|
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes` |
+| `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation |
+| `start_camera` | `{ deviceId, width, height, fps }` | `ActualCameraFormat` | ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
+| `stop_camera` | — | `()` | ปิดกล้อง (และปิดคลิปที่อัดอยู่ถ้ามี) |
+| `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars |
+| `stop_recording` | — | `VideoItemDto` | ปิดไฟล์, rename atomic, คำนวณ `sha256`, บันทึก SQLite |
+| `list_videos` | `{ order?, limit? }` | `VideoListDto` | ค้นหารายการคลิป (จำกัดสูงสุด 200 รายการ) |
+| `toggle_pin_video` | `{ id, pinned }` | `()` | ปักหมุดกันลบอัตโนมัติ |
+| `open_video_in_explorer` | `{ file }` | `()` | `sanitize_rel_video_path` ก่อนเปิด `explorer /select,...` |
+| `pick_video_dir` | — | `string \| null` | เปิด native folder dialog |
+| `open_video_dir` | — | `()` | เปิดโฟลเดอร์เก็บวิดีโอปัจจุบันใน Explorer |
+| `set_video_dir` | `{ path }` | `RuntimeInfo` | ตรวจผ่าน `validate_video_dir` + write probe ก่อนบันทึก |
+| `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, `https://` only) |
 
-## POST /api/captures
-
-Request:
-
-```json
-{ "image": "data:image/png;base64,..." }
-```
-
-รองรับ `image/png`, `image/jpeg`, `image/webp`
-ขนาดภาพสูงสุด 12 MB · request สูงสุด 15 MB
-
-Response 201:
-
-```json
-{ "data": { "file": "captures/capture-20261127-021500-ab12cd.png", "bytes": 12345 } }
-```
-
-Errors:
-
-- `400 INVALID_IMAGE`
-- `400 INVALID_JSON`
-- `413 IMAGE_TOO_LARGE`
-- `413 BODY_TOO_LARGE`
-- `500 INTERNAL_ERROR`
-
-## POST /api/videos
-
-เริ่ม/จบคลิปแล้วส่ง Blob เป็น raw body (stream ลงไฟล์ชั่วคราว ไม่ค้างใน RAM)
-
-Query:
-- `order` — เลขออเดอร์/บาร์โค้ด (required)
-- `duration` — ระยะเวลา ms (optional)
-- `operator` — ชื่อ/รหัสผู้บันทึก (optional, สูงสุด 80 ตัวอักษร)
-- `station` — ชื่อสถานี (optional, สูงสุด 80 ตัวอักษร)
-- `width`, `height` — ความละเอียดจริง (optional)
-- `fps` — frame rate จริง (optional)
-
-Headers:
-- `Content-Type: video/webm` หรือ `video/mp4` (ระบบจะบันทึกเป็น `.mp4` เสมอ; WebM จะถูกแปลงด้วย ffmpeg)
-
-Response 201:
+## โครงสร้าง `VideoItemDto`
 
 ```json
 {
-  "data": {
-    "file": "videos/ORD-123-20261127-150000-123.mp4",
-    "url": "/videos/ORD-123-20261127-150000-123.mp4",
-    "order": "ORD-123",
-    "operator": "Ann",
-    "station": "PACK-01",
-    "width": 1920,
-    "height": 1080,
-    "fps": 30,
-    "bytes": 123456,
-    "duration_ms": 15000
-  }
-}
-```
-
-Metadata sidecar (`videos/<name>.json`):
-
-```json
-{
+  "id": 1,
   "order": "ORD-123",
   "operator": "Ann",
   "station": "PACK-01",
@@ -80,65 +34,16 @@ Metadata sidecar (`videos/<name>.json`):
   "height": 1080,
   "fps": 30,
   "duration_ms": 15000,
-  "mime": "video/mp4",
-  "source_mime": "video/webm",
-  "bytes": 123456,
-  "created_at": "2026-11-27T15:00:00.000Z",
-  "file": "ORD-123-20261127-150000-123.mp4"
+  "bytes": 1234567,
+  "file": "videos/2026/11/27/ORD-123-20261127-150000-123-a1b2c3d4.mp4",
+  "url": "http://127.0.0.1:<port>/media/<token>/videos/2026/11/27/ORD-123-20261127-150000-123-a1b2c3d4.mp4",
+  "created_at": "2026-11-27T15:00:00+07:00",
+  "pinned": false,
+  "sha256": "e3b0c442..."
 }
 ```
 
-Errors:
-- `400 MISSING_ORDER`
-- `400 EMPTY_VIDEO`
-- `413 BODY_TOO_LARGE` — เกิน 200 MB
-- `415 UNSUPPORTED_MEDIA`
-- `500 TRANSCODE_FAILED` — แปลง WebM เป็น MP4 ไม่สำเร็จ
-- `500 INTERNAL_ERROR`
+## Local Media Server (`axum`, `127.0.0.1:0`)
 
-## GET /api/videos
-
-Query:
-- `order` — คำค้นเลขออเดอร์ (optional)
-- `limit` — จำนวนสูงสุด 1–100 (default 50)
-
-Response 200:
-
-```json
-{
-  "data": {
-    "items": [
-      {
-        "order": "ORD-123",
-        "operator": "Ann",
-        "station": "PACK-01",
-        "width": 1920,
-        "height": 1080,
-        "fps": 30,
-        "duration_ms": 15000,
-        "bytes": 123456,
-        "created_at": "2026-11-27T15:00:00.000Z",
-        "file": "videos/ORD-123-...mp4",
-        "url": "/videos/ORD-123-...mp4"
-      }
-    ],
-    "retention_days": 30
-  }
-}
-```
-
-## GET /videos/\<file\> และ HEAD /videos/\<file\>
-
-คืนไฟล์วิดีโอจาก `videos/` แบบ streaming — ใช้สำหรับ preview/download
-รองรับ `Range: bytes=...` (ตอบ `206 Partial Content` หรือ `416 Range Not Satisfiable`) และ `HEAD`
-ชื่อไฟล์ต้องตรง `[A-Za-z0-9._-]+.(webm|mp4)` เท่านั้น
-
-## Static UI (Production)
-
-เมื่อมีไฟล์ `dist/index.html` อยู่ `server/server.js` จะเสิร์ฟไฟล์ static จาก `dist/` สำหรับ `GET` path อื่น ๆ ที่ไม่ใช่ `/api/*` และ `/videos/*`
-
-## หมายเหตุ
-
-- ไม่มี authentication ใน v1
-- API bind `127.0.0.1` เท่านั้น
-- ภาพ/วิดีโอถูกเก็บใน `captures/` และ `videos/` ไม่ commit
+- `GET /media/:token/preview.mjpeg` — MJPEG live camera stream พร้อม `X-Content-Type-Options: nosniff`
+- `GET` / `HEAD /media/:token/videos/*rel_path` — video playback พร้อม Range `206 Partial Content`, `sanitize_rel_video_path`, `X-Content-Type-Options: nosniff` (ไม่มี `Access-Control-Allow-Origin: *`)

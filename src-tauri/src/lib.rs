@@ -12,6 +12,28 @@ use recorder::CameraEngine;
 use std::fs;
 use std::sync::{Arc, Mutex, RwLock};
 
+fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
+    let scheme = url.scheme();
+    if scheme == "tauri" || scheme == "https" {
+        return true;
+    }
+    if scheme == "about" {
+        return url.as_str() == "about:blank";
+    }
+    if scheme == "http" {
+        if url.host_str() == Some("tauri.localhost") {
+            return true;
+        }
+        if cfg!(debug_assertions)
+            && matches!(url.host_str(), Some("localhost") | Some("127.0.0.1"))
+            && url.port() == Some(5173)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = tracing_subscriber::fmt::try_init();
@@ -28,7 +50,7 @@ pub fn run() {
     let engine = CameraEngine::new();
     let preview_rx = engine.preview_receiver();
 
-    let (media_handle, retention_retention_days) = tauri::async_runtime::block_on(async {
+    let (media_handle, retention_days) = tauri::async_runtime::block_on(async {
         let handle = media_server::start_media_server(video_dir.clone(), db.clone(), preview_rx)
             .await
             .expect("failed to start local media server");
@@ -39,7 +61,7 @@ pub fn run() {
     tracing::info!(
         "Packing Cam desktop backend ready (media={}, retention={}d)",
         media_handle.base_url,
-        retention_retention_days
+        retention_days
     );
 
     let state = AppState {
@@ -53,6 +75,27 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            let main_url = if cfg!(debug_assertions) {
+                tauri::WebviewUrl::External(
+                    "http://localhost:5173"
+                        .parse()
+                        .expect("valid dev url"),
+                )
+            } else {
+                tauri::WebviewUrl::App("index.html".into())
+            };
+
+            tauri::WebviewWindowBuilder::new(app, "main", main_url)
+                .title("Packing Cam")
+                .inner_size(1360.0, 860.0)
+                .min_inner_size(960.0, 640.0)
+                .resizable(true)
+                .on_navigation(|url| is_allowed_main_navigation(url))
+                .build()?;
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_runtime_info,
             commands::list_cameras,
@@ -66,7 +109,32 @@ pub fn run() {
             commands::pick_video_dir,
             commands::open_video_dir,
             commands::set_video_dir,
+            commands::open_work_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_allowed_main_navigation;
+
+    #[test]
+    fn navigation_guard_allows_app_and_https_blocks_file_and_plain_http() {
+        assert!(is_allowed_main_navigation(
+            &"http://tauri.localhost/index.html".parse().unwrap()
+        ));
+        assert!(is_allowed_main_navigation(
+            &"https://cloudapp.eflowsys.com/app".parse().unwrap()
+        ));
+        assert!(!is_allowed_main_navigation(
+            &"http://evil.example/phish".parse().unwrap()
+        ));
+        assert!(!is_allowed_main_navigation(
+            &"file:///C:/Windows/win.ini".parse().unwrap()
+        ));
+        assert!(!is_allowed_main_navigation(
+            &"javascript:alert(1)".parse().unwrap()
+        ));
+    }
 }

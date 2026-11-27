@@ -1,16 +1,13 @@
+import { invoke } from '@tauri-apps/api/core'
+
 export function isTauriRuntime() {
   if (typeof window === 'undefined') return false
-  return Boolean(window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke)
+  return typeof window.__TAURI_INTERNALS__?.invoke === 'function'
 }
 
 export async function tauriInvoke(cmd, args = {}) {
-  const invoke =
-    typeof window !== 'undefined'
-      ? window.__TAURI__?.core?.invoke || window.__TAURI_INTERNALS__?.invoke
-      : null
-
-  if (typeof invoke !== 'function') {
-    throw new Error('ไม่ได้รันอยู่ในโหมดโปรแกรมเดสก์ท็อป (Tauri)')
+  if (!isTauriRuntime()) {
+    throw new Error('กรุณาเปิดใช้งานผ่านโปรแกรม Packing Cam บนเดสก์ท็อปเท่านั้น')
   }
 
   try {

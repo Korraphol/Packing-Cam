@@ -3,13 +3,8 @@ dist/
 .env
 .DS_Store
 *.log
-captures/*
-!captures/.gitkeep
-videos/*
-!videos/.gitkeep
-license.json
-licenses/
 *.pfx
 *.cer
+*.b64
 src-tauri/target/
 src-tauri/gen/

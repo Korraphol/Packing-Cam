@@ -6,10 +6,11 @@
 
 ## ภาพรวม
 
-1. สร้าง **Self-Signed Code Signing Certificate** 1 ชุด ได้ 2 ไฟล์:
+1. สร้าง **Self-Signed Code Signing Certificate** (อายุเริ่มต้น 2 ปี) ได้ 3 ไฟล์:
    - `packing-cam-signing.pfx` (มี private key — **ห้าม commit ลง Git** และตั้งรหัสผ่านให้ปลอดภัย)
+   - `packing-cam-signing.pfx.b64` (ข้อความ Base64 ของ `.pfx` สำหรับคัดลอกไปใส่ GitHub Secrets — **ลบทิ้งทันทีหลังใส่ใน Secrets เสร็จ**)
    - `packing-cam-signing.cer` (public certificate — นำไปติดตั้งบนเครื่องสถานีแพ็กครั้งเดียว)
-2. ใส่ `.pfx` (รูปแบบ Base64) และรหัสผ่านไว้ใน **GitHub Actions Secrets** เพื่อให้ทุก Release เซ็นทั้ง `packing-cam.exe` และตัวติดตั้ง `.exe`/`.msi` ให้อัตโนมัติ
+2. ใส่เนื้อหาใน `.pfx.b64` และรหัสผ่านไว้ใน **GitHub Actions Secrets** เพื่อให้ทุก Release เซ็นทั้ง `packing-cam.exe` และตัวติดตั้ง `.exe`/`.msi` ให้อัตโนมัติ (CI ใช้ `Import-PfxCertificate` + `/sha1` โดยไม่ส่งรหัสผ่านทาง command line)
 3. ติดตั้ง `.cer` ลงเครื่องแพ็กสินค้าแต่ละเครื่องครั้งเดียว
 
 ---
@@ -22,7 +23,7 @@
 .\scripts\windows-self-sign.ps1 -Action Generate
 ```
 
-สคริปต์จะถามรหัสผ่านสำหรับไฟล์ `.pfx` จากนั้นจะสร้างไฟล์ `packing-cam-signing.pfx` และ `packing-cam-signing.cer` พร้อมพิมพ์ข้อความ Base64 ของ `.pfx` ออกมาบนหน้าจอ
+สคริปต์จะถามรหัสผ่านสำหรับไฟล์ `.pfx` แบบซ่อน (อย่างน้อย 8 ตัวอักษร) สร้างไฟล์ `packing-cam-signing.pfx`, `packing-cam-signing.pfx.b64` และ `packing-cam-signing.cer` จากนั้นจะลบ private key ออกจาก `Cert:\CurrentUser\My` ให้อัตโนมัติ
 
 ---
 
@@ -32,7 +33,7 @@
 
 | Secret Name | ค่าที่ใส่ |
 |---|---|
-| `WINDOWS_SIGN_PFX_BASE64` | ข้อความ Base64 ที่ได้จากขั้นตอนที่ 1 |
+| `WINDOWS_SIGN_PFX_BASE64` | เนื้อหาในไฟล์ `packing-cam-signing.pfx.b64` (เมื่อใส่เสร็จให้ลบไฟล์ `.pfx.b64` ทิ้ง) |
 | `WINDOWS_SIGN_PFX_PASSWORD` | รหัสผ่านที่ตั้งไว้สำหรับไฟล์ `.pfx` |
 
 เมื่อตั้งค่าแล้ว ทุกครั้งที่รัน workflow `Build Windows 64-bit Installer` (หรือ push tag `v*`) ตัวติดตั้ง `.exe` และ `.msi` จะถูกเซ็นด้วย SHA-256 + Timestamp (`http://timestamp.digicert.com`) ให้อัตโนมัติ

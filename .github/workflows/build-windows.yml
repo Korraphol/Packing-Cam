@@ -7,7 +7,7 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
@@ -15,28 +15,31 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
           cache: 'npm'
 
       - name: Setup Rust stable (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Run JS/API tests
+      - name: Audit npm dependencies
+        run: npm audit --audit-level=high
+
+      - name: Run frontend unit tests
         run: npm test
 
       - name: Build frontend
@@ -54,7 +57,7 @@ jobs:
           $hasCert = -not [string]::IsNullOrWhiteSpace($env:PFX_BASE64) -and -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)
           if (-not $hasCert) {
             Write-Host 'No WINDOWS_SIGN_PFX_BASE64 secret configured; building unsigned installers.'
-            npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc
+            npx --no-install tauri build --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             exit 0
           }
@@ -68,48 +71,74 @@ jobs:
 
           $pfxPath = Join-Path $env:RUNNER_TEMP 'packing-cam-sign.pfx'
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_BASE64))
+          $securePass = ConvertTo-SecureString -String $env:PFX_PASS -AsPlainText -Force
+          $importedThumbprint = ''
 
           try {
-            npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc --no-bundle
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My' -Password $securePass
+            $importedThumbprint = $cert.Thumbprint
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+
+            npx --no-install tauri build --target x86_64-pc-windows-msvc --no-bundle
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             $appExe = 'src-tauri/target/x86_64-pc-windows-msvc/release/packing-cam.exe'
-            & $signtool sign /f $pfxPath /p $env:PFX_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $appExe
+            & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $appExe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-            npx --yes @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc
+            npx --no-install tauri build --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
             $bundles = @()
             $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
             $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
             foreach ($file in $bundles) {
-              & $signtool sign /f $pfxPath /p $env:PFX_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $file
+              & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $file
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           } finally {
             Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($importedThumbprint)) {
+              $storePath = "Cert:\CurrentUser\My\$importedThumbprint"
+              if (Test-Path -LiteralPath $storePath) {
+                Remove-Item -LiteralPath $storePath -DeleteKey -Force -ErrorAction SilentlyContinue
+              }
+            }
           }
 
       - name: Upload Windows installers
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: packing-cam-windows-x64
           path: |
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
 
+  release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download Windows installers
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packing-cam-windows-x64
+          path: artifacts
+
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          $files = @()
-          $files += Get-ChildItem -Path "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-          $files += Get-ChildItem -Path "src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-          if ($files.Count -eq 0) {
+          $files = Get-ChildItem -Path artifacts -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' } | ForEach-Object { $_.FullName }
+          if (-not $files -or $files.Count -eq 0) {
             throw "No Windows installer bundles (.exe or .msi) were found."
           }
 
@@ -119,13 +148,13 @@ jobs:
             'ตัวติดตั้งสำหรับ **Windows 10 / Windows 11 (64-bit x86_64)** (Rust + Tauri v2 + Windows Media Foundation — ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม)'
             ''
             '### ไฟล์สำหรับดาวน์โหลด'
-            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที)'
+            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที และเลือกโฟลเดอร์เก็บไฟล์วิดีโอได้ตอนติดตั้ง)'
             '- **`.msi` (WiX Installer):** เหมาะสำหรับองค์กร / IT deploy'
             ''
             '### วิธีใช้งานเบื้องต้น'
             '1. ดาวน์โหลดไฟล์ `Packing.Cam_*_x64-setup.exe` ไปติดตั้งบน Windows 10/11 64-bit'
             '2. หากใช้งานภายในและมีไฟล์ `.cer` ขององค์กร ให้ติดตั้ง `.cer` ก่อน (ดู `docs/05-self-signed-code-signing.md`) หรือกด **More info -> Run anyway**'
-            '3. เปิดโปรแกรม -> ไปที่แท็บ **ตั้งค่า** เพื่อเลือกกล้อง, ความละเอียด, ชื่อสถานี และลิงก์เว็บงาน (ถ้ามี)'
+            '3. เปิดโปรแกรม -> ไปที่แท็บ **ตั้งค่า** เพื่อเลือกกล้อง, ความละเอียด, ชื่อสถานี, โฟลเดอร์เก็บวิดีโอ และลิงก์เว็บงาน (HTTPS)'
           ) -join "`n"
 
           gh release view "$env:TAG_NAME" 2>$null | Out-Null

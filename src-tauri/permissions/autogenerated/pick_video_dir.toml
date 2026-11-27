@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-video-dir"
+description = "Enables the pick_video_dir command without any pre-configured scope."
+commands.allow = ["pick_video_dir"]
+
+[[permission]]
+identifier = "deny-pick-video-dir"
+description = "Denies the pick_video_dir command without any pre-configured scope."
+commands.deny = ["pick_video_dir"]

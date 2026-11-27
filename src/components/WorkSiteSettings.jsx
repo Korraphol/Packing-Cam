@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
+import { normalizeUrl } from '../lib/workUrl.js'
 
 export default function WorkSiteSettings({ url, onSave }) {
   const [input, setInput] = useState(url || '')
   const [message, setMessage] = useState('')
+  const [isError, setIsError] = useState(false)
 
   useEffect(() => {
     setInput(url || '')
@@ -10,13 +12,29 @@ export default function WorkSiteSettings({ url, onSave }) {
 
   function submit(event) {
     event.preventDefault()
-    onSave(input)
-    setMessage(input.trim() ? 'บันทึกลิงก์แล้ว — จะเปิดอัตโนมัติครั้งถัดไป' : 'ล้างลิงก์แล้ว')
+    const raw = input.trim()
+    if (!raw) {
+      onSave('')
+      setIsError(false)
+      setMessage('ล้างลิงก์แล้ว')
+      return
+    }
+    const normalized = normalizeUrl(raw)
+    if (!normalized) {
+      setIsError(true)
+      setMessage('URL ไม่ถูกต้อง หรือไม่ได้ใช้ https://')
+      return
+    }
+    onSave(normalized)
+    setInput(normalized)
+    setIsError(false)
+    setMessage('บันทึกลิงก์แล้ว — จะโหลดให้อัตโนมัติครั้งถัดไป')
   }
 
   function clear() {
     setInput('')
     onSave('')
+    setIsError(false)
     setMessage('ล้างลิงก์แล้ว')
   }
 
@@ -29,12 +47,13 @@ export default function WorkSiteSettings({ url, onSave }) {
 
       <form className="work-site-form" onSubmit={submit}>
         <label>
-          URL ของระบบงาน
+          URL ของระบบงาน (HTTPS เท่านั้น)
           <input
             value={input}
             onChange={(event) => {
               setInput(event.target.value)
               setMessage('')
+              setIsError(false)
             }}
             placeholder="https://cloudapp.eflowsys.com"
             autoComplete="off"
@@ -54,9 +73,11 @@ export default function WorkSiteSettings({ url, onSave }) {
       </form>
 
       <p className="work-site-hint">
-        ใส่ครั้งเดียว จะถูกจำไว้ในเครื่องนี้และโหลดให้อัตโนมัติเมื่อเปิดแอป
+        ใส่ครั้งเดียว จะถูกจำไว้ในเครื่องนี้และเปิดด้วย https:// เพื่อความปลอดภัย
       </p>
-      {message && <p className="work-site-ok">{message}</p>}
+      {message && (
+        <p className={isError ? 'result result-error' : 'work-site-ok'}>{message}</p>
+      )}
     </section>
   )
 }

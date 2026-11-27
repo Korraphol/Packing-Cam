@@ -249,3 +249,31 @@
 - `npm run build` — success (35 modules, `dist/` built in 305ms)
 - `cargo test --manifest-path src-tauri/Cargo.toml` — 6 passed, 0 failed, 0 warnings
 - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)
+
+## [2026-11-27] Antigravity | security & code review v1.0.2 — เขียนรายงาน `docs/06-security-review.md` (ไม่ได้แก้โค้ด)
+
+- รีวิว `server/`, `src/`, `src-tauri/`, CI workflow และสคริปต์ code signing — พบ High 3 / Medium 7 / Low 6 / Info 3
+- ยืนยันด้วย probe แบบ local (loopback, พอร์ตสุ่ม, ไดเรกทอรีชั่วคราว): `Host: [` ทำให้ `server.js` ตาย (exit 1); `POST /api/captures` แบบ `text/plain` cross-origin ได้ 201; `Host` แปลกปลอมได้ 200; upload order เดียวกันพร้อมกันได้ชื่อไฟล์ซ้ำ/ไฟล์ 0 byte
+- ข้อที่สำคัญที่สุด: sidecar JSON ใน desktop ลบไฟล์นอกโฟลเดอร์วิดีโอได้ (H1), EFLOW proxy ถอด `Secure`/CSP/XFO และ rewrite `Origin` (H2), API ไม่มี try/catch ครอบ handler (H3)
+- `npm test` — 15 passed, 0 failed
+- `npm audit` — found 0 vulnerabilities
+- ยังไม่ได้รัน `cargo test`/`cargo audit` และยังไม่ได้ทดสอบบน Windows จริงในรอบนี้
+
+
+## [2026-11-27] Antigravity | desktop-only refactor + security hardening (v1.0.2) — ผ่านทดสอบ macOS + cross-check Windows 64-bit แล้ว
+
+- ลบส่วน Web server / Node API / EFLOW reverse proxy (`server/`, `captures/`, `videos/`, `.env.example`, `MediaRecorder`, `BarcodeDetector`) ออกทั้งหมด และเหลือเฉพาะ Tauri v2 Desktop app
+- ปิดช่องโหว่จาก `docs/06-security-review.md`:
+  - `H1` / `L5`: sanitize + canonicalize `meta.file` ใน `db.rs` (`import_legacy_sidecars`), ตรวจ path containment + ไม่ตาม symlinks และจำกัดความลึก 3 ชั้นใน `retention.rs`
+  - `H2` / `H3` / `M1` / `M2` / `M5`: ตัด Node API (`server/server.js`), EFLOW proxy (`server/eflow-proxy.js`), `/api/captures` และ ffmpeg transcode ออกทั้งหมด
+  - `M3`: เติม 8-hex random suffix ใน `config.rs`, ตรวจไฟล์ซ้ำ + จอง `.tmp.mp4` แบบ `create_new(true)` และคำนวณ `sha256` เก็บลง SQLite ใน `recorder.rs` / `db.rs` / `commands.rs`
+  - `M4` / `L1` / `I3`: ตั้ง Strict CSP + `withGlobalTauri: false` ใน `tauri.conf.json`, เพิ่ม `AppManifest` ใน `build.rs` + allowlist ใน `capabilities/default.json`, `on_navigation` guard ใน `lib.rs`, validate `video_dir` + write probe ใน `config.rs` / `commands.rs`, จำกัด `order` <= 64 ตัวอักษรและขอบเขต camera width/height/fps, ถอด `Access-Control-Allow-Origin: *` + เพิ่ม `X-Content-Type-Options: nosniff` ใน `media_server.rs`, เพิ่ม `sandbox` บน iframe และคำสั่ง `open_work_window` (unprivileged `https://` WebView) สำหรับ EFLOW ใน `commands.rs` / `BrowserPanel.jsx`
+  - `M6` / `M7`: ปรับ `scripts/windows-self-sign.ps1` ให้รับรหัสผ่านผ่าน `SecureString` เท่านั้น (อายุ 2 ปี, เขียน `.pfx.b64` ลงไฟล์และลบ key ออกจาก `CurrentUser\My`), และอัปเดต `.github/workflows/build-windows.yml` ให้ pin GitHub Action SHAs ครบทุกตัว, แยก `contents: write` เฉพาะ job `release`, ใช้ `npx --no-install tauri`, รัน `npm audit`, และใช้ `Import-PfxCertificate` + `/sha1`
+- อัปเดต `AGENTS.md`, `README.md`, `TODO.md`, `docs/01-requirements.md`, `docs/02-architecture.md`, `docs/03-api.md`, `docs/05-self-signed-code-signing.md`
+- ผลการตรวจสอบก่อนลบ build caches (`src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `npm audit` — 0 vulnerabilities
+  - `npm test` — 5 passed, 0 failed (`src/lib/tauri.test.js`, `src/lib/workUrl.test.js`)
+  - `npm run build` — passed (37 modules, `dist/` built in 295ms)
+  - `ruby -ryaml` (`.github/workflows/build-windows.yml`) — YAML OK
+  - `cargo test --manifest-path src-tauri/Cargo.toml` — 11 passed, 0 failed, 0 warnings
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)

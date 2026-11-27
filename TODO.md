@@ -2,60 +2,44 @@
 
 ## P0 — ตัดสินใจก่อนเขียนโดเมน
 
-- [x] P0-1 ภาพต้องเก็บข้อมูลอะไร — **answered**: order code + เวลาเริ่ม/จบ + duration + ไฟล์วิดีโอ
-- [x] P0-2 ต้องอ่านบาร์โค้ด/QR ไหม — **answered**: ใช่; ใช้เป็นตัว trigger เริ่ม/จบคลิป
-- [x] P0-3 retention ของภาพ — **answered**: เก็บ 30 วัน (server cleanup ทุก 6 ชม.)
-- [x] P0-4 ต้อง offline ไหม — **answered**: online only
-- [x] P0-5 ประเภทกล้อง/อุปกรณ์ — **answered**: USB webcam + กล้องมือถือผ่านเบราว์เซอร์
-- [x] P0-6 จำนวนสถานี/ผู้ใช้ — **answered**: 1 station, ผู้ใช้ 10–15 คน (มีช่อง operator, ยังไม่มี auth)
+- [x] P0-1 ภาพต้องเก็บข้อมูลอะไร — **answered**: order code + เวลาเริ่ม/จบ + duration + operator/station + SHA-256 + ไฟล์วิดีโอ
+- [x] P0-2 ต้องอ่านบาร์โค้ด/QR ไหม — **answered**: ใช่; ใช้เครื่องสแกนบาร์โค้ด USB / พิมพ์เลขออเดอร์เป็นตัว trigger เริ่ม/จบคลิป
+- [x] P0-3 retention ของภาพ — **answered**: เก็บ 30 วัน (cleanup ทุก 6 ชม. ยกเว้นคลิปปักหมุด)
+- [x] P0-4 ต้อง offline ไหม — **answered**: บันทึก/ดูคลิปในเครื่องได้ แต่หน้าเว็บงานใช้แบบ online
+- [x] P0-5 ประเภทกล้อง/อุปกรณ์ — **answered**: กล้องเว็บแคม/USB บน Windows 10/11 (ผ่าน Native Windows Media Foundation)
+- [x] P0-6 จำนวนสถานี/ผู้ใช้ — **answered**: 1 station, ผู้ใช้ 10–15 คน (มีช่อง operator/station, ยังไม่มี auth)
 
-## P1 — Scaffold
+## P1 — Scaffold & Core
 
-- [x] สร้างโครง React + Vite + Node
-- [x] หน้า camera preview
-- [x] ปุ่มถ่ายภาพ + ส่ง API
-- [x] API health + capture
-- [x] test health/capture
-- [x] docs/README/RULES/AGENTS/WORKLOG
-- [x] เลือกกล้อง + ปุ่มลองใหม่
-- [x] preview ภาพล่าสุด + ดาวน์โหลด PNG
+- [x] หน้า camera preview, เลือกกล้อง, ความละเอียด 720p–4K, FPS 15–60
+- [x] สแกนบาร์โค้ด/QR เริ่ม–จบคลิป + ค้นหา/เล่น/ปักหมุดคลิปย้อนหลัง + เปิดใน Explorer
+- [x] docs/README/RULES/AGENTS/WORKLOG + Footer credit + LICENSE
 
-## P2 — หลังปิด P0
+## P2 — Windows 64-bit Desktop
 
-- [x] barcode/QR scan trigger เริ่ม/จบคลิป
-- [x] อัดวิดีโอด้วย MediaRecorder
-- [x] บันทึกวิดีโอ + metadata ลง `videos/`
-- [x] เล่น/ดาวน์โหลดคลิปย้อนหลัง
-- [x] ค้นหาคลิปด้วยเลขออเดอร์
-- [x] แสดงผู้บันทึก/สถานี
-- [x] retention 30 วัน (cleanup ทุก 6 ชม.)
-- [x] embedded work browser (iframe)
-- [x] ปรับความละเอียดกล้อง 720p/1080p/1440p/4K
-- [x] ปรับ FPS 15/24/30/60
-- [x] ย้าย device/ความละเอียด/FPS/operator/station ไปแท็บ "ตั้งค่า"
-- [x] เอา sticky ออกจาก camera card (ไม่เลื่อนตาม scroll)
-- [x] EFLOW proxy แก้อาการ login กระพริบใน iframe
-- [x] Footer credit + proprietary LICENSE
-- [x] ถอดระบบ License activation ออกเพื่อใช้งานภายในองค์กร + เพิ่มสคริปต์/CI สำหรับ Self-Signed Code Signing (`scripts/windows-self-sign.ps1`, `docs/05-self-signed-code-signing.md`)
-- [x] ย้ายลิงก์เว็บงานไปแท็บตั้งค่า + จำค่าใน localStorage
-- [x] ย่อ header เว็บงานเป็นแถบเครื่องมือบาง + เพิ่มพื้นที่ iframe
-- [x] auto-fill เต็มพื้นที่แนวตั้ง + ปุ่มเต็มจอ
-- [x] ชื่อไฟล์วิดีโอ = เลขออเดอร์ + วันที่เวลา
-- [x] บันทึกวิดีโอเป็น .mp4 (WebM → H.264 MP4 ด้วย ffmpeg)
-- [x] แก้บั๊กรีวิว: Vite proxy `/videos`, โหลด `.env`, แก้ทิศทาง `Referer` ใน EFLOW proxy, Streaming + Range `206`, เสิร์ฟ `dist/`, จำค่าตั้งค่าใน `localStorage`, cooldown/เช็กโค้ดตอนสแกนจบคลิป, เช็ก license ก่อนอัด
 - [x] แผนพอร์ตเป็นโปรแกรมติดตั้ง Windows 64-bit ด้วย Rust (Tauri v2) ใน `docs/04-windows-rust-port-plan.md`
-- [x] วางโครง Rust + Tauri v2 (`src-tauri/`) แบบ B (Windows Media Foundation `IMFSinkWriter`, SQLite, local media server Range `206`, retention + pin/Explorer) + dual-mode frontend + GitHub Actions `.github/workflows/build-windows.yml`
-- [x] ตรวจคอมไพล์และลิงก์ Windows 64-bit (`cargo xwin build --target x86_64-pc-windows-msvc`) + รัน Rust unit tests (`cargo test`) บน macOS ผ่านแล้ว
-- [x] ตั้งค่าเวอร์ชัน v1.0.0 และ workflow ออก GitHub Release อัตโนมัติเมื่อ push tag `v*`
-- [x] รองรับเลือกโฟลเดอร์ติดตั้ง + โฟลเดอร์เก็บวิดีโอในตัวติดตั้ง NSIS และปุ่มเลือก/เปลี่ยนโฟลเดอร์เก็บวิดีโอในแท็บตั้งค่า (โดยคลิปเก่ายังเล่นได้)
+- [x] Rust + Tauri v2 backend (`src-tauri/`): Windows Media Foundation `IMFSinkWriter`, SQLite, local media server Range `206`, retention 30 วัน + pin/Explorer
+- [x] GitHub Actions `.github/workflows/build-windows.yml` ออก NSIS (`.exe`) & WiX (`.msi`) และ GitHub Release เมื่อ push tag `v*`
+- [x] รองรับเลือกโฟลเดอร์ติดตั้ง + โฟลเดอร์เก็บวิดีโอในตัวติดตั้ง NSIS และเปลี่ยนโฟลเดอร์ในแท็บตั้งค่าได้ภายหลัง
+- [x] ตัดส่วน Web-only (`server/`, API, EFLOW HTTP proxy, browser `MediaRecorder`) ออกทั้งหมด ให้เป็นโปรแกรมติดตั้งเดสก์ท็อปโดยสมบูรณ์
+- [x] รองรับหน้าต่างเว็บงานแยก (`open_work_window`) แบบ HTTPS-only และ unprivileged สำหรับ EFLOW
 - [ ] ทดสอบติดตั้ง `.exe`/`.msi` และเปิดกล้อง USB จริงบน Windows 10/11 64-bit
-- [ ] ย้าย EFLOW เป็น Tauri Native Multi-WebView (Phase 2) + Barcode fallback (`rxing`/USB Serial)
-- [ ] auth/roles สำหรับ 10–15 users
-- [ ] deployment plan / Code Signing
+- [ ] Barcode USB Serial fallback / auth & roles สำหรับ 10–15 users
+
+## Security — จากรีวิว [`docs/06-security-review.md`](docs/06-security-review.md)
+
+- [x] H1 sanitize + canonicalize `meta.file` ใน `import_legacy_sidecars` และตรวจ containment + symlink ก่อนลบใน `retention.rs`
+- [x] H2/H3/M1/M2 ตัด `server/server.js` และ `server/eflow-proxy.js` (Web server + reverse proxy) ออกจากโปรเจกต์ทั้งหมด
+- [x] M3 ชื่อไฟล์วิดีโอเติม random 8-hex suffix + ตรวจไฟล์ซ้ำ + จอง `.tmp.mp4` แบบ `create_new(true)` + คำนวณ SHA-256
+- [x] M4 Tauri: ตั้ง Strict CSP, ปิด `withGlobalTauri`, เพิ่ม iframe `sandbox` + `referrerPolicy`, เพิ่ม `AppManifest` ใน `build.rs` + explicit allowlist ใน `capabilities/default.json`, `on_navigation` guard, และ `validate_video_dir` + write probe ใน `set_video_dir`
+- [x] M5 ตัดการใช้งาน ffmpeg/webm transcode ออก (อัดตรงผ่าน Windows Media Foundation)
+- [x] M6 CI: pin GitHub Action commit SHAs ครบทุก action, แยกสิทธิ์ `contents: write` เฉพาะ job `release`, ใช้ `npx --no-install tauri`, รัน `npm audit`, และใช้ `Import-PfxCertificate` + `/sha1` แทน `/p` บน CLI
+- [x] M7 ปรับ `scripts/windows-self-sign.ps1` ให้รับรหัสผ่านผ่าน `SecureString` เท่านั้น, ลดอายุใบรับรองเหลือ 2 ปี, เขียน Base64 ลงไฟล์ `.pfx.b64` แทน stdout และลบ key ออกจาก `CurrentUser\My`
+- [x] L1/L5 ตรวจความยาว/control chars ของ `order` และขอบเขต `width`/`height`/`fps` ใน `commands.rs` + จำกัดความลึกและไม่ตาม symlink ใน `cleanup_orphan_temps`
+- [x] I3 แก้ปัญหา EFLOW ในโหมด Desktop ด้วยการลบ `EFLOW_PROXY_PORT` และเพิ่มคำสั่ง `open_work_window` (unprivileged native HTTPS WebView)
 
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย
 - ต้องอ่าน `RULES.md` → `AGENTS.md` → `TODO.md` ก่อนเริ่มทุกครั้ง
-- ภาพจริง/ข้อมูลลูกค้าห้าม commit
-- ดูบริบทเพิ่ม: `~/ObsidianVault/DataVault/Packing_Cam_Project.md`
+- ภาพ/วิดีโอจริงและไฟล์ใบรับรอง (`.pfx`, `.cer`, `.b64`) ห้าม commit

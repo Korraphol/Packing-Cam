@@ -105,7 +105,7 @@ async fn mjpeg_handler(
             "multipart/x-mixed-replace; boundary=frame",
         )
         .header(header::CACHE_CONTROL, "no-cache, no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
@@ -209,7 +209,7 @@ fn build_video_headers(
         .header(header::CONTENT_LENGTH, content_length.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if let Some((start, end, total)) = content_range {
         if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
             builder = builder.header(header::CONTENT_RANGE, hv);

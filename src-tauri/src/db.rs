@@ -1,3 +1,4 @@
+use crate::media_server::sanitize_rel_video_path;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -20,6 +21,7 @@ pub struct VideoRecord {
     pub base_dir: String,
     pub created_at: String,
     pub pinned: bool,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,7 @@ pub struct NewVideo {
     pub rel_path: String,
     pub base_dir: String,
     pub created_at: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +59,8 @@ struct LegacySidecar {
     bytes: u64,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    sha256: String,
     file: String,
 }
 
@@ -104,7 +109,8 @@ impl Database {
                  rel_path TEXT NOT NULL UNIQUE,
                  base_dir TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
-                 pinned INTEGER NOT NULL DEFAULT 0
+                 pinned INTEGER NOT NULL DEFAULT 0,
+                 sha256 TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_videos_order ON videos(order_code);
              CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC);",
@@ -115,14 +121,18 @@ impl Database {
             "ALTER TABLE videos ADD COLUMN base_dir TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE videos ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         Ok(())
     }
 
     pub fn insert_video(&self, video: &NewVideo) -> Result<VideoRecord, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         conn.execute(
-            "INSERT INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+            "INSERT INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned, sha256)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)",
             params![
                 video.order,
                 video.operator,
@@ -135,6 +145,7 @@ impl Database {
                 video.rel_path,
                 video.base_dir,
                 video.created_at,
+                video.sha256,
             ],
         )
         .map_err(|e| format!("บันทึก metadata วิดีโอไม่สำเร็จ: {e}"))?;
@@ -155,6 +166,7 @@ impl Database {
             base_dir: video.base_dir.clone(),
             created_at: video.created_at.clone(),
             pinned: false,
+            sha256: video.sha256.clone(),
         })
     }
 
@@ -180,6 +192,7 @@ impl Database {
                 base_dir: row.get(10)?,
                 created_at: row.get(11)?,
                 pinned: row.get::<_, i64>(12)? != 0,
+                sha256: row.get(13)?,
             })
         };
 
@@ -187,7 +200,7 @@ impl Database {
         if trimmed.is_empty() {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned
+                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned, sha256
                      FROM videos
                      ORDER BY created_at DESC
                      LIMIT ?1",
@@ -203,7 +216,7 @@ impl Database {
             let like = format!("%{trimmed}%");
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned
+                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned, sha256
                      FROM videos
                      WHERE LOWER(order_code) LIKE ?1
                      ORDER BY created_at DESC
@@ -277,15 +290,24 @@ impl Database {
     }
 
     pub fn import_legacy_sidecars(&self, videos_dir: &Path) -> Result<usize, String> {
-        let entries = match fs::read_dir(videos_dir) {
+        let Ok(canon_base) = fs::canonicalize(videos_dir) else {
+            return Ok(0);
+        };
+        let entries = match fs::read_dir(&canon_base) {
             Ok(entries) => entries,
             Err(_) => return Ok(0),
         };
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let base_dir_str = videos_dir.to_string_lossy().to_string();
+        let base_dir_str = canon_base.to_string_lossy().to_string();
         let mut imported = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
+            if fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_symlink() || !m.is_file())
+                .unwrap_or(true)
+            {
+                continue;
+            }
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
@@ -295,25 +317,59 @@ impl Database {
             let Ok(meta) = serde_json::from_str::<LegacySidecar>(&raw) else {
                 continue;
             };
-            if meta.file.is_empty() || !videos_dir.join(&meta.file).is_file() {
+
+            let rel_candidate = meta
+                .file
+                .strip_prefix("videos/")
+                .or_else(|| meta.file.strip_prefix("videos\\"))
+                .unwrap_or(&meta.file);
+            let Some(clean_rel) = sanitize_rel_video_path(rel_candidate) else {
+                continue;
+            };
+
+            let target = canon_base.join(&clean_rel);
+            let Ok(target_meta) = fs::symlink_metadata(&target) else {
+                continue;
+            };
+            if target_meta.file_type().is_symlink() || !target_meta.is_file() {
                 continue;
             }
+            let Ok(canon_file) = fs::canonicalize(&target) else {
+                continue;
+            };
+            if !canon_file.starts_with(&canon_base) {
+                continue;
+            }
+
+            let order_clean: String = meta
+                .order
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            if order_clean.is_empty() {
+                continue;
+            }
+
+            let clean_rel_str = clean_rel.to_string_lossy().replace('\\', "/");
             let changed = conn
                 .execute(
-                    "INSERT OR IGNORE INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+                    "INSERT OR IGNORE INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned, sha256)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)",
                     params![
-                        meta.order,
-                        meta.operator,
-                        meta.station,
+                        order_clean,
+                        meta.operator.trim().chars().take(80).collect::<String>(),
+                        meta.station.trim().chars().take(80).collect::<String>(),
                         meta.width,
                         meta.height,
                         meta.fps,
                         meta.duration_ms as i64,
                         meta.bytes as i64,
-                        meta.file,
+                        clean_rel_str,
                         base_dir_str,
                         meta.created_at,
+                        meta.sha256,
                     ],
                 )
                 .unwrap_or(0);
@@ -343,6 +399,7 @@ mod tests {
                 rel_path: "2026/01/01/ORD-OLD.mp4".to_string(),
                 base_dir: "D:\\VideosA".to_string(),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
+                sha256: "abc123".to_string(),
             })
             .unwrap();
 
@@ -359,6 +416,7 @@ mod tests {
                 rel_path: "2026/01/02/ORD-PIN.mp4".to_string(),
                 base_dir: "E:\\VideosB".to_string(),
                 created_at: "2026-01-02T00:00:00Z".to_string(),
+                sha256: "def456".to_string(),
             })
             .unwrap();
 
@@ -372,6 +430,7 @@ mod tests {
         assert_eq!(search.len(), 1);
         assert!(search[0].pinned);
         assert_eq!(search[0].base_dir, "E:\\VideosB");
+        assert_eq!(search[0].sha256, "def456");
 
         let removed = db.delete_expired_unpinned("2026-06-01T00:00:00Z").unwrap();
         assert_eq!(removed, vec![("D:\\VideosA".to_string(), old.rel_path)]);
@@ -379,5 +438,49 @@ mod tests {
         let remaining = db.list_videos("", 10).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].order, "ORD-PIN");
+    }
+
+    #[test]
+    fn import_legacy_sidecars_rejects_traversal_and_imports_valid() {
+        let root = std::env::temp_dir().join(format!("packing-cam-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        let outside_dir = root.join("outside");
+        fs::create_dir_all(&videos_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let secret_mp4 = outside_dir.join("secret.mp4");
+        fs::write(&secret_mp4, b"secret").unwrap();
+
+        let valid_mp4 = videos_dir.join("ok.mp4");
+        fs::write(&valid_mp4, b"ok").unwrap();
+
+        fs::write(
+            videos_dir.join("traversal.json"),
+            r#"{"order":"EVIL","file":"../outside/secret.mp4","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        fs::write(
+            videos_dir.join("unc.json"),
+            r#"{"order":"EVIL2","file":"\\\\server\\share\\x.mp4","created_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        fs::write(
+            videos_dir.join("valid.json"),
+            r#"{"order":"ORD-OK","file":"ok.mp4","created_at":"2026-01-01T00:00:00Z","sha256":"deadbeef"}"#,
+        )
+        .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let count = db.import_legacy_sidecars(&videos_dir).unwrap();
+        assert_eq!(count, 1);
+
+        let rows = db.list_videos("", 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].order, "ORD-OK");
+        assert_eq!(rows[0].rel_path, "ok.mp4");
+        assert_eq!(rows[0].sha256, "deadbeef");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,8 +1,8 @@
 use chrono::{DateTime, Local};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,7 +24,9 @@ impl AppConfig {
 
         if let Ok(raw) = fs::read_to_string(&config_path) {
             if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
-                if parsed.video_dir.as_os_str().is_empty() {
+                if parsed.video_dir.as_os_str().is_empty()
+                    || validate_video_dir(&parsed.video_dir).is_err()
+                {
                     parsed.video_dir = defaults.video_dir.clone();
                 }
                 if parsed.db_file.as_os_str().is_empty() {
@@ -39,8 +41,10 @@ impl AppConfig {
             if let Some(exe_dir) = exe_path.parent() {
                 if let Some(installer_dir) = read_installer_video_dir(&exe_dir.join("video-dir.txt"))
                 {
-                    initial.video_dir = installer_dir;
-                    let _ = initial.save();
+                    if validate_video_dir(&installer_dir).is_ok() {
+                        initial.video_dir = installer_dir;
+                        let _ = initial.save();
+                    }
                 }
             }
         }
@@ -57,6 +61,120 @@ impl AppConfig {
             .map_err(|e| format!("แปลง config ไม่สำเร็จ: {e}"))?;
         fs::write(config_path, json).map_err(|e| format!("บันทึก config ไม่สำเร็จ: {e}"))
     }
+}
+
+pub fn validate_video_dir(raw: &Path) -> Result<PathBuf, String> {
+    let raw_str = raw.to_string_lossy();
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Err("ต้องระบุโฟลเดอร์เก็บวิดีโอ".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("เส้นทางโฟลเดอร์มีอักขระควบคุมที่ไม่อนุญาต".to_string());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("ไม่อนุญาตให้ใช้โฟลเดอร์เครือข่าย (UNC path)".to_string());
+    }
+
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("ต้องระบุเป็นเส้นทางแบบเต็ม (เช่น D:\\PackingCam\\videos)".to_string());
+    }
+    if path.parent().is_none() {
+        return Err("ไม่อนุญาตให้ใช้โฟลเดอร์รากของไดรฟ์โดยตรง".to_string());
+    }
+
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_) => {
+                    return Err("ไม่อนุญาตให้ใช้โฟลเดอร์เครือข่ายหรือ device namespace".to_string());
+                }
+                _ => {}
+            },
+            Component::ParentDir => {
+                return Err("ไม่อนุญาตให้มี '..' ในเส้นทางโฟลเดอร์".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    if is_blocked_system_dir(trimmed) {
+        return Err("ไม่อนุญาตให้เก็บวิดีโอในโฟลเดอร์ระบบ".to_string());
+    }
+
+    Ok(path.to_path_buf())
+}
+
+fn is_blocked_system_dir(trimmed: &str) -> bool {
+    let normalized = trimmed.replace('\\', "/");
+    let without_drive = if normalized.as_bytes().get(1) == Some(&b':') {
+        &normalized[2..]
+    } else {
+        normalized.as_str()
+    };
+    let lower = without_drive.trim_end_matches('/').to_ascii_lowercase();
+
+    const BLOCKED_PREFIXES: &[&str] = &[
+        "/windows",
+        "/program files",
+        "/program files (x86)",
+        "/programdata",
+        "/recovery",
+        "/system volume information",
+        "/$recycle.bin",
+        "/system",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/etc",
+        "/library",
+        "/applications",
+    ];
+
+    for prefix in BLOCKED_PREFIXES {
+        if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+            return true;
+        }
+    }
+
+    if lower == "/var" || lower == "/private/var" || lower == "/private/etc" || lower.starts_with("/private/etc/") {
+        return true;
+    }
+
+    let full_lower = normalized.trim_end_matches('/').to_ascii_lowercase();
+    for env_key in ["WINDIR", "SYSTEMROOT", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA"] {
+        if let Some(val) = std::env::var_os(env_key) {
+            let env_norm = val
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            if !env_norm.is_empty()
+                && (full_lower == env_norm || full_lower.starts_with(&format!("{env_norm}/")))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+pub fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("ไม่สามารถสร้าง/เข้าถึงโฟลเดอร์ปลายทาง: {e}"))?;
+    let probe = dir.join(format!(".packing-cam-write-{}.tmp", uuid::Uuid::new_v4().simple()));
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| format!("ไม่มีสิทธิ์เขียนไฟล์ในโฟลเดอร์ปลายทาง: {e}"))?;
+    let _ = fs::remove_file(probe);
+    Ok(())
 }
 
 pub fn read_installer_video_dir(path: &Path) -> Option<PathBuf> {
@@ -117,7 +235,8 @@ pub fn build_video_rel_path(order: &str, now: DateTime<Local>) -> String {
     let dir = now.format("%Y/%m/%d");
     let stamp = now.format("%Y%m%d-%H%M%S");
     let millis = now.timestamp_subsec_millis();
-    format!("{dir}/{}-{stamp}-{millis:03}.mp4", safe_order(order))
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    format!("{dir}/{}-{stamp}-{millis:03}-{suffix}.mp4", safe_order(order))
 }
 
 #[cfg(target_os = "windows")]
@@ -172,10 +291,25 @@ mod tests {
     }
 
     #[test]
-    fn build_video_rel_path_formats_date_dirs_and_filename() {
+    fn build_video_rel_path_formats_date_dirs_and_random_suffix() {
         let dt = Local.with_ymd_and_hms(2026, 11, 27, 15, 4, 5).unwrap();
-        let rel = build_video_rel_path("ORD-999", dt);
-        assert_eq!(rel, "2026/11/27/ORD-999-20261127-150405-000.mp4");
+        let rel1 = build_video_rel_path("ORD-999", dt);
+        let rel2 = build_video_rel_path("ORD-999", dt);
+        assert!(rel1.starts_with("2026/11/27/ORD-999-20261127-150405-000-"));
+        assert!(rel1.ends_with(".mp4"));
+        assert_ne!(rel1, rel2);
+    }
+
+    #[test]
+    fn validate_video_dir_rejects_unsafe_paths() {
+        assert!(validate_video_dir(Path::new("")).is_err());
+        assert!(validate_video_dir(Path::new("relative/videos")).is_err());
+        assert!(validate_video_dir(Path::new("\\\\fileserver\\share\\videos")).is_err());
+        assert!(validate_video_dir(Path::new("//fileserver/share/videos")).is_err());
+        assert!(validate_video_dir(Path::new("/")).is_err());
+        assert!(validate_video_dir(Path::new("/etc/packing-cam")).is_err());
+        assert!(validate_video_dir(Path::new("/System/Library")).is_err());
+        assert!(validate_video_dir(Path::new("/tmp/packing-cam-videos")).is_ok());
     }
 
     #[test]
