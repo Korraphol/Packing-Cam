@@ -231,3 +231,10 @@
 - `npm run build` — success (35 modules, `dist/` built in 305ms)
 - `cargo test --manifest-path src-tauri/Cargo.toml` — 5 passed, 0 failed, 0 warnings
 - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)
+
+## [2026-11-27] Antigravity | release v1.0.1 — ออกแพ็คเกจใช้งานภายใน (ไม่มีระบบ license)
+
+- ปรับเวอร์ชันเป็น `1.0.1` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json` และ footer ใน `src/App.jsx`
+- `npm test` — 15 passed, 0 failed, 0 skipped
+- `npm run build` — success (35 modules, `dist/` built in 291ms)
+- `cargo test --manifest-path src-tauri/Cargo.toml` — 5 passed, 0 failed, 0 warnings

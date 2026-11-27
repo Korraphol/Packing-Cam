@@ -932,7 +932,7 @@ export default function App() {
 
       <footer className="app-footer">
         <span>© 2026 Korraphol Dararattanasilp</span>
-        <span>Packing Cam v1.0.0 · All rights reserved</span>
+        <span>Packing Cam v1.0.1 · All rights reserved</span>
       </footer>
     </main>
   )
