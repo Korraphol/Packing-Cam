@@ -281,3 +281,8 @@
 ## [2026-11-27] Antigravity | release v1.0.3 — อัปเวอร์ชันและออก tag v1.0.3
 
 - อัปเวอร์ชันเป็น `1.0.3` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, และ `README.md` เพื่อ trigger workflow ออก GitHub Release สำหรับเวอร์ชัน Desktop-only + Security hardening
+
+## [2026-11-27] Antigravity | fix(test) Windows unit test path — re-trigger v1.0.3
+
+- แก้ unit test `validate_video_dir_rejects_unsafe_paths` ใน `src-tauri/src/config.rs` ให้แยกกรณีทดสอบตาม OS (`#[cfg(target_os = "windows")]` ใช้ `C:\...` / `D:\PackingCam\videos` เนื่องจาก `/tmp/...` ไม่ถือเป็น absolute path บน Windows)
+- re-tag `v1.0.3` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่

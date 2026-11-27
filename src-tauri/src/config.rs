@@ -306,10 +306,22 @@ mod tests {
         assert!(validate_video_dir(Path::new("relative/videos")).is_err());
         assert!(validate_video_dir(Path::new("\\\\fileserver\\share\\videos")).is_err());
         assert!(validate_video_dir(Path::new("//fileserver/share/videos")).is_err());
-        assert!(validate_video_dir(Path::new("/")).is_err());
-        assert!(validate_video_dir(Path::new("/etc/packing-cam")).is_err());
-        assert!(validate_video_dir(Path::new("/System/Library")).is_err());
-        assert!(validate_video_dir(Path::new("/tmp/packing-cam-videos")).is_ok());
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(validate_video_dir(Path::new("C:\\")).is_err());
+            assert!(validate_video_dir(Path::new("C:\\Windows\\System32")).is_err());
+            assert!(validate_video_dir(Path::new("C:\\Program Files\\PackingCam")).is_err());
+            assert!(validate_video_dir(Path::new("D:\\PackingCam\\videos")).is_ok());
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            assert!(validate_video_dir(Path::new("/")).is_err());
+            assert!(validate_video_dir(Path::new("/etc/packing-cam")).is_err());
+            assert!(validate_video_dir(Path::new("/System/Library")).is_err());
+            assert!(validate_video_dir(Path::new("/tmp/packing-cam-videos")).is_ok());
+        }
     }
 
     #[test]
