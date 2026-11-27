@@ -88,6 +88,14 @@ export function openVideoInExplorer(file) {
   return tauriInvoke('open_video_in_explorer', { file })
 }
 
+export function pickNativeVideoDir() {
+  return tauriInvoke('pick_video_dir')
+}
+
+export function openNativeVideoDir() {
+  return tauriInvoke('open_video_dir')
+}
+
 export function setVideoDir(path) {
   return tauriInvoke('set_video_dir', { path })
 }

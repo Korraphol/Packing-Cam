@@ -29,7 +29,7 @@ pub fn run() {
     let preview_rx = engine.preview_receiver();
 
     let (media_handle, retention_retention_days) = tauri::async_runtime::block_on(async {
-        let handle = media_server::start_media_server(video_dir.clone(), preview_rx)
+        let handle = media_server::start_media_server(video_dir.clone(), db.clone(), preview_rx)
             .await
             .expect("failed to start local media server");
         retention::spawn_retention_task(db.clone(), video_dir.clone(), cfg.retention_days);
@@ -63,6 +63,8 @@ pub fn run() {
             commands::list_videos,
             commands::toggle_pin_video,
             commands::open_video_in_explorer,
+            commands::pick_video_dir,
+            commands::open_video_dir,
             commands::set_video_dir,
         ])
         .run(tauri::generate_context!())

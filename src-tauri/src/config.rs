@@ -34,16 +34,50 @@ impl AppConfig {
             }
         }
 
-        defaults
+        let mut initial = defaults;
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                if let Some(installer_dir) = read_installer_video_dir(&exe_dir.join("video-dir.txt"))
+                {
+                    initial.video_dir = installer_dir;
+                    let _ = initial.save();
+                }
+            }
+        }
+
+        initial
     }
 
     pub fn save(&self) -> Result<(), String> {
         let (config_dir, _) = resolve_app_dirs();
-        fs::create_dir_all(&config_dir).map_err(|e| format!("สร้างโฟลเดอร์ config ไม่สำเร็จ: {e}"))?;
+        fs::create_dir_all(&config_dir)
+            .map_err(|e| format!("สร้างโฟลเดอร์ config ไม่สำเร็จ: {e}"))?;
         let config_path = config_dir.join("config.json");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("แปลง config ไม่สำเร็จ: {e}"))?;
         fs::write(config_path, json).map_err(|e| format!("บันทึก config ไม่สำเร็จ: {e}"))
+    }
+}
+
+pub fn read_installer_video_dir(path: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(path).ok()?;
+    let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(&bytes[3..]).into_owned()
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let trimmed = decoded.trim().trim_end_matches(['\r', '\n', '\0']).trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
     }
 }
 
@@ -142,5 +176,32 @@ mod tests {
         let dt = Local.with_ymd_and_hms(2026, 11, 27, 15, 4, 5).unwrap();
         let rel = build_video_rel_path("ORD-999", dt);
         assert_eq!(rel, "2026/11/27/ORD-999-20261127-150405-000.mp4");
+    }
+
+    #[test]
+    fn read_installer_video_dir_supports_utf16le_bom_and_utf8() {
+        let dir = std::env::temp_dir().join(format!("packing-cam-cfg-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+
+        let utf16_file = dir.join("video-dir-utf16.txt");
+        let text = "D:\\PackingCam\\วิดีโอแพ็ก\r\n";
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&utf16_file, bytes).unwrap();
+        assert_eq!(
+            read_installer_video_dir(&utf16_file),
+            Some(PathBuf::from("D:\\PackingCam\\วิดีโอแพ็ก"))
+        );
+
+        let utf8_file = dir.join("video-dir-utf8.txt");
+        fs::write(&utf8_file, "D:\\Videos\n").unwrap();
+        assert_eq!(
+            read_installer_video_dir(&utf8_file),
+            Some(PathBuf::from("D:\\Videos"))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

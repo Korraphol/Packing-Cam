@@ -17,6 +17,7 @@ pub struct VideoRecord {
     pub bytes: u64,
     pub file: String,
     pub rel_path: String,
+    pub base_dir: String,
     pub created_at: String,
     pub pinned: bool,
 }
@@ -32,6 +33,7 @@ pub struct NewVideo {
     pub duration_ms: u64,
     pub bytes: u64,
     pub rel_path: String,
+    pub base_dir: String,
     pub created_at: String,
 }
 
@@ -64,7 +66,8 @@ pub struct Database {
 impl Database {
     pub fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("สร้างโฟลเดอร์ฐานข้อมูลไม่สำเร็จ: {e}"))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("สร้างโฟลเดอร์ฐานข้อมูลไม่สำเร็จ: {e}"))?;
         }
         let conn = Connection::open(db_path).map_err(|e| format!("เปิดฐานข้อมูลไม่สำเร็จ: {e}"))?;
         let db = Self {
@@ -99,20 +102,27 @@ impl Database {
                  duration_ms INTEGER NOT NULL DEFAULT 0,
                  bytes INTEGER NOT NULL DEFAULT 0,
                  rel_path TEXT NOT NULL UNIQUE,
+                 base_dir TEXT NOT NULL DEFAULT '',
                  created_at TEXT NOT NULL,
                  pinned INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS idx_videos_order ON videos(order_code);
              CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC);",
         )
-        .map_err(|e| format!("สร้างตารางฐานข้อมูลไม่สำเร็จ: {e}"))
+        .map_err(|e| format!("สร้างตารางฐานข้อมูลไม่สำเร็จ: {e}"))?;
+
+        let _ = conn.execute(
+            "ALTER TABLE videos ADD COLUMN base_dir TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Ok(())
     }
 
     pub fn insert_video(&self, video: &NewVideo) -> Result<VideoRecord, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         conn.execute(
-            "INSERT INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, created_at, pinned)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+            "INSERT INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
             params![
                 video.order,
                 video.operator,
@@ -123,6 +133,7 @@ impl Database {
                 video.duration_ms as i64,
                 video.bytes as i64,
                 video.rel_path,
+                video.base_dir,
                 video.created_at,
             ],
         )
@@ -141,6 +152,7 @@ impl Database {
             bytes: video.bytes,
             file: format!("videos/{}", video.rel_path),
             rel_path: video.rel_path.clone(),
+            base_dir: video.base_dir.clone(),
             created_at: video.created_at.clone(),
             pinned: false,
         })
@@ -165,8 +177,9 @@ impl Database {
                 bytes: row.get::<_, i64>(8)?.max(0) as u64,
                 file: format!("videos/{rel_path}"),
                 rel_path,
-                created_at: row.get(10)?,
-                pinned: row.get::<_, i64>(11)? != 0,
+                base_dir: row.get(10)?,
+                created_at: row.get(11)?,
+                pinned: row.get::<_, i64>(12)? != 0,
             })
         };
 
@@ -174,7 +187,7 @@ impl Database {
         if trimmed.is_empty() {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, created_at, pinned
+                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned
                      FROM videos
                      ORDER BY created_at DESC
                      LIMIT ?1",
@@ -190,7 +203,7 @@ impl Database {
             let like = format!("%{trimmed}%");
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, created_at, pinned
+                    "SELECT id, order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned
                      FROM videos
                      WHERE LOWER(order_code) LIKE ?1
                      ORDER BY created_at DESC
@@ -207,6 +220,22 @@ impl Database {
         Ok(records)
     }
 
+    pub fn find_base_dir(&self, rel_path: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        let base_dir: String = conn
+            .query_row(
+                "SELECT base_dir FROM videos WHERE rel_path = ?1 LIMIT 1",
+                params![rel_path],
+                |row| row.get(0),
+            )
+            .ok()?;
+        if base_dir.trim().is_empty() {
+            None
+        } else {
+            Some(base_dir)
+        }
+    }
+
     pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         conn.execute(
@@ -217,14 +246,18 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_expired_unpinned(&self, cutoff_iso: &str) -> Result<Vec<String>, String> {
+    pub fn delete_expired_unpinned(&self, cutoff_iso: &str) -> Result<Vec<(String, String)>, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, rel_path FROM videos WHERE pinned = 0 AND created_at < ?1")
+            .prepare("SELECT id, base_dir, rel_path FROM videos WHERE pinned = 0 AND created_at < ?1")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![cutoff_iso], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
 
@@ -235,10 +268,10 @@ impl Database {
         drop(stmt);
 
         let mut removed_paths = Vec::with_capacity(expired.len());
-        for (id, rel_path) in expired {
+        for (id, base_dir, rel_path) in expired {
             conn.execute("DELETE FROM videos WHERE id = ?1", params![id])
                 .map_err(|e| e.to_string())?;
-            removed_paths.push(rel_path);
+            removed_paths.push((base_dir, rel_path));
         }
         Ok(removed_paths)
     }
@@ -249,6 +282,7 @@ impl Database {
             Err(_) => return Ok(0),
         };
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let base_dir_str = videos_dir.to_string_lossy().to_string();
         let mut imported = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -266,8 +300,8 @@ impl Database {
             }
             let changed = conn
                 .execute(
-                    "INSERT OR IGNORE INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, created_at, pinned)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                    "INSERT OR IGNORE INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
                     params![
                         meta.order,
                         meta.operator,
@@ -278,6 +312,7 @@ impl Database {
                         meta.duration_ms as i64,
                         meta.bytes as i64,
                         meta.file,
+                        base_dir_str,
                         meta.created_at,
                     ],
                 )
@@ -306,6 +341,7 @@ mod tests {
                 duration_ms: 5000,
                 bytes: 1024,
                 rel_path: "2026/01/01/ORD-OLD.mp4".to_string(),
+                base_dir: "D:\\VideosA".to_string(),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
             })
             .unwrap();
@@ -321,18 +357,24 @@ mod tests {
                 duration_ms: 8000,
                 bytes: 2048,
                 rel_path: "2026/01/02/ORD-PIN.mp4".to_string(),
+                base_dir: "E:\\VideosB".to_string(),
                 created_at: "2026-01-02T00:00:00Z".to_string(),
             })
             .unwrap();
 
         db.set_pinned(pinned.id, true).unwrap();
+        assert_eq!(
+            db.find_base_dir("2026/01/02/ORD-PIN.mp4").as_deref(),
+            Some("E:\\VideosB")
+        );
 
         let search = db.list_videos("pin", 10).unwrap();
         assert_eq!(search.len(), 1);
         assert!(search[0].pinned);
+        assert_eq!(search[0].base_dir, "E:\\VideosB");
 
         let removed = db.delete_expired_unpinned("2026-06-01T00:00:00Z").unwrap();
-        assert_eq!(removed, vec![old.rel_path]);
+        assert_eq!(removed, vec![("D:\\VideosA".to_string(), old.rel_path)]);
 
         let remaining = db.list_videos("", 10).unwrap();
         assert_eq!(remaining.len(), 1);

@@ -1,3 +1,4 @@
+use crate::db::Database;
 use axum::{
     body::Body,
     extract::{Path as AxumPath, State},
@@ -18,6 +19,7 @@ use tokio_util::io::ReaderStream;
 struct MediaState {
     token: String,
     video_dir: Arc<RwLock<PathBuf>>,
+    db: Arc<Database>,
     preview_rx: watch::Receiver<Vec<u8>>,
 }
 
@@ -28,12 +30,14 @@ pub struct MediaServerHandle {
 
 pub async fn start_media_server(
     video_dir: Arc<RwLock<PathBuf>>,
+    db: Arc<Database>,
     preview_rx: watch::Receiver<Vec<u8>>,
 ) -> Result<MediaServerHandle, String> {
     let token = uuid::Uuid::new_v4().to_string();
     let state = MediaState {
         token: token.clone(),
         video_dir,
+        db,
         preview_rx,
     };
 
@@ -131,12 +135,18 @@ async fn video_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    let base_dir = state
+    let current_dir = state
         .video_dir
         .read()
         .map(|g| g.clone())
         .unwrap_or_else(|_| PathBuf::from("."));
-    let full_path = base_dir.join(&clean_rel);
+    let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+    let full_path = state
+        .db
+        .find_base_dir(&rel_str)
+        .map(|base| PathBuf::from(base).join(&clean_rel))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| current_dir.join(&clean_rel));
 
     let mut file = match File::open(&full_path).await {
         Ok(f) => f,

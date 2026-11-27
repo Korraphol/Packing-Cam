@@ -6,7 +6,9 @@ import {
   getRuntimeInfo,
   listNativeCameras,
   listVideos,
+  openNativeVideoDir,
   openVideoInExplorer,
+  pickNativeVideoDir,
   saveVideo,
   setVideoDir,
   startNativeCamera,
@@ -735,11 +737,42 @@ export default function App() {
                   </label>
                   <div className="work-site-actions">
                     <button
+                      className="secondary small"
+                      type="button"
+                      disabled={recording || saving}
+                      onClick={async () => {
+                        setVideoDirMessage('')
+                        try {
+                          const picked = await pickNativeVideoDir()
+                          if (!picked) return
+                          setVideoDirInput(picked)
+                          const next = await setVideoDir(picked)
+                          setRuntimeInfo(next)
+                          setVideoDirInput(next.videoDir || '')
+                          setVideoDirMessage('เปลี่ยนโฟลเดอร์เก็บวิดีโอแล้ว')
+                          await refreshHistory(search)
+                        } catch (err) {
+                          setVideoDirMessage(err.message)
+                        }
+                      }}
+                    >
+                      เลือกโฟลเดอร์...
+                    </button>
+                    <button
                       className="primary small"
                       type="submit"
                       disabled={recording || saving || !videoDirInput.trim()}
                     >
                       บันทึกโฟลเดอร์
+                    </button>
+                    <button
+                      className="secondary small"
+                      type="button"
+                      onClick={() => {
+                        void openNativeVideoDir().catch((err) => setVideoDirMessage(err.message))
+                      }}
+                    >
+                      เปิดโฟลเดอร์
                     </button>
                   </div>
                 </form>
@@ -932,7 +965,7 @@ export default function App() {
 
       <footer className="app-footer">
         <span>© 2026 Korraphol Dararattanasilp</span>
-        <span>Packing Cam v1.0.1 · All rights reserved</span>
+        <span>Packing Cam v1.0.2 · All rights reserved</span>
       </footer>
     </main>
   )

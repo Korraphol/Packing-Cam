@@ -54,6 +54,7 @@ Chrome จะไม่ส่ง cookie ทำให้หน้า login สั�
 ## Windows 64-bit Desktop (Rust + Tauri v2)
 
 โค้ดฝั่งเดสก์ท็อป (`src-tauri/`) ใช้ **Rust + Tauri v2 + Windows Media Foundation (`IMFSinkWriter`)** สำหรับอัดวิดีโอ H.264 MP4 โดยตรงโดยไม่ต้องใช้ FFmpeg:
+- ตัวติดตั้ง NSIS (`.exe`) รองรับเลือกโฟลเดอร์ติดตั้งโปรแกรม (ทั้งแบบผู้ใช้เดียวหรือทั้งเครื่อง) และเลือกโฟลเดอร์เก็บไฟล์วิดีโอได้ตั้งแต่ตอนติดตั้ง รวมถึงเปลี่ยนโฟลเดอร์เก็บวิดีโอในแท็บ **ตั้งค่า** ได้ภายหลัง (คลิปเก่ายังเล่นได้ตามเดิม)
 - Build บนเครื่อง Windows 10/11 64-bit (ต้องมี Rust `x86_64-pc-windows-msvc` และ Visual Studio C++ Build Tools):
   - ทดสอบ Rust unit tests: `cargo test --manifest-path src-tauri/Cargo.toml`
   - สร้างตัวติดตั้ง `.exe` (NSIS) และ `.msi` (WiX): `npx @tauri-apps/cli@2 build --target x86_64-pc-windows-msvc`

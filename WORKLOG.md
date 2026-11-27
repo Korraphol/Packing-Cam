@@ -238,3 +238,14 @@
 - `npm test` — 15 passed, 0 failed, 0 skipped
 - `npm run build` — success (35 modules, `dist/` built in 291ms)
 - `cargo test --manifest-path src-tauri/Cargo.toml` — 5 passed, 0 failed, 0 warnings
+
+## [2026-11-27] Antigravity | release v1.0.2 — เลือก path ติดตั้งและเก็บวิดีโอในตัวติดตั้ง + แท็บตั้งค่า
+
+- ปรับ `src-tauri/tauri.conf.json` (`installMode: "both"`, `installerHooks: "./nsis/hooks.nsh"`) และเพิ่ม `src-tauri/nsis/hooks.nsh` ให้เลือกโฟลเดอร์ติดตั้งโปรแกรมและเลือกโฟลเดอร์เก็บไฟล์วิดีโอได้ตั้งแต่ตอนติดตั้ง (เขียน `video-dir.txt` แบบ UTF-16LE BOM)
+- อัปเดต `src-tauri/src/config.rs` อ่าน `video-dir.txt` ตอนเปิดแอปครั้งแรก; เพิ่ม `base_dir` ใน SQLite (`src-tauri/src/db.rs`), `media_server.rs`, `retention.rs` และ `commands.rs` เพื่อให้เปลี่ยนโฟลเดอร์เก็บวิดีโอภายหลังได้โดยคลิปเก่ายังเล่นและลบตาม retention ได้ถูกต้อง
+- เพิ่ม crate `rfd = "0.15"` และคำสั่ง `pick_video_dir`, `open_video_dir` พร้อมปุ่ม "เลือกโฟลเดอร์..." และ "เปิดโฟลเดอร์" ในแท็บตั้งค่า (`src/App.jsx`, `src/lib/api.js`)
+- ปรับเวอร์ชันเป็น `1.0.2` และอัปเดต `README.md`, `TODO.md`
+- `npm test` — 15 passed, 0 failed, 0 skipped
+- `npm run build` — success (35 modules, `dist/` built in 305ms)
+- `cargo test --manifest-path src-tauri/Cargo.toml` — 6 passed, 0 failed, 0 warnings
+- `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)

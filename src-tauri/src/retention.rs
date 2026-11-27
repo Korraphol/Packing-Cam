@@ -19,8 +19,13 @@ pub fn cleanup_expired_videos(
 
     let cutoff = (Utc::now() - ChronoDuration::days(i64::from(retention_days))).to_rfc3339();
     let expired_paths = db.delete_expired_unpinned(&cutoff)?;
-    for rel in expired_paths {
-        let full = video_dir.join(&rel);
+    for (base_dir, rel) in expired_paths {
+        let base = if base_dir.trim().is_empty() {
+            video_dir
+        } else {
+            Path::new(&base_dir)
+        };
+        let full = base.join(&rel);
         if full.is_file() && fs::remove_file(&full).is_ok() {
             removed += 1;
         }

@@ -155,6 +155,11 @@ pub fn start_recording(
 #[tauri::command]
 pub fn stop_recording(state: State<'_, AppState>) -> Result<VideoItemDto, String> {
     let completed = state.engine.stop_recording()?;
+    let base_dir = state
+        .video_dir
+        .read()
+        .map(|g| g.to_string_lossy().to_string())
+        .unwrap_or_default();
     let inserted = state.db.insert_video(&NewVideo {
         order: completed.order,
         operator: completed.operator,
@@ -165,6 +170,7 @@ pub fn stop_recording(state: State<'_, AppState>) -> Result<VideoItemDto, String
         duration_ms: completed.duration_ms,
         bytes: completed.bytes,
         rel_path: completed.rel_path,
+        base_dir,
         created_at: completed.created_at,
     })?;
     Ok(state.map_record(inserted))
@@ -207,12 +213,18 @@ pub fn open_video_in_explorer(state: State<'_, AppState>, file: String) -> Resul
     let rel = file.strip_prefix("videos/").unwrap_or(&file);
     let clean = crate::media_server::sanitize_rel_video_path(rel)
         .ok_or_else(|| "เส้นทางไฟล์ไม่ถูกต้อง".to_string())?;
-    let base_dir = state
+    let current_dir = state
         .video_dir
         .read()
         .map(|g| g.clone())
         .map_err(|_| "video_dir lock poisoned".to_string())?;
-    let target = base_dir.join(clean);
+    let rel_str = clean.to_string_lossy().replace('\\', "/");
+    let target = state
+        .db
+        .find_base_dir(&rel_str)
+        .map(|base| PathBuf::from(base).join(&clean))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| current_dir.join(&clean));
     if !target.exists() {
         return Err("ไม่พบไฟล์วิดีโอในเครื่อง".to_string());
     }
@@ -221,6 +233,54 @@ pub fn open_video_in_explorer(state: State<'_, AppState>, file: String) -> Resul
     {
         std::process::Command::new("explorer")
             .arg(format!("/select,{}", target.display()))
+            .spawn()
+            .map_err(|e| format!("เปิด Explorer ไม่สำเร็จ: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("คำสั่งเปิด Explorer รองรับบน Windows เท่านั้น".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn pick_video_dir(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let current_dir = state
+        .video_dir
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "video_dir lock poisoned".to_string())?;
+
+    let picked = tokio::task::spawn_blocking(move || {
+        let mut dialog = rfd::FileDialog::new().set_title("เลือกโฟลเดอร์เก็บไฟล์วิดีโอ");
+        if current_dir.exists() {
+            dialog = dialog.set_directory(&current_dir);
+        }
+        dialog.pick_folder()
+    })
+    .await
+    .map_err(|e| format!("เปิดหน้าต่างเลือกโฟลเดอร์ไม่สำเร็จ: {e}"))?;
+
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let current_dir = state
+        .video_dir
+        .read()
+        .map(|g| g.clone())
+        .map_err(|_| "video_dir lock poisoned".to_string())?;
+    if !current_dir.exists() {
+        fs::create_dir_all(&current_dir)
+            .map_err(|e| format!("ไม่สามารถสร้างโฟลเดอร์ปลายทาง: {e}"))?;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&current_dir)
             .spawn()
             .map_err(|e| format!("เปิด Explorer ไม่สำเร็จ: {e}"))?;
         return Ok(());

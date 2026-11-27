@@ -1,6 +1,6 @@
 [package]
 name = "packing-cam"
-version = "1.0.1"
+version = "1.0.2"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "LicenseRef-Proprietary"
@@ -25,6 +25,7 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 directories = "5"
+rfd = "0.15"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
