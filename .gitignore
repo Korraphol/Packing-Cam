@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.DS_Store
+*.log
+captures/*
+!captures/.gitkeep
+videos/*
+!videos/.gitkeep
+license.json
+licenses/
+src-tauri/target/
+src-tauri/gen/

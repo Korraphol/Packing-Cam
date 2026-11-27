@@ -1,0 +1,770 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::thread;
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraDevice {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct CameraConfig {
+    pub device_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActualCameraFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct RecordingMeta {
+    pub order: String,
+    pub operator: String,
+    pub station: String,
+    pub final_path: PathBuf,
+    pub rel_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompletedRecording {
+    pub rel_path: String,
+    pub order: String,
+    pub operator: String,
+    pub station: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_ms: u64,
+    pub bytes: u64,
+    pub created_at: String,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+enum EngineCommand {
+    StartCamera {
+        config: CameraConfig,
+        reply: Sender<Result<ActualCameraFormat, String>>,
+    },
+    StopCamera {
+        reply: Sender<()>,
+    },
+    StartRecording {
+        meta: RecordingMeta,
+        reply: Sender<Result<(), String>>,
+    },
+    StopRecording {
+        reply: Sender<Result<CompletedRecording, String>>,
+    },
+}
+
+pub struct CameraEngine {
+    tx: Mutex<Sender<EngineCommand>>,
+    preview_rx: watch::Receiver<Vec<u8>>,
+}
+
+impl CameraEngine {
+    pub fn new() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
+        let (preview_tx, preview_rx) = watch::channel::<Vec<u8>>(Vec::new());
+
+        thread::Builder::new()
+            .name("packing-cam-capture".to_string())
+            .spawn(move || {
+                platform::run_capture_loop(cmd_rx, preview_tx);
+            })
+            .expect("failed to spawn camera capture thread");
+
+        Self {
+            tx: Mutex::new(cmd_tx),
+            preview_rx,
+        }
+    }
+
+    pub fn preview_receiver(&self) -> watch::Receiver<Vec<u8>> {
+        self.preview_rx.clone()
+    }
+
+    pub fn list_cameras(&self) -> Result<Vec<CameraDevice>, String> {
+        platform::list_cameras()
+    }
+
+    pub fn start_camera(&self, config: CameraConfig) -> Result<ActualCameraFormat, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(EngineCommand::StartCamera {
+            config,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้".to_string())?
+    }
+
+    pub fn stop_camera(&self) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self.send(EngineCommand::StopCamera { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    pub fn start_recording(&self, meta: RecordingMeta) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(EngineCommand::StartRecording {
+            meta,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "ไม่สามารถรับการตอบกลับจากการอัดวิดีโอได้".to_string())?
+    }
+
+    pub fn stop_recording(&self) -> Result<CompletedRecording, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(EngineCommand::StopRecording { reply: reply_tx })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "ไม่สามารถจบคลิปได้".to_string())?
+    }
+
+    fn send(&self, cmd: EngineCommand) -> Result<(), String> {
+        let tx = self
+            .tx
+            .lock()
+            .map_err(|_| "camera engine lock poisoned".to_string())?;
+        tx.send(cmd)
+            .map_err(|_| "capture thread หยุดทำงานแล้ว".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use chrono::Utc;
+    use std::ffi::c_void;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+    use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Media::MediaFoundation::{
+        IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFSample, IMFSinkWriter,
+        IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSinkWriterFromURL,
+        MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFShutdown, MFStartup,
+        MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+        MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MPEG4SINK_MOOV_BEFORE_MDAT,
+        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFMediaType_Video, MFSTARTUP_FULL, MF_VERSION,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+    };
+
+    struct ComGuard;
+    impl ComGuard {
+        fn init() -> Result<Self, String> {
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED)
+                    .ok()
+                    .map_err(|e| format!("CoInitializeEx failed: {e}"))?;
+                if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                    CoUninitialize();
+                    return Err(format!("MFStartup failed: {e}"));
+                }
+            }
+            Ok(Self)
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = MFShutdown();
+                CoUninitialize();
+            }
+        }
+    }
+
+    struct BufferUnlockGuard(IMFMediaBuffer);
+    impl Drop for BufferUnlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.0.Unlock();
+            }
+        }
+    }
+
+    struct ActiveCamera {
+        reader: IMFSourceReader,
+        format: ActualCameraFormat,
+        stride: i32,
+    }
+
+    struct ActiveRecording {
+        writer: IMFSinkWriter,
+        stream_index: u32,
+        meta: RecordingMeta,
+        tmp_path: PathBuf,
+        started_at: Instant,
+        first_sample_ts: Option<i64>,
+        format: ActualCameraFormat,
+    }
+
+    fn read_attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
+        let mut buf = [0u16; 512];
+        let mut len = 0u32;
+        unsafe {
+            attrs
+                .GetString(key, &mut buf, Some(&mut len))
+                .ok()
+                .map(|_| String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
+    pub fn list_cameras() -> Result<Vec<CameraDevice>, String> {
+        let _guard = ComGuard::init()?;
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1).map_err(|e| e.to_string())?;
+            let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
+            attrs
+                .SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFEnumDeviceSources(&attrs, &mut ptr, &mut count)
+                .map_err(|e| format!("ค้นหากล้องไม่สำเร็จ: {e}"))?;
+
+            let mut devices = Vec::new();
+            if !ptr.is_null() && count > 0 {
+                let slice = std::slice::from_raw_parts(ptr, count as usize);
+                for (idx, item) in slice.iter().enumerate() {
+                    if let Some(activate) = item {
+                        let label = read_attr_string(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                            .unwrap_or_else(|| format!("กล้อง {}", idx + 1));
+                        let id = read_attr_string(
+                            activate,
+                            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                        )
+                        .unwrap_or_else(|| idx.to_string());
+                        devices.push(CameraDevice { id, label });
+                    }
+                }
+                CoTaskMemFree(Some(ptr as *const c_void));
+            }
+            Ok(devices)
+        }
+    }
+
+    fn open_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 1).map_err(|e| e.to_string())?;
+            let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
+            attrs
+                .SetGUID(
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+                )
+                .map_err(|e| e.to_string())?;
+
+            let mut ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFEnumDeviceSources(&attrs, &mut ptr, &mut count)
+                .map_err(|e| format!("เปิดรายการกล้องไม่สำเร็จ: {e}"))?;
+
+            if ptr.is_null() || count == 0 {
+                if !ptr.is_null() {
+                    CoTaskMemFree(Some(ptr as *const c_void));
+                }
+                return Err("ไม่พบกล้องที่เชื่อมต่ออยู่".to_string());
+            }
+
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            let mut selected: Option<&IMFActivate> = None;
+            for item in slice {
+                if let Some(activate) = item {
+                    if config.device_id.is_empty() {
+                        selected = Some(activate);
+                        break;
+                    }
+                    if read_attr_string(
+                        activate,
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                    )
+                    .as_deref()
+                        == Some(config.device_id.as_str())
+                    {
+                        selected = Some(activate);
+                        break;
+                    }
+                }
+            }
+            if selected.is_none() {
+                selected = slice.first().and_then(|x| x.as_ref());
+            }
+
+            let source: IMFMediaSource = selected
+                .ok_or_else(|| "ไม่พบกล้องที่เลือก".to_string())?
+                .ActivateObject()
+                .map_err(|e| format!("เปิดใช้งานกล้องไม่สำเร็จ: {e}"))?;
+            CoTaskMemFree(Some(ptr as *const c_void));
+
+            let mut reader_attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut reader_attrs, 1).map_err(|e| e.to_string())?;
+            let reader_attrs = reader_attrs.unwrap();
+            reader_attrs
+                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                .map_err(|e| e.to_string())?;
+
+            let reader = MFCreateSourceReaderFromMediaSource(&source, Some(&reader_attrs))
+                .map_err(|e| format!("สร้าง SourceReader ไม่สำเร็จ: {e}"))?;
+
+            let requested_type = MFCreateMediaType().map_err(|e| e.to_string())?;
+            requested_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| e.to_string())?;
+            requested_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+                .map_err(|e| e.to_string())?;
+            if config.width > 0 && config.height > 0 {
+                let packed = ((config.width as u64) << 32) | (config.height as u64);
+                let _ = requested_type.SetUINT64(&MF_MT_FRAME_SIZE, packed);
+            }
+            if config.fps > 0 {
+                let packed_fps = ((config.fps as u64) << 32) | 1u64;
+                let _ = requested_type.SetUINT64(&MF_MT_FRAME_RATE, packed_fps);
+            }
+
+            reader
+                .SetCurrentMediaType(
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                    None,
+                    &requested_type,
+                )
+                .map_err(|e| format!("ตั้งค่ารูปแบบวิดีโอกล้องไม่สำเร็จ: {e}"))?;
+
+            let actual = reader
+                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                .map_err(|e| e.to_string())?;
+
+            let frame_size = actual
+                .GetUINT64(&MF_MT_FRAME_SIZE)
+                .unwrap_or((((config.width.max(1280)) as u64) << 32) | (config.height.max(720)) as u64);
+            let width = (frame_size >> 32) as u32;
+            let height = (frame_size & 0xFFFF_FFFF) as u32;
+
+            let frame_rate = actual
+                .GetUINT64(&MF_MT_FRAME_RATE)
+                .unwrap_or((((config.fps.max(30)) as u64) << 32) | 1u64);
+            let num = (frame_rate >> 32) as u32;
+            let den = ((frame_rate & 0xFFFF_FFFF) as u32).max(1);
+            let fps = (num / den).max(1);
+
+            let stride = actual
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|v| v as i32)
+                .unwrap_or((width * 4) as i32);
+
+            Ok(ActiveCamera {
+                reader,
+                format: ActualCameraFormat { width, height, fps },
+                stride,
+            })
+        }
+    }
+
+    fn begin_sink_writer(
+        meta: RecordingMeta,
+        format: &ActualCameraFormat,
+    ) -> Result<ActiveRecording, String> {
+        if let Some(parent) = meta.final_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("สร้างโฟลเดอร์ปลายทางไม่สำเร็จ: {e}"))?;
+        }
+        let tmp_name = format!(
+            ".{}.tmp.mp4",
+            meta.final_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("clip")
+        );
+        let tmp_path = meta.final_path.with_file_name(tmp_name);
+
+        let wide_url: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            MFCreateAttributes(&mut attrs, 2).map_err(|e| e.to_string())?;
+            let attrs = attrs.unwrap();
+            let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            let _ = attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
+
+            let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, Some(&attrs))
+                .map_err(|e| format!("สร้างไฟล์ MP4 ไม่สำเร็จ: {e}"))?;
+
+            let bitrate = if format.width >= 3840 {
+                12_000_000
+            } else if format.width >= 2560 {
+                8_000_000
+            } else if format.width >= 1920 {
+                5_000_000
+            } else {
+                3_000_000
+            };
+
+            let frame_size = ((format.width as u64) << 32) | (format.height as u64);
+            let frame_rate = ((format.fps.max(1) as u64) << 32) | 1u64;
+
+            let out_type = MFCreateMediaType().map_err(|e| e.to_string())?;
+            out_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| e.to_string())?;
+            out_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .map_err(|e| e.to_string())?;
+            out_type
+                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                .map_err(|e| e.to_string())?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
+                .map_err(|e| e.to_string())?;
+            out_type
+                .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
+                .map_err(|e| e.to_string())?;
+            out_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| e.to_string())?;
+
+            let stream_index = writer
+                .AddStream(&out_type)
+                .map_err(|e| format!("เพิ่ม H.264 stream ไม่สำเร็จ: {e}"))?;
+
+            let in_type = MFCreateMediaType().map_err(|e| e.to_string())?;
+            in_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(|e| e.to_string())?;
+            in_type
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
+                .map_err(|e| e.to_string())?;
+            in_type
+                .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
+                .map_err(|e| e.to_string())?;
+            in_type
+                .SetUINT64(&MF_MT_FRAME_RATE, frame_rate)
+                .map_err(|e| e.to_string())?;
+            in_type
+                .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+                .map_err(|e| e.to_string())?;
+
+            writer
+                .SetInputMediaType(stream_index, &in_type, None)
+                .map_err(|e| format!("ตั้งค่า RGB32 input ไม่สำเร็จ: {e}"))?;
+
+            writer
+                .BeginWriting()
+                .map_err(|e| format!("เริ่มบันทึก MP4 ไม่สำเร็จ: {e}"))?;
+
+            Ok(ActiveRecording {
+                writer,
+                stream_index,
+                meta,
+                tmp_path,
+                started_at: Instant::now(),
+                first_sample_ts: None,
+                format: format.clone(),
+            })
+        }
+    }
+
+    fn finish_sink_writer(rec: ActiveRecording) -> Result<CompletedRecording, String> {
+        let duration_ms = rec.started_at.elapsed().as_millis() as u64;
+        unsafe {
+            rec.writer
+                .Finalize()
+                .map_err(|e| format!("ปิดไฟล์ MP4 ไม่สำเร็จ: {e}"))?;
+        }
+        drop(rec.writer);
+
+        if let Err(err) = fs::rename(&rec.tmp_path, &rec.meta.final_path) {
+            let _ = fs::remove_file(&rec.tmp_path);
+            return Err(format!("ย้ายไฟล์ MP4 ไปปลายทางไม่สำเร็จ: {err}"));
+        }
+
+        let bytes = fs::metadata(&rec.meta.final_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
+        Ok(CompletedRecording {
+            rel_path: rec.meta.rel_path,
+            order: rec.meta.order,
+            operator: rec.meta.operator,
+            station: rec.meta.station,
+            width: rec.format.width,
+            height: rec.format.height,
+            fps: rec.format.fps,
+            duration_ms,
+            bytes,
+            created_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    fn encode_preview_jpeg(sample: &IMFSample, width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+        if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+            return None;
+        }
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer().ok()?;
+            let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+            let mut max_len = 0u32;
+            let mut cur_len = 0u32;
+            buffer
+                .Lock(&mut raw_ptr, Some(&mut max_len), Some(&mut cur_len))
+                .ok()?;
+            let _unlock = BufferUnlockGuard(buffer);
+            if raw_ptr.is_null() || cur_len == 0 {
+                return None;
+            }
+            let slice = std::slice::from_raw_parts(raw_ptr, cur_len as usize);
+            let row_bytes = stride.unsigned_abs() as usize;
+            let needed = row_bytes.checked_mul(height as usize)?;
+            if slice.len() < needed {
+                return None;
+            }
+
+            let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+            let bottom_up = stride < 0;
+            for y in 0..(height as usize) {
+                let src_y = if bottom_up {
+                    (height as usize) - 1 - y
+                } else {
+                    y
+                };
+                let row = &slice[src_y * row_bytes..src_y * row_bytes + (width as usize) * 4];
+                for px in row.chunks_exact(4) {
+                    rgb.push(px[2]); // R
+                    rgb.push(px[1]); // G
+                    rgb.push(px[0]); // B
+                }
+            }
+
+            let mut out = Vec::new();
+            let encoder = jpeg_encoder::Encoder::new(&mut out, 70);
+            encoder
+                .encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
+                .ok()?;
+            Some(out)
+        }
+    }
+
+    pub fn run_capture_loop(
+        cmd_rx: Receiver<EngineCommand>,
+        preview_tx: watch::Sender<Vec<u8>>,
+    ) {
+        let _guard = match ComGuard::init() {
+            Ok(g) => g,
+            Err(err) => {
+                tracing::error!("MediaFoundation init error: {err}");
+                return;
+            }
+        };
+
+        let mut camera: Option<ActiveCamera> = None;
+        let mut recording: Option<ActiveRecording> = None;
+        let mut last_preview = Instant::now() - Duration::from_secs(1);
+
+        loop {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    EngineCommand::StartCamera { config, reply } => {
+                        if let Some(rec) = recording.take() {
+                            let _ = finish_sink_writer(rec);
+                        }
+                        camera = None;
+                        match open_camera(&config) {
+                            Ok(cam) => {
+                                let fmt = cam.format.clone();
+                                camera = Some(cam);
+                                let _ = reply.send(Ok(fmt));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    EngineCommand::StopCamera { reply } => {
+                        if let Some(rec) = recording.take() {
+                            let _ = finish_sink_writer(rec);
+                        }
+                        camera = None;
+                        let _ = reply.send(());
+                    }
+                    EngineCommand::StartRecording { meta, reply } => {
+                        if recording.is_some() {
+                            let _ = reply.send(Err("กำลังอัดวิดีโออยู่แล้ว".to_string()));
+                            continue;
+                        }
+                        let Some(ref cam) = camera else {
+                            let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
+                            continue;
+                        };
+                        match begin_sink_writer(meta, &cam.format) {
+                            Ok(rec) => {
+                                recording = Some(rec);
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let _ = reply.send(Err(err));
+                            }
+                        }
+                    }
+                    EngineCommand::StopRecording { reply } => {
+                        let Some(rec) = recording.take() else {
+                            let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
+                            continue;
+                        };
+                        let _ = reply.send(finish_sink_writer(rec));
+                    }
+                }
+            }
+
+            if let Some(ref cam) = camera {
+                let mut stream_idx = 0u32;
+                let mut flags = 0u32;
+                let mut timestamp = 0i64;
+                let mut sample: Option<IMFSample> = None;
+
+                let read_res = unsafe {
+                    cam.reader.ReadSample(
+                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                        0,
+                        Some(&mut stream_idx),
+                        Some(&mut flags),
+                        Some(&mut timestamp),
+                        Some(&mut sample),
+                    )
+                };
+
+                if let Ok(()) = read_res {
+                    if let Some(sample) = sample {
+                        if last_preview.elapsed() >= Duration::from_millis(66) {
+                            if let Some(jpeg) = encode_preview_jpeg(
+                                &sample,
+                                cam.format.width,
+                                cam.format.height,
+                                cam.stride,
+                            ) {
+                                let _ = preview_tx.send(jpeg);
+                                last_preview = Instant::now();
+                            }
+                        }
+
+                        if let Some(ref mut rec) = recording {
+                            let base = *rec.first_sample_ts.get_or_insert(timestamp);
+                            let rel_ts = (timestamp - base).max(0);
+                            unsafe {
+                                let _ = sample.SetSampleTime(rel_ts);
+                                if let Err(err) = rec.writer.WriteSample(rec.stream_index, &sample) {
+                                    tracing::warn!("WriteSample error: {err}");
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                match cmd_rx.recv() {
+                    Ok(cmd) => {
+                        match cmd {
+                            EngineCommand::StartCamera { config, reply } => {
+                                match open_camera(&config) {
+                                    Ok(cam) => {
+                                        let fmt = cam.format.clone();
+                                        camera = Some(cam);
+                                        let _ = reply.send(Ok(fmt));
+                                    }
+                                    Err(err) => {
+                                        let _ = reply.send(Err(err));
+                                    }
+                                }
+                            }
+                            EngineCommand::StopCamera { reply } => {
+                                let _ = reply.send(());
+                            }
+                            EngineCommand::StartRecording { reply, .. } => {
+                                let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
+                            }
+                            EngineCommand::StopRecording { reply } => {
+                                let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod platform {
+    use super::*;
+
+    pub fn list_cameras() -> Result<Vec<CameraDevice>, String> {
+        Err("Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string())
+    }
+
+    pub fn run_capture_loop(
+        cmd_rx: Receiver<EngineCommand>,
+        _preview_tx: watch::Sender<Vec<u8>>,
+    ) {
+        while let Ok(cmd) = cmd_rx.recv() {
+            match cmd {
+                EngineCommand::StartCamera { reply, .. } => {
+                    let _ = reply.send(Err(
+                        "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
+                    ));
+                }
+                EngineCommand::StopCamera { reply } => {
+                    let _ = reply.send(());
+                }
+                EngineCommand::StartRecording { reply, .. } => {
+                    let _ = reply.send(Err(
+                        "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
+                    ));
+                }
+                EngineCommand::StopRecording { reply } => {
+                    let _ = reply.send(Err(
+                        "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}

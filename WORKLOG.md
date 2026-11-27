@@ -1,0 +1,214 @@
+# WORKLOG — Packing Cam
+
+## [2026-11-27] Hermes | scaffold — โครงเริ่มต้น
+
+- สร้างโครง React 19 + Vite 7 + Node 24 API
+- หน้า camera preview + ปุ่มถ่ายภาพ
+- API `GET /api/health` และ `POST /api/captures`
+- บันทึกภาพลง `captures/` พร้อมจำกัดขนาด
+- เพิ่ม test health/capture
+- เพิ่ม docs/RULES/AGENTS/TODO
+- `npm install` — 83 packages, 0 vulnerabilities
+- `npm test` — 3 passed, 0 failed
+- `npm run build` — success (31 modules)
+- ผล: scaffold พร้อมใช้งาน; P0 ยังรอคำตอบจากเจ้าของโปรเจกต์
+
+## [2026-11-27] Hermes | parked — รอทำต่อด้วย Antigravity
+
+- บันทึกสถานะพักงานลง `TODO.md` และ Obsidian note
+- งานถัดไป: ตอบ P0 6 ข้อก่อน แล้วค่อยเพิ่ม metadata/barcode/retention/offline
+- Antigravity ใช้ prompt ภาษาอังกฤษ; UI ภาษาไทย
+- ยังไม่ commit งานใด ๆ
+
+## [2026-11-27] Hermes | video flow — barcode start/stop
+
+- เปลี่ยน flow หลักเป็นสแกนบาร์โค้ด/QR เริ่มอัดวิดีโอ และสแกนซ้ำเพื่อจบคลิป
+- เพิ่ม `MediaRecorder` บน stream กล้อง
+- เพิ่ม `POST /api/videos` รับ raw webm/mp4 + `order` + `duration`
+- บันทึกไฟล์ใน `videos/` พร้อม metadata JSON sidecar
+- เพิ่ม `GET /videos/<file>` สำหรับ preview/download
+- เพิ่ม fallback input สำหรับเครื่องสแกน/เบราว์เซอร์ที่ไม่มี BarcodeDetector
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+- ตรวจหน้าเว็บ dev server: flow/input/ปุ่มแสดงครบ
+- P0-1/P0-2 answered; P0-3..6 ยังค้าง
+
+## [2026-11-27] Hermes | embedded work browser
+
+- เพิ่ม panel "เว็บงาน" ฝั่งขวา ใช้ iframe เปิดระบบงานโดยไม่ต้องสลับแท็บ
+- มี URL bar, โหลดใหม่ และปุ่มเปิดแท็บใหม่
+- จำกัด sandbox ของ iframe
+- ข้อจำกัด: เว็บที่ตั้ง X-Frame-Options/CSP ไม่สามารถฝังได้; ต้องใช้แท็บใหม่หรือ Electron/Tauri ในอนาคต
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+- ตรวจหน้าเว็บ: panel/iframe/URL input แสดงและเปิด example.com ได้
+
+## [2026-11-27] Hermes | MP4 output
+
+- เปลี่ยน output เป็น `.mp4` ทุกไฟล์
+- MediaRecorder พยายามบันทึก MP4 ก่อน; ถ้าไม่รองรับค่อยใช้ WebM
+- Server แปลง WebM → MP4 (H.264, yuv420p, faststart) ด้วย ffmpeg
+- เก็บ `source_mime` ใน metadata
+- เพิ่ม test แปลง WebM → MP4 (ข้ามถ้าไม่มี ffmpeg)
+- ตรวจจริง: ไฟล์ `ORD-LIVE-TEST-...mp4`, codec h264 320×240
+- `npm test` — 10 passed, 0 failed
+- `npm run build` — success
+
+## [2026-11-27] Hermes | proxy crash guard
+
+- พบ proxy crash `ERR_HTTP_HEADERS_SENT` เมื่อ upstream error หลัง response เริ่มส่งแล้ว
+- เพิ่ม guard ใน `sendGatewayError` (headersSent/writableEnded)
+- เพิ่ม abort/close cleanup และ error handling ของ upstream response
+- restart dev ครบ 3 services; proxy ยังรับ request ได้
+- `node --check server/eflow-proxy.js` — ผ่าน
+- `npm test` — 9 passed, 0 failed
+
+## [2026-11-27] Hermes | order-based video filenames
+
+- เปลี่ยนชื่อไฟล์วิดีโอจาก `order-stamp-random` เป็น `order-YYYYMMDD-HHMMSS-mmm`
+- ตัวอย่าง: `ORD-123-20261127-123457-963.webm`
+- ใช้ millisecond ต่อท้ายเพื่อกันชื่อชนกันเมื่อบันทึกในวินาทีเดียวกัน
+- อัปเดต test regex และ docs/03-api
+- `npm test` — 9 passed, 0 failed
+- ตรวจ API จริง: ไฟล์ออกมาเป็น `videos/ORD-NAME-TEST-20261127-123457-963.webm`
+
+## [2026-11-27] Hermes | camera status moved
+
+- ย้าย badge สถานะกล้องออกจาก header ไปอยู่ในการ์ดกล้อง
+- เพิ่มแถว "สถานะกล้อง" เหนือ preview
+- header เหลือเฉพาะชื่อแอป
+- `npm run build` — success
+- ตรวจด้วย DOM: header ไม่มี `.status` แล้ว, badge อยู่ที่ side column
+
+## [2026-11-27] Hermes | auto-fill + fullscreen web
+
+- desktop ใช้ `height:100vh` และให้ browser panel เติมพื้นที่ที่เหลือ
+- side column เลื่อนภายในได้ ไม่ดันความสูงหน้า
+- เพิ่มปุ่ม "เต็มจอ" / "ออกเต็มจอ" ด้วย Fullscreen API
+- fullscreen ทำให้ iframe เต็ม viewport
+- วัดที่ 1440×900: app 900px, browser frame 974×607px, ไม่มี page scroll
+- `npm run build` — success
+
+## [2026-11-27] Hermes | slim work browser header
+
+- ตัด `WORK BROWSER` + หัวข้อ `เว็บงาน` แบบเดิม + ข้อความ proxy ออก
+- เหลือแถบเครื่องมือบาง: ชื่อเว็บงาน · โหลดใหม่ · เปิดแท็บใหม่
+- ตัด URL/ปุ่มซ้ำใต้ iframe ออก
+- เพิ่มความสูง iframe เป็น `min(76vh, 780px)` (min 560px)
+- `npm run build` — success
+- ตรวจหน้าเว็บ: header เหลือแถบเดียว, iframe โหลด eflow ผ่าน proxy
+
+## [2026-11-27] Hermes | saved work URL in settings
+
+- ย้ายช่อง URL ของเว็บงานออกจาก BrowserPanel ไปแท็บ "ตั้งค่า"
+- บันทึกลิงก์ลง `localStorage` key `packing-cam.work-url`
+- เปิดแอปครั้งถัดไปโหลดลิงก์เดิมอัตโนมัติ
+- เพิ่มปุ่มล้างลิงก์
+- ค่า eflow ยัง map ไป proxy `localhost:3002` อัตโนมัติ
+- `npm test` — 9 passed, 0 failed
+- `npm run build` — success
+- ตรวจซ้ำ: รีโหลดหน้าแล้ว iframe ยังชี้ `http://localhost:3002/`
+
+## [2026-11-27] Hermes | footer + license system
+
+- เพิ่ม footer: © 2026 Korraphol Dararattanasilp · Packing Cam v0.1.0
+- เพิ่ม `LICENSE` แบบ proprietary
+- เพิ่ม license key แบบ Ed25519 (public key ใน `server/license-public.pem`)
+- private key เก็บที่ `~/.packing-cam-license-private.pem` (ไม่เข้า git)
+- เพิ่ม API `GET/POST /api/license` และ UI ในแท็บตั้งค่า
+- `LICENSE_ENFORCE=true` บล็อกการบันทึกภาพ/วิดีโอถ้า license ไม่ valid
+- เพิ่ม `npm run license:issue`
+- `npm test` — 9 passed, 0 failed
+- `npm run build` — success
+
+## [2026-11-27] Hermes | EFLOW iframe reload fix
+
+- อาการ: หน้า login `cloudapp.eflowsys.com` ใน iframe กระพริบ/reload ไม่หยุด
+- วัดด้วย CDP: iframe `performance.timeOrigin` เปลี่ยนทุก ~3 วินาที
+- พบ request `/cm_login/addheaderChange` ไม่มี cookie และ response script สั่ง navigate กลับ `/cm_login/index`
+- สาเหตุ: `ASP.NET_SessionId` เป็น `SameSite=Lax`; iframe เป็นคนละ site จึงไม่ส่ง cookie
+- เพิ่ม `server/eflow-proxy.js` reverse proxy เฉพาะโดเมนนี้ ให้ iframe ใช้ `http://localhost:3002` ซึ่งเป็น site เดียวกับแอป
+- `BrowserPanel` map URL ของ eflow ไป proxy อัตโนมัติ; `npm run dev` start proxy เพิ่ม
+- ตรวจซ้ำ: iframe โหลด `/cm_login/index` และ `timeOrigin` นิ่ง, มี `#mulUN`/`#mulPW`
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+
+## [2026-11-27] Hermes | settings tab + non-sticky layout
+
+- เอาแถบปุ่มล็อค UI ออก
+- ย้ายกล้อง/ความละเอียด/FPS/ผู้บันทึก/สถานี ไปอยู่ในแท็บ "ตั้งค่า"
+- เหลือแท็บ "กล้อง" สำหรับ preview/สแกน/คลิป
+- เอา sticky ออกจาก camera card; ตำแหน่งไม่เลื่อนตาม scroll
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+- ตรวจ UI: มี 2 แท็บ, ไม่มีปุ่มล็อค, position=static
+
+## [2026-11-27] Hermes | camera resolution/FPS + UI lock
+
+- เพิ่ม preset ความละเอียด 720p / 1080p / 1440p / 4K
+- เพิ่ม FPS 15 / 24 / 30 / 60
+- ใช้ `getUserMedia` constraints `width/height/frameRate` แบบ ideal
+- แสดงค่าจริงจาก track settings
+- เพิ่มปุ่มล็อค UI: ล็อค device/ความละเอียด/FPS/operator/station
+- ส่ง width/height/fps ไป metadata ของวิดีโอ
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+- ตรวจ UI: select แสดงค่าครบ และล็อค/ปลดล็อคทำงานจริง
+
+## [2026-11-27] Hermes | browser-first layout
+
+- ย้าย BrowserPanel ไปคอลัมน์หลักขนาดใหญ่
+- ย่อกล้องเป็นคอลัมน์ข้าง 300px และ sticky บน desktop
+- ย่อ preview กล้องเป็น 4:3, ฟอร์มผู้บันทึก/สถานีเป็นคอลัมน์เดียว
+- จำกัดความสูง history ภายในกล้อง + scroll
+- จอแคบกว่า 820px กลับเป็น stacked
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+- ตรวจ layout ที่ 1440px: browser ~742px, camera ~300px
+
+## [2026-11-27] Hermes | search + retention + operator
+
+- เพิ่มช่องผู้บันทึกและสถานี
+- เพิ่ม `GET /api/videos?order=&limit=` สำหรับค้นหาคลิป
+- เพิ่มรายการคลิปย้อนหลัง + ค้นหาเลขออเดอร์
+- เพิ่ม retention 30 วัน; cleanup ตอน start และทุก 6 ชม.
+- เพิ่ม `RETENTION_DAYS` ใน `.env.example`
+- P0 ทั้ง 6 ข้อ answered
+- `npm test` — 5 passed, 0 failed
+- `npm run build` — success
+
+
+## [2026-11-27] Antigravity | review fixes + Windows Rust port plan — แก้บั๊กหลักและทำแผนพอร์ต Windows 64-bit (Rust/Tauri v2)
+
+- แก้ `vite.config.js` เพิ่ม proxy `/videos` ไปยัง API server และอัปเดต `package.json` ให้ `server`/`proxy` โหลด `.env` ด้วย `--env-file-if-exists=.env`
+- แก้ `server/eflow-proxy.js` ให้ `rewriteReferer` แปลงต้นทาง `proxyOrigin` → `https://cloudapp.eflowsys.com`, ลบ import ที่ไม่ใช้ และรวม error handler ของ `upstreamRes`
+- ปรับ `server/license.js` ให้อ่าน `LICENSE_FILE` / `LICENSE_ENFORCE` แบบ dynamic พร้อม cache public key
+- อัปเกรด `server/server.js`: stream upload ลงไฟล์ชั่วคราวแทน buffer ใน RAM, stream download + รองรับ `HEAD` และ `Range` (`206`/`416`), ลบไฟล์ชั่วคราวค้างใน `cleanupOldVideos()`, เพิ่ม log เมื่อ `ffmpeg` ล้มเหลว, และเสิร์ฟ `dist/` ในโหมด production
+- ปรับปรุง frontend: `src/lib/workUrl.js` กรองเฉพาะ `http:`/`https:`, `src/App.jsx` จำค่าตั้งค่ากล้อง/ผู้บันทึก/สถานีลง `localStorage`, เช็ก license ก่อนอัด, เพิ่ม cooldown 2.5 วินาที + ตรวจรหัสตรงกันสำหรับ `BarcodeDetector`, เพิ่มปุ่มจบคลิปบนแท็บตั้งค่า, และล้าง CSS ค้างใน `src/styles.css`
+- เพิ่มและแยก test ใน `server/server.test.js` (ใช้ temp dir แยก), `server/eflow-proxy.test.js`, และ `src/lib/workUrl.test.js`
+- เขียนแผนพอร์ตเป็นโปรแกรมติดตั้ง Windows 64-bit ด้วย Rust (Tauri v2) ใน `docs/04-windows-rust-port-plan.md` และอัปเดต `docs/03-api.md`, `README.md`, `AGENTS.md`, `TODO.md`
+- `npm test` — 18 passed, 0 failed, 0 skipped (`node --test server/*.test.js src/lib/*.test.js`)
+- `npm run build` — success (35 modules, `dist/` built in 316ms)
+
+## [2026-11-27] Antigravity | Rust + Tauri v2 Windows 64-bit port (Option B) — วางโครงเดสก์ท็อปและตัวติดตั้ง Windows
+
+- สร้างโครง `src-tauri/` สำหรับ **Tauri v2 + Rust** target `x86_64-pc-windows-msvc` (ตัวติดตั้ง NSIS `.exe` และ WiX `.msi` พร้อม `embedBootstrapper`)
+- พัฒนา backend Rust แบบ **Option B (Zero FFmpeg)**:
+  - `src-tauri/src/recorder.rs` — เปิดกล้องและบันทึก H.264 `.mp4` โดยตรงผ่าน Windows Media Foundation (`IMFSourceReader` + `IMFSinkWriter`) พร้อมส่ง live JPEG preview
+  - `src-tauri/src/media_server.rs` — local `axum` server สำหรับ `/media/<token>/preview.mjpeg` และ video streaming (`HEAD` + `Range` `206`/`416`)
+  - `src-tauri/src/db.rs` — SQLite (WAL mode) สำหรับค้นหาเร็ว, สถานะ `pinned`, และนำเข้า `.json` sidecar เดิมอัตโนมัติ
+  - `src-tauri/src/license.rs` — ตรวจ Ed25519 license (`ed25519-dalek`) เข้ากันได้กับ `scripts/issue-license.mjs` และ `server/license-public.pem`
+  - `src-tauri/src/retention.rs` & `config.rs` & `commands.rs` — จัดเก็บแยกวัน `YYYY/MM/DD/`, ตรวจพื้นที่ว่าง (`GetDiskFreeSpaceExW`), ลบคลิปหมดอายุที่ไม่ถูกปักหมุดทุก 6 ชม., เปิดโฟลเดอร์ใน Explorer, และตั้งค่าโฟลเดอร์ปลายทาง
+- อัปเดต frontend ให้ทำงานได้ทั้งโหมดเว็บและโหมด Desktop (`src/lib/tauri.js`, `src/lib/api.js`, `src/components/CameraPreview.jsx`, `src/App.jsx`, `src/styles.css`)
+- เพิ่ม GitHub Actions workflow `.github/workflows/build-windows.yml` สำหรับ build บน `windows-latest` และอัปเดต `docs/04-windows-rust-port-plan.md`, `TODO.md`, `README.md`
+- `npm test` — 20 passed, 0 failed, 0 skipped (รวม `src/lib/tauri.test.js`)
+- `npm run build` — success (36 modules, `dist/` built in 309ms)
+- หมายเหตุ: เครื่องพัฒนาปัจจุบันเป็น macOS และยังไม่มี `cargo`/`rustc` จึงยังไม่ได้รัน `cargo test` และ `tauri build` จริง — ต้องรันบน Windows 64-bit หรือ GitHub Actions `windows-latest`
+
+## [2026-11-27] Antigravity | macOS Rust test + Windows x64 cross-compile verification — ตรวจ Rust และ cross-compile Windows บน macOS
+
+- ติดตั้ง `rustup` (Rust `1.100.0`), `llvm` (`clang-cl`, `llvm-rc`), `lld` (`lld-link`), target `x86_64-pc-windows-msvc` และ `cargo-xwin v0.24.2`
+- ปรับ `src-tauri/Cargo.toml` ย้าย `jpeg-encoder` ไปอยู่ใต้ `[target.'cfg(windows)'.dependencies]` และเพิ่ม `#[cfg_attr(not(target_os = "windows"), allow(dead_code))]` ใน `src-tauri/src/recorder.rs` เพื่อกำจัด warning บน macOS
+- `cargo test --manifest-path src-tauri/Cargo.toml` (macOS) — 6 passed, 0 failed, 0 warnings (`config`, `license`, `db`, `media_server`)
+- `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — ผ่าน (0 errors, 0 warnings)
+- `cargo xwin build --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — คอมไพล์และลิงก์ได้ `packing-cam.exe` (Windows 64-bit PE32+ executable) สำเร็จ

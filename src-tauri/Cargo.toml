@@ -1,0 +1,40 @@
+[package]
+name = "packing-cam"
+version = "0.1.0"
+description = "Packing Cam — Warehouse Packing Video Station"
+authors = ["Korraphol Dararattanasilp"]
+license = "LicenseRef-Proprietary"
+edition = "2021"
+
+[lib]
+name = "packing_cam_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time", "sync", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+futures-util = "0.3"
+axum = "0.7"
+rusqlite = { version = "0.32", features = ["bundled"] }
+ed25519-dalek = { version = "2.1", features = ["pkcs8", "pem"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+directories = "5"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+jpeg-encoder = "0.6"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_Media_MediaFoundation",
+  "Win32_Storage_FileSystem",
+] }
