@@ -4,7 +4,7 @@
 
 **ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding · รองรับทั้ง **กล้อง USB / เว็บแคม** และ **กล้อง CCTV (RTSP / RTSPS / HTTP / HTTPS URL)** (bundle FFmpeg LGPL มาในตัวติดตั้งสำหรับโหมด CCTV) · ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · อัปเกรดด้วยการติดตั้งทับได้ทันที + ตัวถอนการติดตั้ง (Uninstall) ที่คงไฟล์วิดีโอ/SQLite ไว้เสมอ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · เปิดหน้าต่างเว็บงานแยกแบบ unprivileged สำหรับระบบ EFLOW (`cloudapp.eflowsys.com`)
 
-> สถานะ: **v1.0.7 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยรอบ 1–4 (`docs/06`–[`docs/09-security-review.md`](docs/09-security-review.md))
+> สถานะ: **v1.0.8 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยรอบ 1–4 (`docs/06`–[`docs/09-security-review.md`](docs/09-security-review.md))
 
 ## การติดตั้งใช้งาน (Windows 10/11 64-bit)
 
