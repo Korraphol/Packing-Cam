@@ -595,3 +595,11 @@
 - ปรับเวอร์ชันเป็น `1.0.12` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` แล้ว push tag `v1.0.12` เพื่อ trigger workflow ออก GitHub Release สำหรับ Windows 64-bit
 - รวม commit `feat: burn order number and timestamp into every recorded frame` (branch `feat/frame-overlay` fast-forward เข้า `main`)
 - หลักฐานผลรันจริงหลังปรับเวอร์ชัน (macOS, Rust 1.100.0): `npm run build` — passed · `npm test` — 11 passed · `npm audit --audit-level=high` — 0 vulnerabilities · `cargo test --locked` — 44 passed · `cargo clippy --all-targets -- -D warnings` — passed · `cargo xwin clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed; ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` แล้ว
+
+## [2026-12-01] Claude Code | fix(deps) อัปเดต `sha2` 0.11.2 (yanked) → 0.11.3 — re-trigger v1.0.12
+
+- พบสาเหตุ CI `v1.0.12` (run #19) ล้มเหลวในขั้นตอน `Audit Rust dependencies`: `cargo audit` ไม่พบช่องโหว่ แต่มี warning `sha2 0.11.2` ถูก yank จาก crates.io (dependency ทางอ้อมของ `tauri-codegen` และ `wry`) → `rustsec/audit-check` พยายามสร้าง check run เพื่อรายงาน warning แต่ job มีสิทธิ์แค่ `contents: read` จึงได้ `Resource not accessible by integration` และ job ล้ม
+- `cargo update -p sha2@0.11.2 --precise 0.11.3` — เปลี่ยนเฉพาะ `sha2` ใน `src-tauri/Cargo.lock` (crate อื่นไม่เปลี่ยน)
+- ผลรันจริงหลังแก้ (macOS, Rust 1.100.0): `npm run build` — passed · `npm test` — 11 passed · `cargo test --locked` — 44 passed · `cargo clippy --locked --all-targets -- -D warnings` — passed · `cargo xwin clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed; ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` แล้ว
+- re-tag `v1.0.12` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่ (ยังไม่มี GitHub Release ของ v1.0.12 ถูกสร้าง)
+- ข้อสังเกต: ขั้นตอน audit นี้จะล้มทุกครั้งที่มี warning ใหม่ที่ไม่อยู่ใน ignore list (crate ถูก yank / advisory ประเภท unmaintained) แม้ไม่มีช่องโหว่ เพราะ job ไม่มีสิทธิ์ `checks: write`
