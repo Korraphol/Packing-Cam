@@ -589,3 +589,9 @@
   - ทดลองวาด overlay ด้วยโค้ดจริงลงเฟรม 720p/1080p แล้วเข้ารหัส H.264 3 Mbps ด้วย ffmpeg — ข้อความอ่านออกชัด เวลาเดินตามคลิป; render ฟอนต์ครบทุกตัวตรวจด้วยตา
   - ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` ที่สร้างระหว่างงานออกแล้ว
 - ยังต้องทดสอบบน Windows 10/11 จริง (เพิ่มใน `TODO.md`): ข้อความไม่กลับหัวในไฟล์ MP4 จากกล้อง USB, ชื่อ operator ภาษาไทยผ่าน GDI, fps ไม่ตกที่ 1080p/4K
+
+## [2026-12-01] Claude Code | release v1.0.12 — ฝังเลขออเดอร์ + วันเวลาลงในภาพคลิป — ผ่าน (ยังไม่ได้ทดสอบบน Windows จริง)
+
+- ปรับเวอร์ชันเป็น `1.0.12` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` แล้ว push tag `v1.0.12` เพื่อ trigger workflow ออก GitHub Release สำหรับ Windows 64-bit
+- รวม commit `feat: burn order number and timestamp into every recorded frame` (branch `feat/frame-overlay` fast-forward เข้า `main`)
+- หลักฐานผลรันจริงหลังปรับเวอร์ชัน (macOS, Rust 1.100.0): `npm run build` — passed · `npm test` — 11 passed · `npm audit --audit-level=high` — 0 vulnerabilities · `cargo test --locked` — 44 passed · `cargo clippy --all-targets -- -D warnings` — passed · `cargo xwin clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed; ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` แล้ว
