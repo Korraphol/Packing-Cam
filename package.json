@@ -1,7 +1,7 @@
 {
   "name": "packing-cam",
   "private": true,
-  "version": "1.0.9",
+  "version": "1.0.10",
   "author": "Korraphol Dararattanasilp",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
