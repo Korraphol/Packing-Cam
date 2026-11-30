@@ -389,3 +389,10 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 21 passed, 0 failed
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors)
+
+## [2026-11-30] Antigravity | fix(deps) align @tauri-apps/api and cli to 2.13.0 — re-trigger v1.0.6
+
+- พบสาเหตุ CI `v1.0.6` ล้มเหลวในขั้นตอน `tauri build`: version mismatch ระหว่าง `tauri (v2.13.0)` ใน `src-tauri/Cargo.lock` กับ `@tauri-apps/api (v2.12.5)` ใน `package-lock.json`
+- ปรับ `package.json` และ `package-lock.json` เป็น `@tauri-apps/api ^2.13.0` และ `@tauri-apps/cli ^2.13.0` (`2.13.0` ตรงกันทั้งคู่)
+- ผลการตรวจสอบ: `npm audit --audit-level=high` (0 vulnerabilities), `npm test` (8 passed, 0 failed), `npm run build` (passed) และเคลียร์ `node_modules`/`dist` เรียบร้อย
+- re-tag `v1.0.6` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่
