@@ -25,9 +25,9 @@ param(
 $ErrorActionPreference = 'Stop'
 
 if ($Action -eq 'Generate') {
-  $sec = Read-Host -Prompt 'กรอกรหัสผ่านสำหรับไฟล์ .pfx' -AsSecureString
-  if ($sec.Length -lt 8) {
-    throw 'รหัสผ่าน .pfx ควรมีความยาวอย่างน้อย 8 ตัวอักษร'
+  $sec = Read-Host -Prompt 'กรอกรหัสผ่านสำหรับไฟล์ .pfx (อย่างน้อย 16 ตัวอักษร แนะนำให้สุ่มจาก password manager)' -AsSecureString
+  if ($sec.Length -lt 16) {
+    throw 'รหัสผ่าน .pfx ต้องมีความยาวอย่างน้อย 16 ตัวอักษร เพราะไฟล์นี้จะถูกเก็บใน GitHub Secrets'
   }
 
   $notAfter = (Get-Date).AddYears($Years)
@@ -46,7 +46,14 @@ if ($Action -eq 'Generate') {
   $b64Path = Join-Path $OutDir 'packing-cam-signing.pfx.b64'
 
   try {
-    Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $sec | Out-Null
+    $exportArgs = @{ Cert = $cert; FilePath = $pfxPath; Password = $sec }
+    # Windows 10 1809+/Server 2019+ can encrypt the PFX with AES-256 instead of the legacy 3DES default.
+    if ((Get-Command Export-PfxCertificate).Parameters.ContainsKey('CryptoAlgorithmOption')) {
+      $exportArgs['CryptoAlgorithmOption'] = 'AES256_SHA256'
+    } else {
+      Write-Warning 'Windows รุ่นนี้ไม่รองรับ -CryptoAlgorithmOption ไฟล์ .pfx จะถูกเข้ารหัสแบบเดิม (3DES)'
+    }
+    Export-PfxCertificate @exportArgs | Out-Null
     Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
 
     $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path $pfxPath)))

@@ -1,5 +1,7 @@
 import { useState } from 'react'
+import { verifyAuditLog } from '../lib/api.js'
 import { describeUninstallMethod } from '../lib/maintenance.js'
+import { describeAuditStatus, formatMaxRecording } from '../lib/recordingStatus.js'
 
 export default function AppMaintenanceSettings({
   appVersion,
@@ -7,13 +9,30 @@ export default function AppMaintenanceSettings({
   recording,
   saving,
   onLaunchUninstall,
+  maxRecordingMinutes,
+  recoveredFiles = 0,
+  videoDir = '',
+  logDir = '',
 }) {
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [uninstalling, setUninstalling] = useState(false)
   const [uninstallStatus, setUninstallStatus] = useState('')
   const [uninstallError, setUninstallError] = useState('')
+  const [auditChecking, setAuditChecking] = useState(false)
+  const [auditResult, setAuditResult] = useState(null)
 
   const busy = recording || saving || uninstalling
+
+  async function handleVerifyAudit() {
+    setAuditChecking(true)
+    try {
+      setAuditResult(describeAuditStatus(await verifyAuditLog()))
+    } catch (err) {
+      setAuditResult({ ok: false, text: err.message })
+    } finally {
+      setAuditChecking(false)
+    }
+  }
 
   async function handleConfirmUninstall() {
     setUninstalling(true)
@@ -35,6 +54,42 @@ export default function AppMaintenanceSettings({
       <div className="work-site-head">
         <h3>การอัปเกรดและถอนการติดตั้ง</h3>
         <span className="version-pill">{appVersion ? `v${appVersion}` : '—'}</span>
+      </div>
+
+      <div className="maintenance-block">
+        <div className="maintenance-row">
+          <div>
+            <p className="maintenance-title">ความถูกต้องของข้อมูลคลิป</p>
+            <p className="work-site-hint">
+              ทุกคลิปถูกลงนามในฐานข้อมูล และการบันทึก/ปักหมุด/ส่งออก/ลบ ถูกเก็บใน audit log
+              {formatMaxRecording(maxRecordingMinutes)
+                ? ` · ${formatMaxRecording(maxRecordingMinutes)}`
+                : ''}
+            </p>
+          </div>
+          <button
+            type="button"
+            className="secondary small"
+            disabled={auditChecking}
+            onClick={() => void handleVerifyAudit()}
+          >
+            {auditChecking ? 'กำลังตรวจ...' : 'ตรวจ audit log'}
+          </button>
+        </div>
+        {auditResult && (
+          <p className={auditResult.ok ? 'sha-status-ok' : 'sha-status-bad'}>{auditResult.text}</p>
+        )}
+        {recoveredFiles > 0 && (
+          <p className="result result-error">
+            พบไฟล์คลิปที่กู้คืนจากการบันทึกที่ไม่สมบูรณ์ {recoveredFiles} ไฟล์ในโฟลเดอร์{' '}
+            <code>{videoDir ? `${videoDir}\\recovered` : 'recovered'}</code> — ตรวจสอบและสำรองไว้ก่อนครบระยะเก็บรักษา
+          </p>
+        )}
+        {logDir && (
+          <p className="work-site-hint">
+            ไฟล์ log สำหรับตรวจปัญหา: <code>{logDir}</code>
+          </p>
+        )}
       </div>
 
       <div className="maintenance-block">

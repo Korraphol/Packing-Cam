@@ -12,6 +12,7 @@ fn main() {
             "open_video_in_explorer",
             "export_video_as",
             "verify_video_integrity",
+            "verify_audit_log",
             "pick_video_dir",
             "open_video_dir",
             "set_video_dir",

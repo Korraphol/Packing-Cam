@@ -61,14 +61,28 @@
 
 ## Security — รีวิวรอบ 4 (2026-11-30) — [`docs/09-security-review.md`](docs/09-security-review.md)
 
-- [x] S17 แก้ `redact_url_credentials()` ให้เซนเซอร์ URL ในข้อความ stderr จริง + แยกช่องรหัสผ่าน CCTV (`type="password"`) เก็บด้วย Windows Credential Manager (`PackingCam/cctv`) แทน plaintext `config.json` (F1)
+- [x] S17 แก้ `redact_url_credentials()` ให้เซนเซอร์ URL ในข้อความ stderr จริง + แยกช่องรหัสผ่าน CCTV (`type="password"`) เก็บด้วย Windows Credential Manager (`PackingCam/cctv`) แทน plaintext `config.json` (F1) — ⚠️ **รอบ 5: ส่วน Credential Manager/ช่องรหัสผ่านถูกย้อนกลับใน `525eb65` (รหัส CCTV กลับไปอยู่ใน `config.json`) → ติดตามที่ `S26`**
 - [x] S18 ล็อก `find_ffmpeg_binary()` ใน release เฉพาะ `<exe_dir>\ffmpeg\ffmpeg.exe` (non-symlink) และเซ็น `ffmpeg.exe` + `*.dll` ด้วย `signtool` ใน CI (F2)
-- [x] S19 Harden CCTV/FFmpeg: บล็อก IPv4-mapped IPv6, แยก `protocol_whitelist` ตาม scheme + `-follow_redirects 0` + `-timeout`, ผูก Windows Job Object (`KILL_ON_JOB_CLOSE`) + `RunEvent::Exit`, แจ้ง UI (`camera-disconnected`) เมื่อ CCTV หลุด และ monotonic `rel_ts` (F3, F9)
+- [x] S19 Harden CCTV/FFmpeg: บล็อก IPv4-mapped IPv6, แยก `protocol_whitelist` ตาม scheme + `-follow_redirects 0` + `-timeout`, ผูก Windows Job Object (`KILL_ON_JOB_CLOSE`) + `RunEvent::Exit`, แจ้ง UI (`camera-disconnected`) เมื่อ CCTV หลุด และ monotonic `rel_ts` (F3, F9) — ⚠️ **รอบ 5: `-follow_redirects` ไม่มีใน FFmpeg ทำให้ CCTV แบบ HTTP/HTTPS เชื่อมต่อไม่ได้ → ติดตามที่ `S25`**
 - [x] S20 แก้ `export_video_as` กันเซฟทับไฟล์ต้นฉบับ (`dest == source_path`) และปฏิเสธ destination symlink (F4)
 - [x] S21 ย้าย step โหลด FFmpeg ไป job `build-windows`, ผูก `sign-and-bundle` กับ GitHub Environment `windows-signing` และทำความสะอาด ignore list ใน CI/`audit.toml` (F5)
 - [x] S22 แก้ Uninstaller & NSIS: ใช้ `ShellExecuteW` รองรับ UAC (`ERROR_ELEVATION_REQUIRED`), บังคับตรวจ `Publisher` ใน `find_msi_product_code`, และไม่เขียน `$LOCALAPPDATA` ของ Admin ลง `video-dir.txt` เมื่อใช้ค่าเริ่มต้น (F6)
 - [x] S23 Harden `sanitize_allowed_hosts` (กัน TLD กว้าง), จำกัดขนาด `config.json` + retry `fs::rename`, และแก้ popup `work-site` ให้ใช้ `NewWindowResponse::Create` สืบทอด `on_navigation`/`on_permission_request` (F7, F8)
 - [x] S24 ลบ `localStorage` workUrl หลัง migrate, ใช้ `ShellExecuteW` กับ `open_video_dir`, ลด TOCTOU ใน `media_server.rs`, และใช้เวอร์ชันจาก `runtimeInfo` (F10 — คงแผนย้าย `chrono` ไป `jiff`/`time` ไว้ใน Phase 3)
+
+## Security — รีวิวรอบ 5 (2026-11-30) — [`docs/10-security-review.md`](docs/10-security-review.md)
+
+- [ ] S25 เปลี่ยน `-follow_redirects 0` เป็น `-max_redirects 0` + CI smoke test (G2) — ⏸ **ยกเว้นตามเจ้าของโปรเจกต์ (2026-11-30): เรื่องกล้อง CCTV**
+- [ ] S26 CCTV credentials: ช่องรหัสผ่านแยก + Credential Manager/DPAPI + ไม่คืนรหัสให้ UI (G1) — ⏸ **ยกเว้นตามเจ้าของโปรเจกต์ (2026-11-30): เรื่องกล้อง CCTV**
+- [x] S27 Evidence-safe finalize: `rename_with_retry_for` (~2 วินาที) ใน `finish_sink_writer`, ไม่ลบไฟล์ที่บันทึกแล้ว (Finalize ล้มเหลว → `recovered/*.incomplete.mp4`, temp ค้าง > 1 ชม. → `recovered/*.partial.mp4`), Finalize + บันทึก DB ตอน `Shutdown`/`RunEvent::Exit`, reconcile ไฟล์ `YYYY/MM/DD/*.mp4` ที่ไม่อยู่ใน DB ตอนเปิดแอป, แจ้ง `recording-warning` เมื่อ `WriteSample` ล้มเหลว (G3) — fragmented MP4 ยังไม่ได้ทำ
+- [x] S28 ทุก Tauri command เป็น async + งานบล็อกรันใน `spawn_blocking`, cache uninstall method ตอนเปิดแอป (G4)
+- [x] S29 ตรวจ `ReadSample` flags/HRESULT ของกล้อง USB (error/ENDOFSTREAM/ล้มเหลว > 2 วินาที/media type เปลี่ยน) + `camera-disconnected` + แจ้ง `deviceFallback` เมื่อไม่พบกล้องที่เลือก (G5)
+- [x] S30 เพดานเวลาอัด `maxRecordingMinutes` (ค่าเริ่มต้น 60) + ตรวจดิสก์ทุก 10 วินาทีระหว่างอัด (< 200 MB) + จบคลิปอัตโนมัติเมื่อกล้องหลุด → event `recording-auto-stopped` (G6) — ส่วนสแกนเนอร์หลุดโฟกัส/Raw Input ⏸ **ยกเว้นตามเจ้าของโปรเจกต์**
+- [x] S31 ลงนาม record ด้วย HMAC-SHA256 (กุญแจ DPAPI + key id/rotation) + `audit_log` แบบ hash chain + command `verify_audit_log` + บล็อกการส่งออกเมื่อ record ถูกแก้ (G7) — ยังต้องมี anchor นอกเครื่องร่วมกับ `L4`
+- [x] S32 Harden signing ฝั่ง repo: รหัส PFX ≥ 16 ตัว + AES-256 เมื่อรองรับ, `persist-credentials: false`, release notes ไม่แนะนำ Run anyway, คู่มือ `docs/05` (G8) — ที่เหลือต้องทำโดยเจ้าของ: ตั้ง Required reviewers/tag rule ของ Environment `windows-signing`, พิจารณา HSM/Azure Trusted Signing, build provenance (ต้องตรวจแผน GitHub ก่อน)
+- [x] S33 งาน Low: `on_download` deny ทั้ง `main`/`work-site` + ตัด `'unsafe-inline'` จาก `style-src`, retention ลบไฟล์ก่อนแถว + `spawn_blocking`, background import + ข้าม hash ไฟล์ที่นำเข้าแล้ว + กล่อง error ตอนเปิดแอปไม่สำเร็จ, log file หมุนที่ 5 MB, ย่อ preview ≤ 960 px, `created_at` = เวลาเริ่ม + `ended_at` + `PRAGMA user_version` (G10–G15) — G9 (host CCTV) ⏸ **ยกเว้นตามเจ้าของโปรเจกต์**
+- [x] S34 อัปเดต `docs/01`, `docs/02`, `docs/03`, `docs/05`, `README.md`, ข้อความ path ใน NSIS, `THIRD_PARTY_NOTICES.md` + notice FFmpeg LGPL, `.gitignore` สำหรับ media/DB/config (G16) — mirror FFmpeg zip ⏸ **ยกเว้น (CCTV)**
+- [ ] ทดสอบบน Windows 10/11 จริงสำหรับงานรอบ 5: ดึงสาย USB ระหว่างอัด, ปิดเครื่อง/Sign out ระหว่างอัด, ถึงเวลาสูงสุด/ดิสก์ใกล้เต็ม, rename ขณะ AV ล็อกไฟล์, DPAPI key + `verify_audit_log`, และหน้าต่างไม่ค้างตอนจบคลิปยาว
 
 ## หมายเหตุการทำงาน
 

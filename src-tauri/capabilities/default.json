@@ -17,6 +17,7 @@
     "allow-open-video-in-explorer",
     "allow-export-video-as",
     "allow-verify-video-integrity",
+    "allow-verify-audit-log",
     "allow-pick-video-dir",
     "allow-open-video-dir",
     "allow-set-video-dir",

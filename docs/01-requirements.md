@@ -15,9 +15,10 @@
 - เปิดกล้องเว็บแคม/USB ผ่าน Native Windows Media Foundation
 - สแกนบาร์โค้ด/QR ด้วยเครื่องสแกน USB หรือพิมพ์เลขออเดอร์เพื่อเริ่ม/จบคลิป
 - อัดวิดีโอ H.264 MP4 ลงโฟลเดอร์ที่เลือกไว้ (`YYYY/MM/DD/<order>-<stamp>-<millis>-<hex8>.mp4`)
-- บันทึก metadata ลง SQLite พร้อม SHA-256 digest และปักหมุดกันลบได้
-- ลบคลิปเก่าที่ไม่ได้ปักหมุดอัตโนมัติหลัง 30 วัน (ตรวจทุก 6 ชม.)
-- เปิดหน้าต่างเว็บงานแยกแบบ unprivileged HTTPS-only สำหรับ EFLOW (`cloudapp.eflowsys.com`) และระบบ WMS
+- บันทึก metadata ลง SQLite (เวลาเริ่ม `created_at` + เวลาจบ `ended_at`) พร้อม SHA-256 digest, ลายเซ็น record (HMAC) และ audit log ของการบันทึก/ปักหมุด/ส่งออก/ลบ และปักหมุดกันลบได้
+- ลบคลิปเก่าที่ไม่ได้ปักหมุดอัตโนมัติหลัง 30 วัน (ตรวจทุก 6 ชม.) โดยลบไฟล์ก่อนแล้วจึงลบข้อมูลใน DB; ไฟล์ที่บันทึกไม่สมบูรณ์ถูกย้ายไป `recovered/` แทนการลบ
+- จบคลิปอัตโนมัติเมื่อยาวเกิน `max_recording_minutes` (ค่าเริ่มต้น 60 นาที), พื้นที่ดิสก์เหลือ < 200 MB หรือกล้องหลุด
+- แสดงเว็บงาน (EFLOW `cloudapp.eflowsys.com` / WMS) ฝังในหน้าต่างหลักเป็น child webview `work-site` แบบ unprivileged, HTTPS-only ตาม allowlist
 
 ## ยังไม่รวม
 

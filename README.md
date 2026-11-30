@@ -2,7 +2,7 @@
 
 โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10 / Windows 11 (64-bit x86_64)** — เปิดกล้องเว็บแคม/USB, สแกนบาร์โค้ด/QR เพื่อเริ่ม–จบคลิปอัดวิดีโอ H.264 MP4 ลงเครื่อง และจัดเก็บ metadata ใน SQLite พร้อมตรวจย้อนหลังได้ทันที
 
-**ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding · รองรับทั้ง **กล้อง USB / เว็บแคม** และ **กล้อง CCTV (RTSP / RTSPS / HTTP / HTTPS URL)** (bundle FFmpeg LGPL มาในตัวติดตั้งสำหรับโหมด CCTV) · ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · อัปเกรดด้วยการติดตั้งทับได้ทันที + ตัวถอนการติดตั้ง (Uninstall) ที่คงไฟล์วิดีโอ/SQLite ไว้เสมอ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · เปิดหน้าต่างเว็บงานแยกแบบ unprivileged สำหรับระบบ EFLOW (`cloudapp.eflowsys.com`)
+**ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding · รองรับทั้ง **กล้อง USB / เว็บแคม** และ **กล้อง CCTV (RTSP / RTSPS / HTTP / HTTPS URL)** (bundle FFmpeg LGPL มาในตัวติดตั้งสำหรับโหมด CCTV) · ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · อัปเกรดด้วยการติดตั้งทับได้ทันที + ตัวถอนการติดตั้ง (Uninstall) ที่คงไฟล์วิดีโอ/SQLite ไว้เสมอ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · ลงนาม record + audit log และจบคลิปอัตโนมัติเมื่อถึงเวลาสูงสุด/ดิสก์ใกล้เต็ม/กล้องหลุด · แสดงเว็บงาน EFLOW (`cloudapp.eflowsys.com`) ฝังในหน้าต่างหลักแบบ unprivileged
 
 > สถานะ: **v1.0.10 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยรอบ 1–4 (`docs/06`–[`docs/09-security-review.md`](docs/09-security-review.md))
 
@@ -13,7 +13,7 @@
 3. เปิด **Packing Cam** → ไปที่แท็บ **ตั้งค่า**:
    - เลือกกล้อง, ความละเอียด, FPS, ชื่อผู้บันทึก/สถานี
    - กำหนดหรือเปลี่ยนโฟลเดอร์เก็บไฟล์วิดีโอได้ตลอดเวลา (คลิปเก่ายังเล่นได้)
-   - ใส่ URL เว็บงาน (`https://...`) หากใช้ **EFLOW (`cloudapp.eflowsys.com`)** กดปุ่ม **เปิดหน้าต่างเว็บงาน** เพื่อให้คุกกี้และเซสชันล็อกอินทำงานแบบ first-party
+   - ใส่ URL เว็บงาน (`https://...` ตาม allowlist) เช่น **EFLOW (`cloudapp.eflowsys.com`)** แล้วกดบันทึก — เว็บงานจะแสดงในพื้นที่ด้านซ้ายของหน้าต่างหลักโดยตรง (คุกกี้/เซสชันทำงานแบบ first-party)
 
 ## คำสั่งสำหรับนักพัฒนา
 
@@ -32,7 +32,8 @@
 - [Requirements](docs/01-requirements.md) · [Architecture](docs/02-architecture.md) · [Tauri Commands & Media Contract](docs/03-api.md)
 - [แผนพอร์ต Windows 64-bit (Rust + Tauri v2)](docs/04-windows-rust-port-plan.md)
 - [คู่มือ Self-Signed Code Signing ใช้ภายในองค์กร](docs/05-self-signed-code-signing.md)
-- [Security & Code Review](docs/06-security-review.md)
+- Security & Code Review: [รอบ 1](docs/06-security-review.md) · [รอบ 2](docs/07-security-review.md) · [รอบ 3](docs/08-security-review.md) · [รอบ 4](docs/09-security-review.md) · [รอบ 5](docs/10-security-review.md)
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
 
 ## โครงสร้างโปรเจกต์
 

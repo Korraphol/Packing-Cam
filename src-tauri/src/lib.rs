@@ -1,21 +1,43 @@
 pub mod commands;
 pub mod config;
 pub mod db;
+pub mod integrity;
+pub mod logging;
 pub mod media_server;
 pub mod recorder;
 pub mod retention;
 pub mod uninstall;
 
 use commands::AppState;
-use config::AppConfig;
+use config::{logs_dir, record_key_path, AppConfig};
 use db::Database;
+use integrity::RecordSigner;
 use recorder::CameraEngine;
 use std::fs;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tauri::{
     webview::{NewWindowResponse, PermissionResponse},
     Emitter, Manager, WindowEvent,
 };
+
+/// How long app exit waits for an in-progress clip to be finalized and hashed.
+const EXIT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Shows a native error box (the release build has no console) and exits.
+fn fatal_startup_error(message: &str) -> ! {
+    tracing::error!("startup failed: {message}");
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Packing Cam")
+        .set_description(format!(
+            "เปิดโปรแกรม Packing Cam ไม่สำเร็จ\n\n{message}\n\nรายละเอียดเพิ่มเติมอยู่ในไฟล์ log ที่ {}",
+            logs_dir().display()
+        ))
+        .set_buttons(rfd::MessageButtons::Ok)
+        .show();
+    std::process::exit(1);
+}
 
 fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
     let scheme = url.scheme();
@@ -41,32 +63,45 @@ fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt::try_init();
+    logging::init(&logs_dir());
+    tracing::info!("Packing Cam v{} starting", env!("CARGO_PKG_VERSION"));
 
     let cfg = AppConfig::load();
     if let Err(err) = fs::create_dir_all(&cfg.video_dir) {
         tracing::warn!("failed to create video_dir {:?}: {err}", cfg.video_dir);
     }
 
-    let db = Arc::new(Database::open(&cfg.db_file).expect("failed to initialize SQLite database"));
-    let _ = db.import_legacy_sidecars(&cfg.video_dir);
+    let (signer, rotated_reason) = RecordSigner::load_or_rotate(&record_key_path())
+        .unwrap_or_else(|err| fatal_startup_error(&format!("กุญแจลงนามคลิป: {err}")));
+    let db = Arc::new(
+        Database::open(&cfg.db_file, signer)
+            .unwrap_or_else(|err| fatal_startup_error(&format!("ฐานข้อมูล SQLite: {err}"))),
+    );
+    if let Some(reason) = rotated_reason {
+        tracing::warn!("record signing key rotated: {reason}");
+        let _ = db.log_event("key_rotated", None, "", &reason);
+    }
+    // Hashing legacy/untracked clips can take a while; never block the window on it.
+    commands::spawn_background_import(db.clone(), cfg.video_dir.clone());
 
     let video_dir = Arc::new(RwLock::new(cfg.video_dir.clone()));
-    let engine = CameraEngine::new();
+    let engine = Arc::new(CameraEngine::new());
     let preview_rx = engine.preview_receiver();
 
-    let (media_handle, retention_days) = tauri::async_runtime::block_on(async {
-        let handle = media_server::start_media_server(video_dir.clone(), db.clone(), preview_rx)
-            .await
-            .expect("failed to start local media server");
+    let media_result = tauri::async_runtime::block_on(async {
+        let handle =
+            media_server::start_media_server(video_dir.clone(), db.clone(), preview_rx).await?;
         retention::spawn_retention_task(db.clone(), video_dir.clone(), cfg.retention_days);
-        (handle, cfg.retention_days)
+        Ok::<_, String>(handle)
     });
+    let media_handle = media_result
+        .unwrap_or_else(|err| fatal_startup_error(&format!("local media server: {err}")));
 
     tracing::info!(
-        "Packing Cam desktop backend ready (media={}, retention={}d)",
+        "Packing Cam desktop backend ready (media={}, retention={}d, max_clip={}min)",
         media_handle.base_url,
-        retention_days
+        cfg.retention_days,
+        cfg.max_recording_minutes
     );
 
     let state = AppState {
@@ -77,6 +112,7 @@ pub fn run() {
         media_base_url: media_handle.base_url,
         media_token: media_handle.token,
         last_work_webview_url: Mutex::new(String::new()),
+        uninstall_method: uninstall::uninstall_method_name(),
     };
 
     tauri::Builder::default()
@@ -119,7 +155,8 @@ pub fn run() {
                     .auto_resize()
                     .on_navigation(is_allowed_main_navigation)
                     .on_new_window(|_url, _features| NewWindowResponse::Deny)
-                    .on_permission_request(|_webview, _kind| PermissionResponse::Deny),
+                    .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
+                    .on_download(|_webview, _event| false),
                 tauri::LogicalPosition::new(0.0, 0.0),
                 tauri::LogicalSize::new(1360.0, 860.0),
             )?;
@@ -138,6 +175,7 @@ pub fn run() {
             commands::open_video_in_explorer,
             commands::export_video_as,
             commands::verify_video_integrity,
+            commands::verify_audit_log,
             commands::pick_video_dir,
             commands::open_video_dir,
             commands::set_video_dir,
@@ -150,7 +188,18 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                app_handle.state::<AppState>().engine.shutdown();
+                // Finalize a clip that is still recording (e.g. Windows sign-out or
+                // shutdown) so the evidence file stays playable and is recorded in SQLite.
+                let state = app_handle.state::<AppState>();
+                match state.engine.shutdown_and_wait(EXIT_FINALIZE_TIMEOUT) {
+                    Some(Ok(completed)) => {
+                        if let Err(err) = commands::persist_completed(&state, completed) {
+                            tracing::warn!("saving clip on exit failed: {err}");
+                        }
+                    }
+                    Some(Err(err)) => tracing::warn!("finalizing clip on exit failed: {err}"),
+                    None => {}
+                }
             }
         });
 }

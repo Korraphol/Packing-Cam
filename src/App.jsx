@@ -25,6 +25,11 @@ import {
   verifyVideoIntegrity,
 } from './lib/api.js'
 import { validateCctvUrl } from './lib/cctvUrl.js'
+import {
+  describeAutoStopReason,
+  describeRecordSignature,
+  formatMaxRecording,
+} from './lib/recordingStatus.js'
 import { isTauriRuntime } from './lib/tauri.js'
 import { EFLOW_HOST, clearWorkUrl, loadWorkUrl } from './lib/workUrl.js'
 
@@ -104,6 +109,7 @@ export default function App() {
   const startedAtRef = useRef(0)
   const processingRef = useRef(false)
   const handleScanRef = useRef(null)
+  const searchRef = useRef('')
 
   const [runtimeInfo, setRuntimeInfo] = useState(null)
   const [runtimeLoaded, setRuntimeLoaded] = useState(false)
@@ -149,6 +155,10 @@ export default function App() {
     saveSettings({ deviceId, operator, station, resolutionId, fps })
   }, [deviceId, operator, station, resolutionId, fps])
 
+  useEffect(() => {
+    searchRef.current = search
+  }, [search])
+
   async function refreshRuntimeInfo() {
     try {
       const info = await getRuntimeInfo()
@@ -190,44 +200,68 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return undefined
-    let unlistenClose = null
-    let unlistenDisconnect = null
+    const unlisteners = []
     let cancelled = false
 
-    listen('recording-close-blocked', () => {
+    function subscribe(eventName, handler) {
+      listen(eventName, handler)
+        .then((fn) => {
+          if (cancelled) {
+            fn()
+          } else {
+            unlisteners.push(fn)
+          }
+        })
+        .catch(() => {})
+    }
+
+    subscribe('recording-close-blocked', () => {
       setError('กรุณาจบคลิปที่กำลังอัดอยู่ก่อนปิดโปรแกรม เพื่อป้องกันไฟล์เสียหาย')
       setActiveTab('capture')
     })
-      .then((fn) => {
-        if (cancelled) {
-          fn()
-        } else {
-          unlistenClose = fn
-        }
-      })
-      .catch(() => {})
 
-    listen('camera-disconnected', (event) => {
+    subscribe('camera-disconnected', (event) => {
       setReady(false)
       setError(
         typeof event.payload === 'string' && event.payload
           ? event.payload
-          : 'สัญญาณกล้อง CCTV ขาดการเชื่อมต่อ กรุณากดเชื่อมต่อใหม่',
+          : 'สัญญาณกล้องขาดการเชื่อมต่อ กรุณาตรวจสอบกล้องแล้วกดลองใหม่',
       )
     })
-      .then((fn) => {
-        if (cancelled) {
-          fn()
-        } else {
-          unlistenDisconnect = fn
-        }
-      })
-      .catch(() => {})
+
+    // The backend stopped the clip by itself (time limit, low disk, camera lost).
+    subscribe('recording-auto-stopped', (event) => {
+      const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
+      const reasonText = describeAutoStopReason(payload.reason)
+      recordingRef.current = false
+      activeOrderRef.current = ''
+      processingRef.current = false
+      setRecording(false)
+      setSaving(false)
+      setActiveOrder('')
+      setActiveTab('capture')
+      if (payload.video) {
+        selectVideo(payload.video)
+        setScanNotice(`${reasonText} — บันทึกคลิป ${payload.video.order} แล้ว`)
+      } else {
+        setScanNotice('')
+      }
+      if (payload.error) {
+        setError(`${reasonText}: ${payload.error}`)
+      }
+      void refreshHistory(searchRef.current, 0, false)
+      void refreshRuntimeInfo()
+    })
+
+    subscribe('recording-warning', (event) => {
+      if (typeof event.payload === 'string' && event.payload) {
+        setError(event.payload)
+      }
+    })
 
     return () => {
       cancelled = true
-      if (unlistenClose) unlistenClose()
-      if (unlistenDisconnect) unlistenDisconnect()
+      unlisteners.forEach((fn) => fn())
     }
   }, [])
 
@@ -288,7 +322,13 @@ export default function App() {
           width: actual.width,
           height: actual.height,
           frameRate: actual.fps,
+          label: actual.deviceLabel || '',
         })
+        if (actual.deviceFallback) {
+          setScanNotice(
+            `ไม่พบกล้องที่เลือกไว้ จึงใช้ "${actual.deviceLabel || 'กล้องตัวแรก'}" แทน — กรุณาตรวจสอบมุมกล้องหรือเลือกกล้องใหม่ในแท็บ ตั้งค่า`,
+          )
+        }
         setReady(true)
       } catch (err) {
         if (!cancelled) {
@@ -681,7 +721,7 @@ export default function App() {
                   </label>
                   <span className="actual-video">
                     {actualVideo
-                      ? `${actualVideo.width}×${actualVideo.height} · ${Math.round(actualVideo.frameRate)} fps`
+                      ? `${actualVideo.label ? `${actualVideo.label} · ` : ''}${actualVideo.width}×${actualVideo.height} · ${Math.round(actualVideo.frameRate)} fps`
                       : 'ยังไม่ทราบค่าจริง'}
                   </span>
                 </div>
@@ -806,6 +846,10 @@ export default function App() {
                   recording={recording}
                   saving={saving}
                   onLaunchUninstall={launchUninstaller}
+                  maxRecordingMinutes={runtimeInfo?.maxRecordingMinutes}
+                  recoveredFiles={runtimeInfo?.recoveredFiles ?? 0}
+                  videoDir={runtimeInfo?.videoDir || ''}
+                  logDir={runtimeInfo?.logDir || ''}
                 />
               </div>
             )}
@@ -821,7 +865,13 @@ export default function App() {
                   </p>
                   <p className="scan-hint">
                     {recording
-                      ? `${formatElapsed(elapsed)} · สแกนอีกครั้งเพื่อจบคลิป`
+                      ? [
+                          formatElapsed(elapsed),
+                          'สแกนอีกครั้งเพื่อจบคลิป',
+                          formatMaxRecording(runtimeInfo?.maxRecordingMinutes),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')
                       : 'ยิงด้วยเครื่องสแกนบาร์โค้ด USB หรือพิมพ์เลขออเดอร์'}
                   </p>
                 </div>
@@ -884,6 +934,17 @@ export default function App() {
                           {verifyResult.valid
                             ? '✓ ไฟล์สมบูรณ์ (SHA-256 ตรงกับที่บันทึก)'
                             : '✕ คำเตือน: ไฟล์ถูกแก้ไขหรือไม่ตรงกับ SHA-256 เดิม'}
+                        </p>
+                      )}
+                      {verifyResult?.recordSignature && (
+                        <p
+                          className={
+                            describeRecordSignature(verifyResult.recordSignature).ok
+                              ? 'sha-status-ok'
+                              : 'sha-status-bad'
+                          }
+                        >
+                          {describeRecordSignature(verifyResult.recordSignature).text}
                         </p>
                       )}
                       {exportMessage && <p className="work-site-ok">{exportMessage}</p>}

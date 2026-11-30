@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -111,6 +113,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -230,6 +234,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Download Windows installers and checksums
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -260,7 +266,7 @@ jobs:
             ''
             '### วิธีใช้งานเบื้องต้น'
             '1. ดาวน์โหลดไฟล์ `Packing.Cam_*_x64-setup.exe` และตรวจสอบ SHA-256 กับ `SHA256SUMS.txt`'
-            '2. หากใช้งานภายในและมีไฟล์ `.cer` ขององค์กร ให้ติดตั้ง `.cer` ก่อน (ดู `docs/05-self-signed-code-signing.md`) หรือกด **More info -> Run anyway**'
+            '2. ตรวจว่าไฟล์ติดตั้งมีลายเซ็นดิจิทัลของผู้เผยแพร่ที่คาดไว้ (คลิกขวา -> Properties -> Digital Signatures) และหากใช้งานภายในด้วยใบรับรองขององค์กร ให้ติดตั้ง `.cer` ก่อนตาม `docs/05-self-signed-code-signing.md` — **อย่ากด Run anyway กับไฟล์ที่ไม่มีลายเซ็นหรือ SHA-256 ไม่ตรง**'
             '3. เปิดโปรแกรม -> ไปที่แท็บ **ตั้งค่า** เพื่อเลือกกล้อง, ความละเอียด, ชื่อสถานี, โฟลเดอร์เก็บวิดีโอ และลิงก์เว็บงาน (HTTPS)'
           ) -join "`n"
 

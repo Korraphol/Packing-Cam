@@ -31,6 +31,10 @@ pub struct ActualCameraFormat {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Friendly name of the device that was actually opened.
+    pub device_label: String,
+    /// `true` when the saved USB camera was not found and another one was opened instead.
+    pub device_fallback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +46,8 @@ pub struct RecordingMeta {
     pub final_path: PathBuf,
     pub rel_path: String,
     pub base_dir: PathBuf,
+    /// Auto-stop the clip after this many seconds (0 = no limit).
+    pub max_duration_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,8 +63,13 @@ pub struct CompletedRecording {
     pub fps: u32,
     pub duration_ms: u64,
     pub bytes: u64,
+    /// Clip start time (RFC 3339, UTC).
     pub created_at: String,
+    /// Clip stop time (RFC 3339, UTC).
+    pub ended_at: String,
     pub sha256: String,
+    /// Number of frames the encoder rejected while recording.
+    pub write_errors: u32,
 }
 
 pub fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
@@ -105,8 +116,9 @@ enum EngineCommand {
     StopRecording {
         reply: Sender<Result<CompletedRecording, String>>,
     },
+    /// Finalizes any active clip, releases the camera, and stops the capture thread.
     Shutdown {
-        reply: Option<Sender<()>>,
+        reply: Sender<Option<Result<CompletedRecording, String>>>,
     },
 }
 
@@ -153,14 +165,18 @@ impl CameraEngine {
         }
     }
 
-    pub fn shutdown(&self) {
-        let _ = self.send(EngineCommand::Shutdown { reply: None });
-    }
-
-    pub fn shutdown_and_wait(&self, timeout: std::time::Duration) {
+    /// Stops the capture thread. If a clip was being recorded it is finalized first and
+    /// returned so the caller can store its metadata. Returns `None` when nothing was
+    /// recording, the thread already exited, or the timeout elapsed.
+    pub fn shutdown_and_wait(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<Result<CompletedRecording, String>> {
         let (tx, rx) = mpsc::channel();
-        if self.send(EngineCommand::Shutdown { reply: Some(tx) }).is_ok() {
-            let _ = rx.recv_timeout(timeout);
+        if self.send(EngineCommand::Shutdown { reply: tx }).is_ok() {
+            rx.recv_timeout(timeout).ok().flatten()
+        } else {
+            None
         }
     }
 
@@ -231,8 +247,10 @@ impl CameraEngine {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
-    use crate::config::redact_url_credentials;
-    use chrono::Utc;
+    use crate::config::{disk_free_bytes, redact_url_credentials, rename_with_retry_for};
+    use crate::db::RECOVERED_DIR_NAME;
+    use crate::retention::unique_recovered_path;
+    use chrono::{DateTime, Utc};
     use std::ffi::c_void;
     use std::fs;
     use std::io::Read;
@@ -269,6 +287,20 @@ mod platform {
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    // MF_SOURCE_READER_FLAG values from mfreadwrite.h.
+    const READERF_ERROR: u32 = 0x0000_0001;
+    const READERF_ENDOFSTREAM: u32 = 0x0000_0002;
+    const READERF_CURRENTMEDIATYPECHANGED: u32 = 0x0000_0020;
+
+    /// How long `ReadSample` may keep failing before the USB camera is treated as lost.
+    const USB_READ_FAILURE_GRACE: Duration = Duration::from_secs(2);
+    const DISK_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+    /// Auto-stop the clip before the disk is completely full so `Finalize` can succeed.
+    const MIN_RECORDING_FREE_BYTES: u64 = 200 * 1024 * 1024;
+    const PREVIEW_MAX_WIDTH: u32 = 960;
+    const FINAL_RENAME_ATTEMPTS: u32 = 40;
+    const FINAL_RENAME_DELAY: Duration = Duration::from_millis(50);
 
     struct ComGuard {
         should_uninit_com: bool,
@@ -452,9 +484,31 @@ mod platform {
         meta: RecordingMeta,
         tmp_path: PathBuf,
         started_at: Instant,
+        started_wall: DateTime<Utc>,
         first_sample_ts: Option<i64>,
         last_rel_ts: Option<i64>,
         format: ActualCameraFormat,
+        write_errors: u32,
+        last_disk_check: Instant,
+        max_duration: Option<Duration>,
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum LoopControl {
+        Continue,
+        Exit,
+    }
+
+    fn app_handle_clone(
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+    ) -> Option<tauri::AppHandle> {
+        app_handle.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    fn emit_event(app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>, event: &str, payload: String) {
+        if let Some(handle) = app_handle_clone(app_handle) {
+            let _ = handle.emit(event, payload);
+        }
     }
 
     fn read_attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
@@ -702,7 +756,13 @@ mod platform {
         match first_frame {
             Ok(_) => Ok(ActiveCamera {
                 source: ActiveSource::Cctv(cctv),
-                format: ActualCameraFormat { width, height, fps },
+                format: ActualCameraFormat {
+                    width,
+                    height,
+                    fps,
+                    device_label: "CCTV".to_string(),
+                    device_fallback: false,
+                },
                 explicit_top_down_stride: true,
             }),
             Err(_) => {
@@ -751,12 +811,17 @@ mod platform {
                     break;
                 }
             }
+            // The saved camera is gone (unplugged or moved to another port): open the
+            // first one but report it so the UI can warn the operator.
+            let device_fallback = selected.is_none() && !config.device_id.is_empty();
             if selected.is_none() {
-                selected = slice.first().and_then(|x| x.as_ref());
+                selected = slice.iter().flatten().next();
             }
 
-            let source: IMFMediaSource = selected
-                .ok_or_else(|| "ไม่พบกล้องที่เลือก".to_string())?
+            let activate = selected.ok_or_else(|| "ไม่พบกล้องที่เลือก".to_string())?;
+            let device_label = read_attr_string(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                .unwrap_or_else(|| "กล้อง USB".to_string());
+            let source: IMFMediaSource = activate
                 .ActivateObject()
                 .map_err(|e| format!("เปิดใช้งานกล้องไม่สำเร็จ: {e}"))?;
             drop(arr);
@@ -830,9 +895,32 @@ mod platform {
 
             Ok(ActiveCamera {
                 source: ActiveSource::Usb { reader, stride },
-                format: ActualCameraFormat { width, height, fps },
+                format: ActualCameraFormat {
+                    width,
+                    height,
+                    fps,
+                    device_label,
+                    device_fallback,
+                },
                 explicit_top_down_stride: false,
             })
+        }
+    }
+
+    /// Re-reads frame size and stride after `MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED`.
+    fn read_usb_media_layout(reader: &IMFSourceReader) -> Option<(u32, u32, i32)> {
+        unsafe {
+            let actual = reader
+                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                .ok()?;
+            let frame_size = actual.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            let width = (frame_size >> 32) as u32;
+            let height = (frame_size & 0xFFFF_FFFF) as u32;
+            let stride = actual
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map(|v| v as i32)
+                .unwrap_or_else(|_| width.saturating_mul(4) as i32);
+            Some((width, height, stride))
         }
     }
 
@@ -954,37 +1042,91 @@ mod platform {
 
             tmp_guard.disarm();
 
+            let max_duration = (meta.max_duration_secs > 0)
+                .then_some(Duration::from_secs(meta.max_duration_secs));
             Ok(ActiveRecording {
                 writer,
                 stream_index,
                 meta,
                 tmp_path,
                 started_at: Instant::now(),
+                started_wall: Utc::now(),
                 first_sample_ts: None,
                 last_rel_ts: None,
                 format: format.clone(),
+                write_errors: 0,
+                last_disk_check: Instant::now(),
+                max_duration,
             })
         }
     }
 
+    /// Moves an unfinalized temp file into `<base_dir>/recovered/` so it is never
+    /// deleted automatically. Returns where the file ended up.
+    fn preserve_failed_recording(tmp_path: &Path, base_dir: &Path) -> String {
+        let stem = tmp_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| {
+                n.trim_start_matches(".pcam-")
+                    .trim_end_matches(".tmp.mp4")
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "clip".to_string());
+        let dir = base_dir.join(RECOVERED_DIR_NAME);
+        if fs::create_dir_all(&dir).is_ok() {
+            let target = unique_recovered_path(&dir, &format!("{stem}.incomplete"));
+            if rename_with_retry_for(tmp_path, &target, 20, FINAL_RENAME_DELAY).is_ok() {
+                return target.display().to_string();
+            }
+        }
+        tmp_path.display().to_string()
+    }
+
+    /// Finalizes the MP4, moves it to its final name, and hashes it. A file that was
+    /// written successfully is never deleted here: on failure it stays on disk (or in
+    /// `recovered/`) and the error says where.
     fn finish_sink_writer(rec: ActiveRecording) -> Result<CompletedRecording, String> {
-        let duration_ms = rec.started_at.elapsed().as_millis() as u64;
+        let ended_wall = Utc::now();
+        let wall_ms = rec.started_at.elapsed().as_millis() as u64;
+        let frame_ms = 1000 / u64::from(rec.format.fps.max(1));
+        let duration_ms = rec
+            .last_rel_ts
+            .map(|ts| (ts.max(0) as u64) / 10_000 + frame_ms)
+            .filter(|ms| *ms > 0)
+            .unwrap_or(wall_ms);
+
         let finalize_res = unsafe { rec.writer.Finalize() };
         drop(rec.writer);
         if let Err(e) = finalize_res {
-            let _ = fs::remove_file(&rec.tmp_path);
-            return Err(format!("ปิดไฟล์ MP4 ไม่สำเร็จ: {e}"));
+            let kept = preserve_failed_recording(&rec.tmp_path, &rec.meta.base_dir);
+            return Err(format!(
+                "ปิดไฟล์ MP4 ไม่สำเร็จ: {e} — เก็บไฟล์ส่วนที่บันทึกได้ไว้ที่ {kept}"
+            ));
         }
 
-        if let Err(err) = fs::rename(&rec.tmp_path, &rec.meta.final_path) {
-            let _ = fs::remove_file(&rec.tmp_path);
-            return Err(format!("ย้ายไฟล์ MP4 ไปปลายทางไม่สำเร็จ: {err}"));
+        if let Err(err) = rename_with_retry_for(
+            &rec.tmp_path,
+            &rec.meta.final_path,
+            FINAL_RENAME_ATTEMPTS,
+            FINAL_RENAME_DELAY,
+        ) {
+            return Err(format!(
+                "ย้ายไฟล์ MP4 ไปปลายทางไม่สำเร็จ: {err} — ไฟล์ที่บันทึกเสร็จแล้วยังอยู่ที่ {} และจะถูกย้ายไปโฟลเดอร์ {RECOVERED_DIR_NAME} อัตโนมัติ",
+                rec.tmp_path.display()
+            ));
         }
 
+        let keep_note = format!(
+            "ไฟล์คลิปอยู่ที่ {} และจะถูกนำเข้าฐานข้อมูลอัตโนมัติเมื่อเปิดโปรแกรมครั้งถัดไป",
+            rec.meta.final_path.display()
+        );
         let bytes = fs::metadata(&rec.meta.final_path)
-            .map_err(|e| format!("อ่านขนาดไฟล์ MP4 ไม่สำเร็จ: {e}"))?
+            .map_err(|e| format!("อ่านขนาดไฟล์ MP4 ไม่สำเร็จ: {e} — {keep_note}"))?
             .len();
-        let sha256 = compute_file_sha256(&rec.meta.final_path)?;
+        let sha256 = compute_file_sha256(&rec.meta.final_path)
+            .map_err(|e| format!("{e} — {keep_note}"))?;
 
         Ok(CompletedRecording {
             rel_path: rec.meta.rel_path,
@@ -997,18 +1139,22 @@ mod platform {
             fps: rec.format.fps,
             duration_ms,
             bytes,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: rec.started_wall.to_rfc3339(),
+            ended_at: ended_wall.to_rfc3339(),
             sha256,
+            write_errors: rec.write_errors,
         })
     }
 
+    /// Encodes a downscaled (≤ `PREVIEW_MAX_WIDTH` px wide) JPEG for the live preview so
+    /// 1440p/4K frames do not stall the capture thread.
     fn encode_bgra_preview_jpeg(
         slice: &[u8],
         width: u32,
         height: u32,
         stride: i32,
     ) -> Option<Vec<u8>> {
-        if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        if width == 0 || height == 0 {
             return None;
         }
         let row_bytes = stride.unsigned_abs() as usize;
@@ -1021,10 +1167,18 @@ mod platform {
             return None;
         }
 
-        let rgb_len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+        let step = width.div_ceil(PREVIEW_MAX_WIDTH).max(1) as usize;
+        let out_w = (width as usize).div_ceil(step);
+        let out_h = (height as usize).div_ceil(step);
+        if out_w > u16::MAX as usize || out_h > u16::MAX as usize {
+            return None;
+        }
+
+        let rgb_len = out_w.checked_mul(out_h)?.checked_mul(3)?;
         let mut rgb = Vec::with_capacity(rgb_len);
         let bottom_up = stride < 0;
-        for y in 0..(height as usize) {
+        for out_y in 0..out_h {
+            let y = out_y * step;
             let src_y = if bottom_up {
                 (height as usize) - 1 - y
             } else {
@@ -1033,7 +1187,7 @@ mod platform {
             let start = src_y.checked_mul(row_bytes)?;
             let end = start.checked_add(row_width_bytes)?;
             let row = slice.get(start..end)?;
-            for px in row.as_chunks::<4>().0 {
+            for px in row.as_chunks::<4>().0.iter().step_by(step) {
                 rgb.push(px[2]); // R
                 rgb.push(px[1]); // G
                 rgb.push(px[0]); // B
@@ -1043,7 +1197,7 @@ mod platform {
         let mut out = Vec::new();
         let encoder = jpeg_encoder::Encoder::new(&mut out, 70);
         encoder
-            .encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
+            .encode(&rgb, out_w as u16, out_h as u16, jpeg_encoder::ColorType::Rgb)
             .ok()?;
         Some(out)
     }
@@ -1104,6 +1258,143 @@ mod platform {
         ts
     }
 
+    fn note_write_error(
+        rec: &mut ActiveRecording,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        err: &windows::core::Error,
+    ) {
+        rec.write_errors = rec.write_errors.saturating_add(1);
+        // Throttle: a failing encoder would otherwise log on every frame.
+        if rec.write_errors == 1 || rec.write_errors.is_multiple_of(300) {
+            tracing::warn!("WriteSample error #{}: {err}", rec.write_errors);
+        }
+        if rec.write_errors == 1 {
+            emit_event(
+                app_handle,
+                "recording-warning",
+                format!(
+                    "เขียนเฟรมวิดีโอลงไฟล์ไม่สำเร็จ ({err}) — คลิปนี้อาจมีเฟรมขาดหาย กรุณาตรวจสอบพื้นที่ดิสก์และกล้อง"
+                ),
+            );
+        }
+    }
+
+    /// Returns why the active clip must be stopped automatically, if at all.
+    fn recording_limit_reason(rec: &mut ActiveRecording) -> Option<&'static str> {
+        if let Some(max) = rec.max_duration {
+            if rec.started_at.elapsed() >= max {
+                return Some("max_duration");
+            }
+        }
+        if rec.last_disk_check.elapsed() >= DISK_CHECK_INTERVAL {
+            rec.last_disk_check = Instant::now();
+            if let Some(free) = disk_free_bytes(&rec.meta.base_dir) {
+                if free < MIN_RECORDING_FREE_BYTES {
+                    return Some("disk_low");
+                }
+            }
+        }
+        None
+    }
+
+    /// Finalizes the active clip without a command from the UI and hands the result to
+    /// the command layer, which stores it and notifies the frontend.
+    fn auto_stop_recording(
+        recording: &mut Option<ActiveRecording>,
+        recording_flag: &AtomicBool,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        reason: &'static str,
+    ) {
+        let Some(rec) = recording.take() else {
+            return;
+        };
+        recording_flag.store(false, Ordering::Release);
+        let result = finish_sink_writer(rec);
+        match app_handle_clone(app_handle) {
+            Some(handle) => crate::commands::handle_auto_stopped(&handle, reason, result),
+            None => tracing::warn!(
+                "recording auto-stopped ({reason}) before the app handle was attached: {:?}",
+                result.as_ref().err()
+            ),
+        }
+    }
+
+    fn handle_command(
+        cmd: EngineCommand,
+        camera: &mut Option<ActiveCamera>,
+        recording: &mut Option<ActiveRecording>,
+        recording_flag: &AtomicBool,
+    ) -> LoopControl {
+        match cmd {
+            EngineCommand::ListCameras { reply } => {
+                let _ = reply.send(list_cameras_on_thread());
+            }
+            EngineCommand::StartCamera { config, reply } => {
+                if recording.is_some() {
+                    let _ = reply.send(Err(
+                        "กรุณาจบคลิปก่อนเปลี่ยนกล้องหรือความละเอียด".to_string(),
+                    ));
+                    return LoopControl::Continue;
+                }
+                *camera = None;
+                match open_camera(&config) {
+                    Ok(cam) => {
+                        let fmt = cam.format.clone();
+                        *camera = Some(cam);
+                        let _ = reply.send(Ok(fmt));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            EngineCommand::StopCamera { reply } => {
+                if recording.is_some() {
+                    let _ = reply.send(Err("กรุณาจบคลิปก่อนปิดกล้อง".to_string()));
+                    return LoopControl::Continue;
+                }
+                *camera = None;
+                let _ = reply.send(Ok(()));
+            }
+            EngineCommand::StartRecording { meta, reply } => {
+                if recording.is_some() {
+                    let _ = reply.send(Err("กำลังอัดวิดีโออยู่แล้ว".to_string()));
+                    return LoopControl::Continue;
+                }
+                let Some(cam) = camera.as_ref() else {
+                    let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
+                    return LoopControl::Continue;
+                };
+                match begin_sink_writer(meta, &cam.format, cam.explicit_top_down_stride) {
+                    Ok(rec) => {
+                        *recording = Some(rec);
+                        recording_flag.store(true, Ordering::Release);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(err) => {
+                        let _ = reply.send(Err(err));
+                    }
+                }
+            }
+            EngineCommand::StopRecording { reply } => {
+                let Some(rec) = recording.take() else {
+                    let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
+                    return LoopControl::Continue;
+                };
+                recording_flag.store(false, Ordering::Release);
+                let _ = reply.send(finish_sink_writer(rec));
+            }
+            EngineCommand::Shutdown { reply } => {
+                let completed = recording.take().map(finish_sink_writer);
+                recording_flag.store(false, Ordering::Release);
+                *camera = None;
+                let _ = reply.send(completed);
+                return LoopControl::Exit;
+            }
+        }
+        LoopControl::Continue
+    }
+
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
         preview_tx: watch::Sender<Vec<u8>>,
@@ -1121,81 +1412,33 @@ mod platform {
         let mut camera: Option<ActiveCamera> = None;
         let mut recording: Option<ActiveRecording> = None;
         let mut last_preview = Instant::now() - Duration::from_secs(1);
+        let mut usb_failing_since: Option<Instant> = None;
 
         'outer: loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
-                match cmd {
-                    EngineCommand::ListCameras { reply } => {
-                        let _ = reply.send(list_cameras_on_thread());
-                    }
-                    EngineCommand::StartCamera { config, reply } => {
-                        if recording.is_some() {
-                            let _ = reply.send(Err(
-                                "กรุณาจบคลิปก่อนเปลี่ยนกล้องหรือความละเอียด".to_string(),
-                            ));
-                            continue;
-                        }
-                        camera = None;
-                        match open_camera(&config) {
-                            Ok(cam) => {
-                                let fmt = cam.format.clone();
-                                camera = Some(cam);
-                                let _ = reply.send(Ok(fmt));
-                            }
-                            Err(err) => {
-                                let _ = reply.send(Err(err));
-                            }
-                        }
-                    }
-                    EngineCommand::StopCamera { reply } => {
-                        if recording.is_some() {
-                            let _ = reply.send(Err("กรุณาจบคลิปก่อนปิดกล้อง".to_string()));
-                            continue;
-                        }
-                        camera = None;
-                        let _ = reply.send(Ok(()));
-                    }
-                    EngineCommand::StartRecording { meta, reply } => {
-                        if recording.is_some() {
-                            let _ = reply.send(Err("กำลังอัดวิดีโออยู่แล้ว".to_string()));
-                            continue;
-                        }
-                        let Some(ref cam) = camera else {
-                            let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
-                            continue;
-                        };
-                        match begin_sink_writer(meta, &cam.format, cam.explicit_top_down_stride) {
-                            Ok(rec) => {
-                                recording = Some(rec);
-                                recording_flag.store(true, Ordering::Release);
-                                let _ = reply.send(Ok(()));
-                            }
-                            Err(err) => {
-                                let _ = reply.send(Err(err));
-                            }
-                        }
-                    }
-                    EngineCommand::StopRecording { reply } => {
-                        let Some(rec) = recording.take() else {
-                            let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
-                            continue;
-                        };
-                        recording_flag.store(false, Ordering::Release);
-                        let _ = reply.send(finish_sink_writer(rec));
-                    }
-                    EngineCommand::Shutdown { reply } => {
-                        drop(camera.take());
-                        drop(recording.take());
-                        recording_flag.store(false, Ordering::Release);
-                        if let Some(tx) = reply {
-                            let _ = tx.send(());
-                        }
-                        break 'outer;
-                    }
+                if handle_command(cmd, &mut camera, &mut recording, &recording_flag)
+                    == LoopControl::Exit
+                {
+                    break 'outer;
                 }
             }
 
-            let mut cctv_disconnected_msg: Option<String> = None;
+            if camera.is_none() {
+                match cmd_rx.recv() {
+                    Ok(cmd) => {
+                        if handle_command(cmd, &mut camera, &mut recording, &recording_flag)
+                            == LoopControl::Exit
+                        {
+                            break 'outer;
+                        }
+                    }
+                    Err(_) => break 'outer,
+                }
+                continue;
+            }
+
+            let mut disconnected_msg: Option<String> = None;
+            let mut stride_update: Option<i32> = None;
 
             if let Some(ref cam) = camera {
                 match cam.source {
@@ -1216,38 +1459,73 @@ mod platform {
                             )
                         };
 
-                        if let Ok(()) = read_res {
-                            if let Some(sample) = sample {
-                                if last_preview.elapsed() >= Duration::from_millis(66) {
-                                    if let Some(jpeg) = encode_sample_preview_jpeg(
-                                        &sample,
-                                        cam.format.width,
-                                        cam.format.height,
-                                        stride,
-                                    ) {
-                                        let _ = preview_tx.send(jpeg);
-                                        last_preview = Instant::now();
+                        match read_res {
+                            Ok(()) => {
+                                usb_failing_since = None;
+                                let mut active_stride = stride;
+                                if flags & (READERF_ERROR | READERF_ENDOFSTREAM) != 0 {
+                                    disconnected_msg = Some(
+                                        "กล้อง USB หยุดส่งภาพ (อาจถูกถอดสายหรือมีโปรแกรมอื่นใช้งาน) กรุณาตรวจสอบแล้วกด ลองใหม่"
+                                            .to_string(),
+                                    );
+                                } else if flags & READERF_CURRENTMEDIATYPECHANGED != 0 {
+                                    match read_usb_media_layout(reader) {
+                                        Some((w, h, s))
+                                            if w == cam.format.width && h == cam.format.height =>
+                                        {
+                                            stride_update = Some(s);
+                                            active_stride = s;
+                                        }
+                                        _ => {
+                                            disconnected_msg = Some(
+                                                "รูปแบบภาพจากกล้อง USB เปลี่ยนกะทันหัน กรุณากด ลองใหม่ เพื่อเชื่อมต่อกล้องอีกครั้ง"
+                                                    .to_string(),
+                                            );
+                                        }
                                     }
                                 }
 
-                                if let Some(ref mut rec) = recording {
-                                    let base = *rec.first_sample_ts.get_or_insert(timestamp);
-                                    let rel_ts = next_monotonic_rel_ts(
-                                        &mut rec.last_rel_ts,
-                                        timestamp - base,
-                                    );
-                                    unsafe {
-                                        let _ = sample.SetSampleTime(rel_ts);
-                                        if let Err(err) =
-                                            rec.writer.WriteSample(rec.stream_index, &sample)
-                                        {
-                                            tracing::warn!("WriteSample error: {err}");
+                                if disconnected_msg.is_none() {
+                                    if let Some(sample) = sample {
+                                        if last_preview.elapsed() >= Duration::from_millis(66) {
+                                            if let Some(jpeg) = encode_sample_preview_jpeg(
+                                                &sample,
+                                                cam.format.width,
+                                                cam.format.height,
+                                                active_stride,
+                                            ) {
+                                                let _ = preview_tx.send(jpeg);
+                                                last_preview = Instant::now();
+                                            }
+                                        }
+
+                                        if let Some(ref mut rec) = recording {
+                                            let base = *rec.first_sample_ts.get_or_insert(timestamp);
+                                            let rel_ts = next_monotonic_rel_ts(
+                                                &mut rec.last_rel_ts,
+                                                timestamp - base,
+                                            );
+                                            let write_res = unsafe {
+                                                let _ = sample.SetSampleTime(rel_ts);
+                                                rec.writer.WriteSample(rec.stream_index, &sample)
+                                            };
+                                            if let Err(err) = write_res {
+                                                note_write_error(rec, &app_handle, &err);
+                                            }
                                         }
                                     }
                                 }
                             }
-                        } else {
-                            thread::sleep(Duration::from_millis(10));
+                            Err(err) => {
+                                let since = *usb_failing_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= USB_READ_FAILURE_GRACE {
+                                    disconnected_msg = Some(format!(
+                                        "อ่านภาพจากกล้อง USB ไม่ได้ต่อเนื่อง ({err}) กรุณาตรวจสอบสายกล้องแล้วกด ลองใหม่"
+                                    ));
+                                } else {
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                            }
                         }
                     }
                     ActiveSource::Cctv(ref cctv) => {
@@ -1273,12 +1551,11 @@ mod platform {
                                     if let Some(sample) =
                                         create_bgra_mf_sample(&frame, rel_ts, dur_100ns)
                                     {
-                                        unsafe {
-                                            if let Err(err) =
-                                                rec.writer.WriteSample(rec.stream_index, &sample)
-                                            {
-                                                tracing::warn!("CCTV WriteSample error: {err}");
-                                            }
+                                        let write_res = unsafe {
+                                            rec.writer.WriteSample(rec.stream_index, &sample)
+                                        };
+                                        if let Err(err) = write_res {
+                                            note_write_error(rec, &app_handle, &err);
                                         }
                                     }
                                 }
@@ -1290,65 +1567,52 @@ mod platform {
                                     .lock()
                                     .map(|s| redact_url_credentials(s.trim()))
                                     .unwrap_or_default();
-                                let msg = if detail.is_empty() {
+                                disconnected_msg = Some(if detail.is_empty() {
                                     "สัญญาณกล้อง CCTV ขาดการเชื่อมต่อ กรุณาตรวจสอบเครือข่ายและกดเชื่อมต่อใหม่".to_string()
                                 } else {
                                     format!("สัญญาณกล้อง CCTV ขาดการเชื่อมต่อ: {detail}")
-                                };
-                                cctv_disconnected_msg = Some(msg);
+                                });
                             }
                         }
                     }
                 }
-                if let Some(msg) = cctv_disconnected_msg {
-                    camera = None;
-                    if let Ok(guard) = app_handle.lock() {
-                        if let Some(ref handle) = *guard {
-                            let _ = handle.emit("camera-disconnected", msg);
-                        }
-                    }
+            }
+
+            if let Some(new_stride) = stride_update {
+                if let Some(ActiveCamera {
+                    source: ActiveSource::Usb { stride, .. },
+                    ..
+                }) = camera.as_mut()
+                {
+                    *stride = new_stride;
                 }
-            } else {
-                match cmd_rx.recv() {
-                    Ok(cmd) => match cmd {
-                        EngineCommand::ListCameras { reply } => {
-                            let _ = reply.send(list_cameras_on_thread());
-                        }
-                        EngineCommand::StartCamera { config, reply } => match open_camera(&config) {
-                            Ok(cam) => {
-                                let fmt = cam.format.clone();
-                                camera = Some(cam);
-                                let _ = reply.send(Ok(fmt));
-                            }
-                            Err(err) => {
-                                let _ = reply.send(Err(err));
-                            }
-                        },
-                        EngineCommand::StopCamera { reply } => {
-                            let _ = reply.send(Ok(()));
-                        }
-                        EngineCommand::StartRecording { reply, .. } => {
-                            let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
-                        }
-                        EngineCommand::StopRecording { reply } => {
-                            let Some(rec) = recording.take() else {
-                                let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
-                                continue;
-                            };
-                            recording_flag.store(false, Ordering::Release);
-                            let _ = reply.send(finish_sink_writer(rec));
-                        }
-                        EngineCommand::Shutdown { reply } => {
-                            drop(recording.take());
-                            recording_flag.store(false, Ordering::Release);
-                            if let Some(tx) = reply {
-                                let _ = tx.send(());
-                            }
-                            break 'outer;
-                        }
-                    },
-                    Err(_) => break,
-                }
+            }
+
+            if let Some(msg) = disconnected_msg {
+                camera = None;
+                usb_failing_since = None;
+                emit_event(&app_handle, "camera-disconnected", msg);
+                // Keep what was captured so far instead of leaving an open clip with no
+                // camera behind it.
+                auto_stop_recording(
+                    &mut recording,
+                    &recording_flag,
+                    &app_handle,
+                    "camera_disconnected",
+                );
+                continue;
+            }
+
+            if let Some(reason) = recording.as_mut().and_then(recording_limit_reason) {
+                auto_stop_recording(&mut recording, &recording_flag, &app_handle, reason);
+            }
+        }
+
+        // The engine was dropped without a Shutdown command: finalize so the file stays
+        // playable; startup reconciliation imports it into the database.
+        if let Some(rec) = recording.take() {
+            if let Err(err) = finish_sink_writer(rec) {
+                tracing::warn!("finalize on capture-thread exit failed: {err}");
             }
         }
         recording_flag.store(false, Ordering::Release);
@@ -1391,9 +1655,7 @@ mod platform {
                     ));
                 }
                 EngineCommand::Shutdown { reply } => {
-                    if let Some(tx) = reply {
-                        let _ = tx.send(());
-                    }
+                    let _ = reply.send(None);
                     break;
                 }
             }

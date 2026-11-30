@@ -44,6 +44,10 @@ export function verifyVideoIntegrity(file) {
   return tauriInvoke('verify_video_integrity', { file })
 }
 
+export function verifyAuditLog() {
+  return tauriInvoke('verify_audit_log')
+}
+
 export function pickNativeVideoDir() {
   return tauriInvoke('pick_video_dir')
 }

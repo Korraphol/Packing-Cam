@@ -1,5 +1,5 @@
 use crate::config::resolve_safe_video_path;
-use crate::db::Database;
+use crate::db::{record_base_dir, Database};
 use axum::{
     body::Body,
     extract::{Path as AxumPath, State},
@@ -185,11 +185,7 @@ async fn video_handler(
 
     let resolved = tokio::task::spawn_blocking(move || -> Option<(std::fs::File, u64)> {
         let rec = db.find_video_record(&rel_str)?;
-        let base_dir = if rec.base_dir.trim().is_empty() {
-            current_dir
-        } else {
-            PathBuf::from(rec.base_dir)
-        };
+        let base_dir = record_base_dir(&rec.base_dir, &current_dir);
         let safe_path = resolve_safe_video_path(&base_dir, &clean_rel_for_lookup).ok()?;
         let file = std::fs::File::open(&safe_path).ok()?;
         let meta = file.metadata().ok()?;

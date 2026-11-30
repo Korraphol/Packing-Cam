@@ -23,7 +23,7 @@
 .\scripts\windows-self-sign.ps1 -Action Generate
 ```
 
-สคริปต์จะถามรหัสผ่านสำหรับไฟล์ `.pfx` แบบซ่อน (อย่างน้อย 8 ตัวอักษร) สร้างไฟล์ `packing-cam-signing.pfx`, `packing-cam-signing.pfx.b64` และ `packing-cam-signing.cer` จากนั้นจะลบ private key ออกจาก `Cert:\CurrentUser\My` ให้อัตโนมัติ
+สคริปต์จะถามรหัสผ่านสำหรับไฟล์ `.pfx` แบบซ่อน (**อย่างน้อย 16 ตัวอักษร** — แนะนำให้สุ่มจาก password manager) เข้ารหัส `.pfx` แบบ AES-256 เมื่อ Windows รองรับ (Windows 10 1809+/Server 2019+) สร้างไฟล์ `packing-cam-signing.pfx`, `packing-cam-signing.pfx.b64` และ `packing-cam-signing.cer` จากนั้นจะลบ private key ออกจาก `Cert:\CurrentUser\My` ให้อัตโนมัติ
 
 ---
 
@@ -51,3 +51,13 @@
 ```
 
 สคริปต์จะนำเข้าใบรับรองไปยัง `Cert:\LocalMachine\Root` และ `Cert:\LocalMachine\TrustedPublisher` ทำให้ Windows เชื่อถือตัวติดตั้งและโปรแกรม Packing Cam ในเครื่องนั้นทันที
+
+---
+
+## ข้อควรระวังและแนวทางระยะยาว (จากรีวิวรอบ 5 — `docs/10-security-review.md`, G8)
+
+- ใบรับรอง self-signed ที่ติดตั้งลง `Trusted Root` + `Trusted Publishers` ทำให้ **ใครก็ตามที่ได้ไฟล์ `.pfx` และรหัสผ่านไป สามารถเซ็นโปรแกรมใด ๆ ให้ทุกสถานีเชื่อถือได้** — เก็บ `.pfx` แบบออฟไลน์ ลบ `.pfx`/`.pfx.b64` ออกจากเครื่องที่ใช้สร้างหลังใส่ GitHub Secrets และหมุนใบรับรองทันทีเมื่อสงสัยว่ารั่ว (ถอด `.cer` เดิมออกจากทุกสถานี)
+- ใน GitHub ให้ตั้ง Environment `windows-signing` ให้มี **Required reviewers** และจำกัด deployment เฉพาะ tag `v*` (ตรวจจาก repo ไม่ได้ ต้องตั้งใน Settings → Environments)
+- ห้ามสอนผู้ใช้กด **Run anyway** กับไฟล์ที่ไม่มีลายเซ็นหรือ SHA-256 ไม่ตรงกับ `SHA256SUMS.txt`
+- ระยะยาวแนะนำย้ายไปใช้บริการเซ็นโค้ดที่ key อยู่ใน HSM และ export ไม่ได้ (เช่น Azure Trusted Signing หรือใบรับรอง OV/EV บน HSM/token) ซึ่งยังช่วยให้ได้ SmartScreen reputation โดยไม่ต้องติดตั้ง `.cer` ลง Trusted Root
+

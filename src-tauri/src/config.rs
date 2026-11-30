@@ -7,6 +7,8 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub const MAX_RETENTION_DAYS: u32 = 3650;
+pub const DEFAULT_MAX_RECORDING_MINUTES: u32 = 60;
+pub const MAX_RECORDING_MINUTES_LIMIT: u32 = 480;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_INSTALLER_DIR_BYTES: u64 = 4096;
 
@@ -16,6 +18,10 @@ pub fn default_allowed_work_hosts() -> Vec<String> {
 
 pub fn default_camera_source() -> String {
     "usb".to_string()
+}
+
+pub fn default_max_recording_minutes() -> u32 {
+    DEFAULT_MAX_RECORDING_MINUTES
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +38,9 @@ pub struct AppConfig {
     pub camera_source: String,
     #[serde(default)]
     pub cctv_url: String,
+    /// Auto-stop a clip after this many minutes (0 = no limit, max 480).
+    #[serde(default = "default_max_recording_minutes")]
+    pub max_recording_minutes: u32,
 }
 
 impl AppConfig {
@@ -46,6 +55,7 @@ impl AppConfig {
             allowed_work_hosts: default_allowed_work_hosts(),
             camera_source: default_camera_source(),
             cctv_url: String::new(),
+            max_recording_minutes: DEFAULT_MAX_RECORDING_MINUTES,
         };
 
         let can_read_config = fs::symlink_metadata(&config_path)
@@ -56,6 +66,8 @@ impl AppConfig {
             if let Ok(raw) = fs::read_to_string(&config_path) {
                 if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
                     parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
+                    parsed.max_recording_minutes =
+                        parsed.max_recording_minutes.min(MAX_RECORDING_MINUTES_LIMIT);
                     if parsed.video_dir.as_os_str().is_empty()
                         || validate_video_dir(&parsed.video_dir).is_err()
                     {
@@ -146,24 +158,62 @@ impl AppConfig {
 }
 
 pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    rename_with_retry_for(src, dst, 5, std::time::Duration::from_millis(25))
+}
+
+/// Retries `fs::rename` while Windows reports a transient sharing/lock error (for
+/// example Defender or Windows Search briefly holding a freshly written file).
+pub fn rename_with_retry_for(
+    src: &Path,
+    dst: &Path,
+    attempts: u32,
+    delay: std::time::Duration,
+) -> std::io::Result<()> {
+    let attempts = attempts.max(1);
     let mut last_err = None;
-    for attempt in 0..5 {
+    for attempt in 0..attempts {
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 let retryable = matches!(
                     err.kind(),
                     std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-                );
+                ) || err.raw_os_error() == Some(32); // ERROR_SHARING_VIOLATION
                 last_err = Some(err);
-                if !retryable || attempt == 4 {
+                if !retryable || attempt + 1 == attempts {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
+                std::thread::sleep(delay);
             }
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Stored `base_dir` values written by older releases may hold a canonical
+/// `\\?\C:\...` path, which `validate_video_dir` rejects. Strip the verbatim prefix for
+/// plain drive paths only (never for `\\?\UNC\...`).
+pub fn normalize_stored_base_dir(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("\\\\?\\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn app_data_dir() -> PathBuf {
+    resolve_app_dirs().1
+}
+
+pub fn logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
+pub fn record_key_path() -> PathBuf {
+    app_data_dir().join("record-key.bin")
 }
 
 fn is_valid_allowed_host(host: &str) -> bool {
@@ -834,6 +884,31 @@ mod tests {
                 "wms.company.co.th".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn normalize_stored_base_dir_strips_only_drive_verbatim_prefix() {
+        assert_eq!(
+            normalize_stored_base_dir("\\\\?\\D:\\PackingCam\\videos"),
+            PathBuf::from("D:\\PackingCam\\videos")
+        );
+        assert_eq!(
+            normalize_stored_base_dir("\\\\?\\UNC\\server\\share"),
+            PathBuf::from("\\\\?\\UNC\\server\\share")
+        );
+        assert_eq!(
+            normalize_stored_base_dir(" D:\\Videos "),
+            PathBuf::from("D:\\Videos")
+        );
+    }
+
+    #[test]
+    fn max_recording_minutes_defaults_when_missing_from_config() {
+        let parsed: AppConfig = serde_json::from_str(
+            r#"{"videoDir":"/tmp/v","retentionDays":30,"dbFile":"/tmp/p.db"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.max_recording_minutes, DEFAULT_MAX_RECORDING_MINUTES);
     }
 
     #[test]
