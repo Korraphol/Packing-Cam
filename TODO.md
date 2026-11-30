@@ -24,7 +24,6 @@
 - [x] ตัดส่วน Web-only (`server/`, API, EFLOW HTTP proxy, browser `MediaRecorder`) ออกทั้งหมด ให้เป็นโปรแกรมติดตั้งเดสก์ท็อปโดยสมบูรณ์
 - [x] รองรับหน้าต่างเว็บงานแยก (`open_work_window`) แบบ HTTPS-only และ unprivileged สำหรับ EFLOW
 - [x] เพิ่มระบบถอนการติดตั้ง (Uninstall 3 ส่วน: ปุ่มในแท็บตั้งค่า, Start Menu shortcut, ถามล้าง config โดยคงวิดีโอ/SQLite ไว้เสมอ)
-- [x] เพิ่มระบบเช็กและอัปเดตเวอร์ชันอัตโนมัติ (`tauri-plugin-updater` + Ed25519 signature + `latest.json` บน GitHub Releases + `npm run updater:keygen`)
 - [ ] ทดสอบติดตั้ง `.exe`/`.msi` และเปิดกล้อง USB จริงบน Windows 10/11 64-bit
 - [ ] Barcode USB Serial fallback / auth & roles สำหรับ 10–15 users (`L4`)
 

@@ -21,8 +21,6 @@
     "allow-set-video-dir",
     "allow-set-work-url",
     "allow-open-work-window",
-    "allow-check-for-update",
-    "allow-install-update",
     "allow-launch-uninstaller"
   ]
 }

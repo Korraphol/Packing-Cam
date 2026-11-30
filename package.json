@@ -9,8 +9,7 @@
     "dev": "vite",
     "build": "vite build",
     "tauri": "tauri",
-    "test": "node --test src/lib/*.test.js",
-    "updater:keygen": "node scripts/setup-updater-key.mjs"
+    "test": "node --test src/lib/*.test.js"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

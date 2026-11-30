@@ -6,10 +6,8 @@ import CameraPreview from './components/CameraPreview.jsx'
 import LicenseModal from './components/LicenseModal.jsx'
 import WorkSiteSettings from './components/WorkSiteSettings.jsx'
 import {
-  checkForUpdate,
   exportVideoAs,
   getRuntimeInfo,
-  installUpdate,
   launchUninstaller,
   listNativeCameras,
   listVideos,
@@ -138,11 +136,6 @@ export default function App() {
   const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
-  const [updateInfo, setUpdateInfo] = useState(null)
-  const [checkingUpdate, setCheckingUpdate] = useState(false)
-  const [updating, setUpdating] = useState(false)
-  const [updateProgress, setUpdateProgress] = useState(null)
-  const [updateError, setUpdateError] = useState('')
 
   useEffect(() => {
     saveSettings({ deviceId, operator, station, resolutionId, fps })
@@ -182,8 +175,7 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return undefined
-    let unlistenClose = null
-    let unlistenProgress = null
+    let unlisten = null
     let cancelled = false
 
     listen('recording-close-blocked', () => {
@@ -194,49 +186,16 @@ export default function App() {
         if (cancelled) {
           fn()
         } else {
-          unlistenClose = fn
-        }
-      })
-      .catch(() => {})
-
-    listen('update-progress', (event) => {
-      if (!cancelled) {
-        setUpdateProgress(event.payload)
-      }
-    })
-      .then((fn) => {
-        if (cancelled) {
-          fn()
-        } else {
-          unlistenProgress = fn
+          unlisten = fn
         }
       })
       .catch(() => {})
 
     return () => {
       cancelled = true
-      if (unlistenClose) unlistenClose()
-      if (unlistenProgress) unlistenProgress()
+      if (unlisten) unlisten()
     }
   }, [])
-
-  useEffect(() => {
-    if (!runtimeInfo?.updaterConfigured) return undefined
-    let cancelled = false
-    const timer = setTimeout(() => {
-      void checkForUpdate()
-        .then((res) => {
-          if (!cancelled && res?.available) {
-            setUpdateInfo(res)
-          }
-        })
-        .catch(() => {})
-    }, 3000)
-    return () => {
-      cancelled = true
-      clearTimeout(timer)
-    }
-  }, [runtimeInfo?.updaterConfigured])
 
   useEffect(() => {
     let cancelled = false
@@ -399,31 +358,6 @@ export default function App() {
     return saved
   }
 
-  async function handleCheckUpdate() {
-    setCheckingUpdate(true)
-    setUpdateError('')
-    try {
-      const res = await checkForUpdate()
-      setUpdateInfo(res)
-    } catch (err) {
-      setUpdateError(err.message)
-    } finally {
-      setCheckingUpdate(false)
-    }
-  }
-
-  async function handleInstallUpdate() {
-    setUpdating(true)
-    setUpdateError('')
-    setUpdateProgress({ stage: 'downloading', downloaded: 0, total: null, percent: 0 })
-    try {
-      await installUpdate()
-    } catch (err) {
-      setUpdateError(err.message)
-      setUpdating(false)
-    }
-  }
-
   return (
     <main className="app">
       <header className="header">
@@ -468,19 +402,6 @@ export default function App() {
                 พื้นที่ดิสก์คงเหลือต่ำ ({formatFreeSpace(runtimeInfo.diskFreeBytes)}) —
                 กรุณาเคลียร์พื้นที่ก่อนอัดคลิปเพิ่ม
               </p>
-            )}
-
-            {updateInfo?.available && activeTab !== 'settings' && (
-              <div className="update-banner">
-                <span>มีเวอร์ชันใหม่ v{updateInfo.version} พร้อมอัปเดต</span>
-                <button
-                  type="button"
-                  className="secondary small"
-                  onClick={() => setActiveTab('settings')}
-                >
-                  ไปอัปเดต
-                </button>
-              </div>
             )}
 
             <CameraPreview previewUrl={runtimeInfo?.previewUrl || ''} ready={ready} error={error} />
@@ -686,17 +607,9 @@ export default function App() {
 
                 <AppMaintenanceSettings
                   appVersion={runtimeInfo?.appVersion || '1.0.6'}
-                  updaterConfigured={Boolean(runtimeInfo?.updaterConfigured)}
                   uninstallMethod={runtimeInfo?.uninstallMethod || 'unsupported'}
                   recording={recording}
                   saving={saving}
-                  updateInfo={updateInfo}
-                  checkingUpdate={checkingUpdate}
-                  updating={updating}
-                  updateProgress={updateProgress}
-                  updateError={updateError}
-                  onCheckUpdate={handleCheckUpdate}
-                  onInstallUpdate={handleInstallUpdate}
                   onLaunchUninstall={launchUninstaller}
                 />
               </div>

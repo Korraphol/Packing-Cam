@@ -5,14 +5,12 @@ pub mod media_server;
 pub mod recorder;
 pub mod retention;
 pub mod uninstall;
-pub mod updater;
 
 use commands::AppState;
 use config::AppConfig;
 use db::Database;
 use recorder::CameraEngine;
 use std::fs;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{
     webview::{NewWindowResponse, PermissionResponse},
@@ -78,8 +76,6 @@ pub fn run() {
         engine,
         media_base_url: media_handle.base_url,
         media_token: media_handle.token,
-        update_in_progress: Arc::new(AtomicBool::new(false)),
-        pending_update: Arc::new(tokio::sync::Mutex::new(None)),
     };
 
     tauri::Builder::default()
@@ -96,12 +92,6 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            #[cfg(desktop)]
-            if updater::is_updater_configured(app.handle()) {
-                app.handle()
-                    .plugin(tauri_plugin_updater::Builder::new().build())?;
-            }
-
             let main_url = if cfg!(debug_assertions) {
                 tauri::WebviewUrl::External(
                     "http://localhost:5173"
@@ -141,8 +131,6 @@ pub fn run() {
             commands::set_video_dir,
             commands::set_work_url,
             commands::open_work_window,
-            commands::check_for_update,
-            commands::install_update,
             commands::launch_uninstaller,
         ])
         .run(tauri::generate_context!())

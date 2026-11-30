@@ -106,10 +106,6 @@ jobs:
         env:
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
-          UPDATER_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          UPDATER_SIGNING_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $appExe = 'src-tauri/target/x86_64-pc-windows-msvc/release/packing-cam.exe'
           if (-not (Test-Path -LiteralPath $appExe)) {
@@ -165,76 +161,15 @@ jobs:
 
           $outDir = 'release-assets'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $nsisFile = Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          $msiFile = Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
           $artifacts = @()
-          if ($nsisFile) { $artifacts += $nsisFile }
-          if ($msiFile) { $artifacts += $msiFile }
+          $artifacts += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue
+          $artifacts += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue
           if ($artifacts.Count -eq 0) {
             throw 'No Windows installer bundles (.exe or .msi) were produced.'
           }
 
-          foreach ($item in $artifacts) {
+          $checksumLines = foreach ($item in $artifacts) {
             Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $outDir $item.Name) -Force
-          }
-
-          if (-not [string]::IsNullOrWhiteSpace($env:UPDATER_SIGNING_KEY)) {
-            $tauriConf = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
-            $appVersion = $tauriConf.version
-            $updaterKeyPath = Join-Path $env:RUNNER_TEMP 'tauri-updater.key'
-            [IO.File]::WriteAllText($updaterKeyPath, $env:UPDATER_SIGNING_KEY, [System.Text.UTF8Encoding]::new($false))
-            try {
-              $env:TAURI_SIGNING_PRIVATE_KEY_PATH = $updaterKeyPath
-              if (-not [string]::IsNullOrWhiteSpace($env:UPDATER_SIGNING_PASSWORD)) {
-                $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $env:UPDATER_SIGNING_PASSWORD
-              }
-              $copiedInstallers = Get-ChildItem -Path $outDir -File | Where-Object { $_.Extension -in '.exe', '.msi' }
-              foreach ($inst in $copiedInstallers) {
-                npx --no-install tauri signer sign --app-version $appVersion $inst.FullName
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              }
-
-              $tagName = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith('v')) { $env:GITHUB_REF_NAME } else { "v$appVersion" }
-              $baseDownload = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tagName"
-
-              $platforms = [ordered]@{}
-              if ($nsisFile) {
-                $nsisSigPath = Join-Path $outDir "$($nsisFile.Name).sig"
-                if (Test-Path -LiteralPath $nsisSigPath) {
-                  $nsisSig = (Get-Content -LiteralPath $nsisSigPath -Raw).Trim()
-                  $nsisUrl = "$baseDownload/$([uri]::EscapeDataString($nsisFile.Name))"
-                  $platforms['windows-x86_64-nsis'] = @{ signature = $nsisSig; url = $nsisUrl }
-                  $platforms['windows-x86_64'] = @{ signature = $nsisSig; url = $nsisUrl }
-                }
-              }
-              if ($msiFile) {
-                $msiSigPath = Join-Path $outDir "$($msiFile.Name).sig"
-                if (Test-Path -LiteralPath $msiSigPath) {
-                  $msiSig = (Get-Content -LiteralPath $msiSigPath -Raw).Trim()
-                  $msiUrl = "$baseDownload/$([uri]::EscapeDataString($msiFile.Name))"
-                  $platforms['windows-x86_64-msi'] = @{ signature = $msiSig; url = $msiUrl }
-                }
-              }
-
-              $latestManifest = [ordered]@{
-                version = $appVersion
-                notes = "Packing Cam $tagName (Windows 64-bit)"
-                pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-                platforms = $platforms
-              }
-              $latestJson = $latestManifest | ConvertTo-Json -Depth 5
-              [IO.File]::WriteAllText((Join-Path $outDir 'latest.json'), $latestJson, [System.Text.UTF8Encoding]::new($false))
-            } finally {
-              Remove-Item -LiteralPath $updaterKeyPath -Force -ErrorAction SilentlyContinue
-              Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PATH -ErrorAction SilentlyContinue
-              Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-            }
-          } else {
-            Write-Host 'TAURI_SIGNING_PRIVATE_KEY secret is not configured; skipping .sig and latest.json generation.'
-          }
-
-          $releaseFiles = Get-ChildItem -Path $outDir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name
-          $checksumLines = foreach ($item in $releaseFiles) {
             $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($item.Name)"
           }
@@ -280,9 +215,8 @@ jobs:
             'ตัวติดตั้งสำหรับ **Windows 10 / Windows 11 (64-bit x86_64)** (Rust + Tauri v2 + Windows Media Foundation — ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม)'
             ''
             '### ไฟล์สำหรับดาวน์โหลด'
-            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที, เลือกโฟลเดอร์เก็บไฟล์วิดีโอได้ตอนติดตั้ง และมีตัวถอนการติดตั้งใน Start Menu)'
+            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที, ติดตั้งทับเพื่ออัปเกรดได้โดยค่าตั้งค่า/วิดีโอไม่หาย และมีตัวถอนการติดตั้งใน Start Menu)'
             '- **`.msi` (WiX Installer):** เหมาะสำหรับองค์กร / IT deploy'
-            '- **`latest.json` & `*.sig`:** ไฟล์สำหรับระบบเช็กและอัปเดตเวอร์ชันอัตโนมัติในแอป (Tauri Updater)'
             '- **`SHA256SUMS.txt`:** ค่าแฮช SHA-256 สำหรับตรวจความถูกต้องของไฟล์ติดตั้งก่อนนำไปใช้งาน'
             ''
             '### วิธีใช้งานเบื้องต้น'

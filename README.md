@@ -2,7 +2,7 @@
 
 โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10 / Windows 11 (64-bit x86_64)** — เปิดกล้องเว็บแคม/USB, สแกนบาร์โค้ด/QR เพื่อเริ่ม–จบคลิปอัดวิดีโอ H.264 MP4 ลงเครื่อง และจัดเก็บ metadata ใน SQLite พร้อมตรวจย้อนหลังได้ทันที
 
-**ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding (ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม) · เลือกกล้อง ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · ระบบเช็กและอัปเดตเวอร์ชันอัตโนมัติ (Tauri Updater + Ed25519) และตัวถอนการติดตั้ง (Uninstall) ที่คงไฟล์วิดีโอ/SQLite ไว้เสมอ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · เปิดหน้าต่างเว็บงานแยกแบบ unprivileged สำหรับระบบ EFLOW (`cloudapp.eflowsys.com`)
+**ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding (ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม) · เลือกกล้อง ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · อัปเกรดด้วยการติดตั้งทับได้ทันที + ตัวถอนการติดตั้ง (Uninstall) ที่คงไฟล์วิดีโอ/SQLite ไว้เสมอ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · เปิดหน้าต่างเว็บงานแยกแบบ unprivileged สำหรับระบบ EFLOW (`cloudapp.eflowsys.com`)
 
 > สถานะ: **v1.0.6 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยตาม [`docs/06-security-review.md`](docs/06-security-review.md)
 
@@ -32,7 +32,6 @@
 - [Requirements](docs/01-requirements.md) · [Architecture](docs/02-architecture.md) · [Tauri Commands & Media Contract](docs/03-api.md)
 - [แผนพอร์ต Windows 64-bit (Rust + Tauri v2)](docs/04-windows-rust-port-plan.md)
 - [คู่มือ Self-Signed Code Signing ใช้ภายในองค์กร](docs/05-self-signed-code-signing.md)
-- [คู่มือระบบอัปเดตอัตโนมัติและถอนการติดตั้ง](docs/09-auto-updater-and-uninstall.md)
 - [Security & Code Review](docs/06-security-review.md)
 
 ## โครงสร้างโปรเจกต์

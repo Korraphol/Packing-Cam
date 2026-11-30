@@ -396,3 +396,17 @@
 - ปรับ `package.json` และ `package-lock.json` เป็น `@tauri-apps/api ^2.13.0` และ `@tauri-apps/cli ^2.13.0` (`2.13.0` ตรงกันทั้งคู่)
 - ผลการตรวจสอบ: `npm audit --audit-level=high` (0 vulnerabilities), `npm test` (8 passed, 0 failed), `npm run build` (passed) และเคลียร์ `node_modules`/`dist` เรียบร้อย
 - re-tag `v1.0.6` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่
+
+## [2026-11-30] Antigravity | refactor: remove auto-updater, keep 3-part uninstaller & overwrite upgrade — re-trigger v1.0.6
+
+- ถอดระบบ Auto-Updater (`tauri-plugin-updater`, `src-tauri/src/updater.rs`, `check_for_update`, `install_update`, `scripts/setup-updater-key.mjs`, `docs/09-auto-updater-and-uninstall.md`, และ step เซ็น `.sig`/`latest.json` ใน `.github/workflows/build-windows.yml`) ออกทั้งหมดตามความต้องการ เพื่อเน้นการอัปเกรดด้วยการติดตั้งทับ (`.exe`/`.msi`) แทน
+- คงระบบ **Uninstall 3 ส่วน** (`src-tauri/nsis/hooks.nsh`, `src-tauri/src/uninstall.rs`, `launch_uninstaller`, ปุ่มถอนการติดตั้งในแท็บ ตั้งค่า) และการคงไฟล์วิดีโอ/SQLite/config ไว้ครบเมื่อติดตั้งทับ
+- ผลการตรวจสอบหลังแก้ไขสุดท้าย (ก่อนเคลียร์แคช `src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `npm audit --audit-level=high` — 0 vulnerabilities
+  - `npm test` — 6 passed, 0 failed (`maintenance.test.js`, `tauri.test.js`, `workUrl.test.js`)
+  - `npm run build` — passed (42 modules, built in 678ms)
+  - YAML/JSON check — OK
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 19 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors)
+- re-tag `v1.0.6` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่

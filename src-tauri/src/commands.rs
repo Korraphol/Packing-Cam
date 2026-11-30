@@ -9,13 +9,9 @@ use crate::recorder::{
     RecordingMeta,
 };
 use crate::uninstall::{detect_uninstall_target, spawn_uninstaller, uninstall_method_name};
-use crate::updater::{
-    check_update_impl, install_update_impl, is_updater_configured, UpdateCheckDto,
-};
 use chrono::Local;
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{
     webview::{NewWindowResponse, PermissionResponse},
@@ -31,8 +27,6 @@ pub struct AppState {
     pub engine: CameraEngine,
     pub media_base_url: String,
     pub media_token: String,
-    pub update_in_progress: Arc<AtomicBool>,
-    pub pending_update: Arc<tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -40,7 +34,6 @@ pub struct AppState {
 pub struct RuntimeInfo {
     pub mode: &'static str,
     pub app_version: String,
-    pub updater_configured: bool,
     pub uninstall_method: &'static str,
     pub preview_url: String,
     pub video_dir: String,
@@ -133,10 +126,7 @@ impl AppState {
 }
 
 #[tauri::command]
-pub fn get_runtime_info(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<RuntimeInfo, String> {
+pub fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, String> {
     let cfg = state
         .config
         .lock()
@@ -146,7 +136,6 @@ pub fn get_runtime_info(
     Ok(RuntimeInfo {
         mode: "tauri-windows-mf",
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        updater_configured: is_updater_configured(&app),
         uninstall_method: uninstall_method_name(),
         preview_url: format!("{}/media/{}/preview.mjpeg", state.media_base_url, state.media_token),
         video_dir: cfg.video_dir.to_string_lossy().to_string(),
@@ -478,11 +467,7 @@ pub fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_video_dir(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-) -> Result<RuntimeInfo, String> {
+pub fn set_video_dir(state: State<'_, AppState>, path: String) -> Result<RuntimeInfo, String> {
     if state.engine.is_recording() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนโฟลเดอร์เก็บวิดีโอ".to_string());
     }
@@ -501,15 +486,11 @@ pub fn set_video_dir(
         *guard = next_dir.clone();
     }
     let _ = state.db.import_legacy_sidecars(&next_dir);
-    get_runtime_info(app, state)
+    get_runtime_info(state)
 }
 
 #[tauri::command]
-pub fn set_work_url(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    url: String,
-) -> Result<RuntimeInfo, String> {
+pub fn set_work_url(state: State<'_, AppState>, url: String) -> Result<RuntimeInfo, String> {
     let trimmed = url.trim();
     {
         let mut cfg = state
@@ -524,7 +505,7 @@ pub fn set_work_url(
         }
         cfg.save()?;
     }
-    get_runtime_info(app, state)
+    get_runtime_info(state)
 }
 
 #[tauri::command]
@@ -569,22 +550,6 @@ pub async fn open_work_window(
         .map_err(|e| format!("เปิดหน้าต่างเว็บงานไม่สำเร็จ: {e}"))?;
 
     Ok(())
-}
-
-#[tauri::command]
-pub async fn check_for_update(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<UpdateCheckDto, String> {
-    check_update_impl(app, &state).await
-}
-
-#[tauri::command]
-pub async fn install_update(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    install_update_impl(app, &state).await
 }
 
 #[tauri::command]

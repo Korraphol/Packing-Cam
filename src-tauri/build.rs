@@ -17,8 +17,6 @@ fn main() {
             "set_video_dir",
             "set_work_url",
             "open_work_window",
-            "check_for_update",
-            "install_update",
             "launch_uninstaller",
         ]),
     );

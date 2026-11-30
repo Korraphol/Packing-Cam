@@ -1,22 +1,11 @@
 import { useState } from 'react'
-import {
-  describeUninstallMethod,
-  formatUpdateProgress,
-} from '../lib/maintenance.js'
+import { describeUninstallMethod } from '../lib/maintenance.js'
 
 export default function AppMaintenanceSettings({
   appVersion,
-  updaterConfigured,
   uninstallMethod,
   recording,
   saving,
-  updateInfo,
-  checkingUpdate,
-  updating,
-  updateProgress,
-  updateError,
-  onCheckUpdate,
-  onInstallUpdate,
   onLaunchUninstall,
 }) {
   const [confirmUninstall, setConfirmUninstall] = useState(false)
@@ -24,8 +13,7 @@ export default function AppMaintenanceSettings({
   const [uninstallStatus, setUninstallStatus] = useState('')
   const [uninstallError, setUninstallError] = useState('')
 
-  const progressText = formatUpdateProgress(updateProgress)
-  const busy = recording || saving || updating || uninstalling
+  const busy = recording || saving || uninstalling
 
   async function handleConfirmUninstall() {
     setUninstalling(true)
@@ -45,71 +33,19 @@ export default function AppMaintenanceSettings({
   return (
     <section className="maintenance-settings">
       <div className="work-site-head">
-        <h3>อัปเดตเวอร์ชันและถอนการติดตั้ง</h3>
+        <h3>การอัปเกรดและถอนการติดตั้ง</h3>
         <span className="version-pill">v{appVersion || '1.0.6'}</span>
       </div>
 
       <div className="maintenance-block">
-        <div className="maintenance-row">
-          <span className="maintenance-label">
-            {updaterConfigured
-              ? 'ตรวจสอบอัปเดตจาก GitHub Releases'
-              : 'ยังไม่ได้ตั้งค่า Public Key สำหรับอัปเดตอัตโนมัติ'}
-          </span>
-          <button
-            type="button"
-            className="secondary small"
-            disabled={checkingUpdate || updating}
-            onClick={onCheckUpdate}
-          >
-            {checkingUpdate ? 'กำลังตรวจ...' : 'ตรวจหาอัปเดต'}
-          </button>
-        </div>
-
-        {updateInfo && !updateInfo.available && (
-          <p className="work-site-ok">
-            โปรแกรมเป็นเวอร์ชันล่าสุดแล้ว (v{updateInfo.currentVersion})
-          </p>
-        )}
-
-        {updateInfo?.available && (
-          <div className="update-available-box">
-            <div className="maintenance-row">
-              <strong>พบเวอร์ชันใหม่ v{updateInfo.version}</strong>
-              {updateInfo.date && <span className="muted-mini">{updateInfo.date}</span>}
-            </div>
-            {updateInfo.body && <p className="update-notes">{updateInfo.body}</p>}
-            <div className="work-site-actions">
-              <button
-                type="button"
-                className="primary small"
-                disabled={busy}
-                onClick={onInstallUpdate}
-              >
-                {updating ? 'กำลังอัปเดต...' : `อัปเดตเป็น v${updateInfo.version}`}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {updating && progressText && (
-          <div className="update-progress-wrap">
-            <p className="work-site-hint">{progressText}</p>
-            {typeof updateProgress?.percent === 'number' && (
-              <div className="update-progress-bar">
-                <div
-                  className="update-progress-fill"
-                  style={{ width: `${updateProgress.percent}%` }}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        {updateError && <p className="result result-error">{updateError}</p>}
+        <p className="maintenance-title">การอัปเดตเวอร์ชัน (ติดตั้งทับ)</p>
+        <p className="work-site-hint">
+          ดาวน์โหลดตัวติดตั้งเวอร์ชันใหม่ (.exe หรือ .msi) จาก GitHub Releases แล้วรันติดตั้งทับได้เลย
+          ค่าตั้งค่า ไฟล์วิดีโอ (.mp4) และฐานข้อมูลประวัติคลิปจะยังคงอยู่ครบ
+        </p>
       </div>
 
-      <div className="maintenance-block maintenance-uninstall">
+      <div className="maintenance-block">
         <div className="maintenance-row">
           <div>
             <p className="maintenance-title">ถอนการติดตั้งโปรแกรม (Uninstall)</p>
