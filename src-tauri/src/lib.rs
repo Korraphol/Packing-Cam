@@ -130,6 +130,7 @@ pub fn run() {
             commands::open_video_dir,
             commands::set_video_dir,
             commands::set_work_url,
+            commands::set_camera_source,
             commands::open_work_window,
             commands::launch_uninstaller,
         ])

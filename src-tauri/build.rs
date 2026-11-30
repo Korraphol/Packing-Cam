@@ -16,6 +16,7 @@ fn main() {
             "open_video_dir",
             "set_video_dir",
             "set_work_url",
+            "set_camera_source",
             "open_work_window",
             "launch_uninstaller",
         ]),

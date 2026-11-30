@@ -14,6 +14,7 @@ import {
   openNativeVideoDir,
   openVideoInExplorer,
   pickNativeVideoDir,
+  setCameraSource as persistCameraSource,
   setVideoDir,
   setWorkUrl as persistWorkUrl,
   startNativeCamera,
@@ -23,6 +24,7 @@ import {
   togglePinVideo,
   verifyVideoIntegrity,
 } from './lib/api.js'
+import { validateCctvUrl } from './lib/cctvUrl.js'
 import { isTauriRuntime } from './lib/tauri.js'
 import { EFLOW_HOST, loadWorkUrl, saveWorkUrl } from './lib/workUrl.js'
 
@@ -104,6 +106,12 @@ export default function App() {
   const handleScanRef = useRef(null)
 
   const [runtimeInfo, setRuntimeInfo] = useState(null)
+  const [runtimeLoaded, setRuntimeLoaded] = useState(false)
+  const [cameraSource, setCameraSourceState] = useState('usb')
+  const [cctvUrl, setCctvUrl] = useState('')
+  const [cctvUrlInput, setCctvUrlInput] = useState('')
+  const [cameraSourceMessage, setCameraSourceMessage] = useState('')
+  const [cameraSourceError, setCameraSourceError] = useState(false)
   const [videoDirInput, setVideoDirInput] = useState('')
   const [videoDirMessage, setVideoDirMessage] = useState('')
   const [videoDirError, setVideoDirError] = useState(false)
@@ -146,6 +154,9 @@ export default function App() {
       const info = await getRuntimeInfo()
       setRuntimeInfo(info)
       setVideoDirInput(info.videoDir || '')
+      setCameraSourceState(info.cameraSource === 'cctv' ? 'cctv' : 'usb')
+      setCctvUrl(info.cctvUrl || '')
+      setCctvUrlInput(info.cctvUrl || '')
       if (info.workUrl) {
         setWorkUrl(info.workUrl)
         saveWorkUrl(info.workUrl)
@@ -166,6 +177,8 @@ export default function App() {
       }
     } catch {
       // Runtime info will be retried when needed.
+    } finally {
+      setRuntimeLoaded(true)
     }
   }
 
@@ -198,6 +211,7 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    if (!runtimeLoaded) return undefined
     let cancelled = false
 
     async function start() {
@@ -206,6 +220,33 @@ export default function App() {
 
       try {
         const preset = RESOLUTIONS.find((item) => item.id === resolutionId) ?? RESOLUTIONS[1]
+
+        if (cameraSource === 'cctv') {
+          if (!cctvUrl) {
+            setError('กรุณาใส่ URL ของกล้อง CCTV ในแท็บ ตั้งค่า แล้วกดบันทึกและเชื่อมต่อ')
+            return
+          }
+          const actual = await startNativeCamera({
+            deviceId: '',
+            width: preset.width,
+            height: preset.height,
+            fps,
+            sourceType: 'cctv',
+            cctvUrl,
+          })
+          if (cancelled) {
+            void stopNativeCamera().catch(() => {})
+            return
+          }
+          setActualVideo({
+            width: actual.width,
+            height: actual.height,
+            frameRate: actual.fps,
+          })
+          setReady(true)
+          return
+        }
+
         const list = await listNativeCameras()
         if (cancelled) return
         setDevices(list.map((d) => ({ deviceId: d.id, label: d.label })))
@@ -215,6 +256,8 @@ export default function App() {
           width: preset.width,
           height: preset.height,
           fps,
+          sourceType: 'usb',
+          cctvUrl: '',
         })
         if (cancelled) {
           void stopNativeCamera().catch(() => {})
@@ -238,7 +281,7 @@ export default function App() {
       cancelled = true
       void stopNativeCamera().catch(() => {})
     }
-  }, [deviceId, restartToken, resolutionId, fps])
+  }, [runtimeLoaded, cameraSource, cctvUrl, deviceId, restartToken, resolutionId, fps])
 
   useEffect(() => {
     if (!recording) {
@@ -430,30 +473,161 @@ export default function App() {
                   onSave={handleSaveWorkUrl}
                 />
 
-                <div className="camera-toolbar">
-                  <label>
-                    กล้อง
-                    <select
-                      value={deviceId}
+                <section className="camera-source-settings">
+                  <div className="work-site-head">
+                    <h3>แหล่งสัญญาณกล้อง</h3>
+                    <span className="work-site-saved">
+                      {cameraSource === 'cctv' ? 'CCTV URL' : 'USB / เว็บแคม'}
+                    </span>
+                  </div>
+                  <div className="camera-source-toggle">
+                    <button
+                      type="button"
+                      className={cameraSource === 'usb' ? 'tab active' : 'tab'}
                       disabled={recording || saving}
-                      onChange={(event) => setDeviceId(event.target.value)}
+                      onClick={async () => {
+                        setCameraSourceMessage('')
+                        setCameraSourceError(false)
+                        try {
+                          const next = await persistCameraSource('usb', cctvUrlInput)
+                          setRuntimeInfo(next)
+                          setCameraSourceState('usb')
+                          setCameraSourceMessage('เปลี่ยนเป็นกล้อง USB / เว็บแคมแล้ว')
+                        } catch (err) {
+                          setCameraSourceError(true)
+                          setCameraSourceMessage(err.message)
+                        }
+                      }}
                     >
-                      <option value="">อัตโนมัติ</option>
-                      {devices.map((device, index) => (
-                        <option key={device.deviceId || index} value={device.deviceId}>
-                          {device.label || `กล้อง ${index + 1}`}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    className="secondary small"
-                    disabled={recording || saving}
-                    onClick={() => setRestartToken((value) => value + 1)}
-                  >
-                    ลองใหม่
-                  </button>
-                </div>
+                      กล้อง USB / เว็บแคม
+                    </button>
+                    <button
+                      type="button"
+                      className={cameraSource === 'cctv' ? 'tab active' : 'tab'}
+                      disabled={recording || saving}
+                      onClick={async () => {
+                        setCameraSourceMessage('')
+                        setCameraSourceError(false)
+                        const normalized = validateCctvUrl(cctvUrlInput)
+                        if (!normalized) {
+                          setCameraSourceState('cctv')
+                          setCctvUrl('')
+                          return
+                        }
+                        try {
+                          const next = await persistCameraSource('cctv', normalized)
+                          setRuntimeInfo(next)
+                          setCameraSourceState('cctv')
+                          setCctvUrl(next.cctvUrl || normalized)
+                          setCctvUrlInput(next.cctvUrl || normalized)
+                          setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
+                        } catch (err) {
+                          setCameraSourceError(true)
+                          setCameraSourceMessage(err.message)
+                        }
+                      }}
+                    >
+                      กล้อง CCTV (URL)
+                    </button>
+                  </div>
+
+                  {cameraSource === 'cctv' && (
+                    <form
+                      className="work-site-form"
+                      onSubmit={async (event) => {
+                        event.preventDefault()
+                        setCameraSourceMessage('')
+                        setCameraSourceError(false)
+                        const normalized = validateCctvUrl(cctvUrlInput)
+                        if (!normalized) {
+                          setCameraSourceError(true)
+                          setCameraSourceMessage(
+                            'URL ไม่ถูกต้อง (รองรับ rtsp://, rtsps://, http://, https:// และห้ามใช้ localhost)',
+                          )
+                          return
+                        }
+                        try {
+                          const next = await persistCameraSource('cctv', normalized)
+                          setRuntimeInfo(next)
+                          setCameraSourceState('cctv')
+                          setCctvUrl(next.cctvUrl || normalized)
+                          setCctvUrlInput(next.cctvUrl || normalized)
+                          setRestartToken((v) => v + 1)
+                          setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
+                        } catch (err) {
+                          setCameraSourceError(true)
+                          setCameraSourceMessage(err.message)
+                        }
+                      }}
+                    >
+                      <label>
+                        URL กล้อง CCTV (RTSP / HTTP)
+                        <input
+                          value={cctvUrlInput}
+                          disabled={recording || saving}
+                          onChange={(event) => {
+                            setCctvUrlInput(event.target.value)
+                            setCameraSourceMessage('')
+                            setCameraSourceError(false)
+                          }}
+                          placeholder="rtsp://admin:password@192.168.1.100:554/stream1"
+                          autoComplete="off"
+                          spellCheck="false"
+                        />
+                      </label>
+                      <div className="work-site-actions">
+                        <button
+                          className="primary small"
+                          type="submit"
+                          disabled={recording || saving || !cctvUrlInput.trim()}
+                        >
+                          บันทึกและเชื่อมต่อ
+                        </button>
+                        <button
+                          className="secondary small"
+                          type="button"
+                          disabled={recording || saving || !cctvUrl}
+                          onClick={() => setRestartToken((value) => value + 1)}
+                        >
+                          เชื่อมต่อใหม่
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {cameraSourceMessage && (
+                    <p className={cameraSourceError ? 'result result-error' : 'work-site-ok'}>
+                      {cameraSourceMessage}
+                    </p>
+                  )}
+                </section>
+
+                {cameraSource === 'usb' && (
+                  <div className="camera-toolbar">
+                    <label>
+                      กล้อง
+                      <select
+                        value={deviceId}
+                        disabled={recording || saving}
+                        onChange={(event) => setDeviceId(event.target.value)}
+                      >
+                        <option value="">อัตโนมัติ</option>
+                        {devices.map((device, index) => (
+                          <option key={device.deviceId || index} value={device.deviceId}>
+                            {device.label || `กล้อง ${index + 1}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button
+                      className="secondary small"
+                      disabled={recording || saving}
+                      onClick={() => setRestartToken((value) => value + 1)}
+                    >
+                      ลองใหม่
+                    </button>
+                  </div>
+                )}
 
                 <div className="capture-settings">
                   <label>

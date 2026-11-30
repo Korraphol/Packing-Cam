@@ -670,6 +670,19 @@ code { color: #7dd3fc; }
   justify-content: center;
 }
 
+.camera-source-settings {
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #1e293b;
+}
+
+.camera-source-toggle {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 10px;
+}
+
 .app-footer {
   display: flex;
   justify-content: space-between;

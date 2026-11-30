@@ -410,3 +410,24 @@
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors)
 - re-tag `v1.0.6` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่
+
+## [2026-11-30] Antigravity | fix CoInitializeEx (0x80010106) + add CCTV URL support — ผ่าน
+
+- แก้ `CoInitializeEx failed: 0x80010106 (RPC_E_CHANGED_MODE)` ใน `src-tauri/src/recorder.rs`:
+  - `ComGuard::init()` ยอมรับ `RPC_E_CHANGED_MODE` โดยไม่ `CoUninitialize()` ทับ COM ที่ถูกตั้งค่าไว้แล้ว
+  - ย้าย `CameraEngine::list_cameras()` ไปรันบน dedicated `packing-cam-capture` MTA thread ผ่าน `EngineCommand::ListCameras`
+- เพิ่มการเชื่อมต่อ **กล้อง CCTV (URL)** (`rtsp://`, `rtsps://`, `http://`, `https://`):
+  - `src-tauri/src/config.rs`: เพิ่ม `camera_source`, `cctv_url`, `validate_cctv_url` (บล็อก `file:`/localhost/loopback/link-local; อนุญาต LAN IP + credentials) และ `redact_url_credentials`
+  - `src-tauri/src/recorder.rs`: เพิ่ม `CctvReader` เรียก `ffmpeg.exe` แบบ `CREATE_NO_WINDOW` ส่งเฟรม BGRA เข้าทั้ง live MJPEG preview และ `IMFSinkWriter` H.264 MP4
+  - `src-tauri/src/commands.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs`: เพิ่ม `set_camera_source`, อัปเดต `RuntimeInfo` และ `start_camera`
+  - `src/lib/cctvUrl.js`, `src/lib/cctvUrl.test.js`, `src/lib/api.js`, `src/App.jsx`, `src/styles.css`: เพิ่มตัวสลับ `กล้อง USB / เว็บแคม` ↔ `กล้อง CCTV (URL)` และช่องบันทึก/เชื่อมต่อซ้ำในแท็บตั้งค่า
+  - `.github/workflows/build-windows.yml`, `src-tauri/tauri.conf.json`, `src-tauri/resources/ffmpeg/README.txt`: ดาวน์โหลดและตรวจ SHA-256 ของ LGPL FFmpeg (`ffmpeg-n8.1.3-1004-g8524289d26-win64-lgpl-shared-8.1.zip`) เพื่อ bundle เข้าตัวติดตั้ง Windows
+- ผลการตรวจสอบหลังแก้ไขสุดท้าย (ก่อนลบ build caches `src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `ruby -ryaml` + JSON check — OK
+  - `npm audit` — 0 vulnerabilities
+  - `npm test` — 7 passed, 0 failed
+  - `npm run build` — passed (43 modules, built in 312ms)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 20 passed, 0 failed
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)

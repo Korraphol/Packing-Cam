@@ -101,6 +101,35 @@ jobs:
           name: packing-cam-compiled-x64
           path: .
 
+      - name: Download and verify pinned LGPL FFmpeg runtime (for CCTV mode)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-29-12-41/ffmpeg-n8.1.3-1004-g8524289d26-win64-lgpl-shared-8.1.zip'
+          $expectedSha = 'f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe'
+          $zipPath = Join-Path $env:RUNNER_TEMP 'ffmpeg-lgpl-shared.zip'
+          $extractDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+          $destDir = 'src-tauri/resources/ffmpeg'
+
+          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+          $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "FFmpeg SHA-256 mismatch: expected $expectedSha, got $actualSha"
+          }
+
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $root = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
+          if (-not $root) { throw 'Unexpected FFmpeg archive structure.' }
+
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          Copy-Item -Path (Join-Path $root.FullName 'bin/ffmpeg.exe') -Destination $destDir -Force
+          Copy-Item -Path (Join-Path $root.FullName 'bin/*.dll') -Destination $destDir -Force
+          if (Test-Path -LiteralPath (Join-Path $root.FullName 'LICENSE.txt')) {
+            Copy-Item -Path (Join-Path $root.FullName 'LICENSE.txt') -Destination $destDir -Force
+          }
+          Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+
       - name: Sign binary, build NSIS/MSI installers, sign installers, and compute SHA256SUMS
         shell: pwsh
         env:

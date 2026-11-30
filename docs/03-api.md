@@ -8,9 +8,9 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts` |
-| `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (RAII `ComDeviceArray`) |
-| `start_camera` | `{ deviceId, width, height, fps }` | `ActualCameraFormat` | ปฏิเสธขณะกำลังอัด; ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl` |
+| `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (รันบน dedicated MTA thread) |
+| `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
 | `stop_camera` | — | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง |
 | `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars; เช็กพื้นที่ดิสก์ >= 500 MB |
 | `stop_recording` | — | `VideoItemDto` | ปิดไฟล์, rename atomic, คำนวณ `sha256`, บันทึก SQLite ด้วย `base_dir` ตอนเริ่มอัด |
@@ -23,6 +23,7 @@
 | `open_video_dir` | — | `()` | ตรวจ `validate_video_dir` ก่อนเปิดโฟลเดอร์ใน Explorer |
 | `set_video_dir` | `{ path }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตรวจ `validate_video_dir` + write probe + atomic save |
 | `set_work_url` | `{ url }` | `RuntimeInfo` | ตรวจ `validate_work_url` (`https://` + `allowed_work_hosts`, ห้าม userinfo/IP/localhost) แล้วบันทึกใน `config.json` |
+| `set_camera_source` | `{ sourceType, cctvUrl }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; สลับ `usb`/`cctv` และตรวจ `validate_cctv_url` แล้วบันทึกใน `config.json` |
 | `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, allowlist-only, deny popups นอก allowlist และ deny permissions) |
 | `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด; เปิด `uninstall.exe` (NSIS), `msiexec /x {GUID}` (MSI), หรือ `ms-settings:appsfeatures` |
 

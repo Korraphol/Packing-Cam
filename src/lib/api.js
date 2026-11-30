@@ -60,6 +60,10 @@ export function setWorkUrl(url) {
   return tauriInvoke('set_work_url', { url })
 }
 
+export function setCameraSource(sourceType, cctvUrl) {
+  return tauriInvoke('set_camera_source', { sourceType, cctvUrl })
+}
+
 export function openWorkWindow(url) {
   return tauriInvoke('open_work_window', { url })
 }

@@ -17,7 +17,9 @@ pub struct CameraDevice {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct CameraConfig {
+    pub source_type: String,
     pub device_id: String,
+    pub cctv_url: String,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -86,6 +88,9 @@ pub fn compute_file_sha256(path: &std::path::Path) -> Result<String, String> {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 enum EngineCommand {
+    ListCameras {
+        reply: Sender<Result<Vec<CameraDevice>, String>>,
+    },
     StartCamera {
         config: CameraConfig,
         reply: Sender<Result<ActualCameraFormat, String>>,
@@ -144,7 +149,11 @@ impl CameraEngine {
     }
 
     pub fn list_cameras(&self) -> Result<Vec<CameraDevice>, String> {
-        platform::list_cameras()
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(EngineCommand::ListCameras { reply: reply_tx })?;
+        reply_rx
+            .recv()
+            .map_err(|_| "ไม่สามารถรับรายชื่อกล้องได้".to_string())?
     }
 
     pub fn start_camera(&self, config: CameraConfig) -> Result<ActualCameraFormat, String> {
@@ -198,19 +207,25 @@ impl CameraEngine {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
+    use crate::config::redact_url_credentials;
     use chrono::Utc;
     use std::ffi::c_void;
     use std::fs;
+    use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
     use windows::core::{GUID, PCWSTR};
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFSample, IMFSinkWriter,
-        IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateSinkWriterFromURL,
-        MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFShutdown, MFStartup,
-        MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
-        MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
+        MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromMediaSource,
+        MFEnumDeviceSources, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
+        MFVideoInterlace_Progressive, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MPEG4SINK_MOOV_BEFORE_MDAT,
         MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
@@ -221,19 +236,32 @@ mod platform {
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
     };
 
-    struct ComGuard;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    struct ComGuard {
+        should_uninit_com: bool,
+    }
+
     impl ComGuard {
         fn init() -> Result<Self, String> {
             unsafe {
-                CoInitializeEx(None, COINIT_MULTITHREADED)
-                    .ok()
-                    .map_err(|e| format!("CoInitializeEx failed: {e}"))?;
+                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let should_uninit_com = if hr.is_ok() {
+                    true
+                } else if hr == RPC_E_CHANGED_MODE {
+                    false
+                } else {
+                    return Err(format!("CoInitializeEx failed: {hr:?}"));
+                };
+
                 if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-                    CoUninitialize();
+                    if should_uninit_com {
+                        CoUninitialize();
+                    }
                     return Err(format!("MFStartup failed: {e}"));
                 }
+                Ok(Self { should_uninit_com })
             }
-            Ok(Self)
         }
     }
 
@@ -241,7 +269,9 @@ mod platform {
         fn drop(&mut self) {
             unsafe {
                 let _ = MFShutdown();
-                CoUninitialize();
+                if self.should_uninit_com {
+                    CoUninitialize();
+                }
             }
         }
     }
@@ -305,10 +335,45 @@ mod platform {
         }
     }
 
+    struct CctvReader {
+        frame_rx: Receiver<Vec<u8>>,
+        stop_flag: Arc<AtomicBool>,
+        child: Mutex<Option<Child>>,
+        reader_thread: Option<thread::JoinHandle<()>>,
+        stderr_thread: Option<thread::JoinHandle<()>>,
+        stderr_buf: Arc<Mutex<String>>,
+    }
+
+    impl Drop for CctvReader {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.child.lock() {
+                if let Some(mut child) = guard.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+            if let Some(handle) = self.reader_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    enum ActiveSource {
+        Usb {
+            reader: IMFSourceReader,
+            stride: i32,
+        },
+        Cctv(CctvReader),
+    }
+
     struct ActiveCamera {
-        reader: IMFSourceReader,
+        source: ActiveSource,
         format: ActualCameraFormat,
-        stride: i32,
+        explicit_top_down_stride: bool,
     }
 
     struct ActiveRecording {
@@ -353,8 +418,7 @@ mod platform {
         }
     }
 
-    pub fn list_cameras() -> Result<Vec<CameraDevice>, String> {
-        let _guard = ComGuard::init()?;
+    fn list_cameras_on_thread() -> Result<Vec<CameraDevice>, String> {
         let arr = enum_video_devices()?;
         let mut devices = Vec::new();
         for (idx, item) in arr.slice().iter().enumerate() {
@@ -372,12 +436,203 @@ mod platform {
         Ok(devices)
     }
 
-    fn open_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
+    fn find_ffmpeg_binary() -> Option<PathBuf> {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let bundled = exe_dir.join("ffmpeg").join("ffmpeg.exe");
+                if bundled.is_file() {
+                    return Some(bundled);
+                }
+                let beside = exe_dir.join("ffmpeg.exe");
+                if beside.is_file() {
+                    return Some(beside);
+                }
+            }
+        }
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let base = PathBuf::from(local_app);
+            let app_ffmpeg = base.join("PackingCam").join("ffmpeg").join("ffmpeg.exe");
+            if app_ffmpeg.is_file() {
+                return Some(app_ffmpeg);
+            }
+            let winget_link = base
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ffmpeg.exe");
+            if winget_link.is_file() {
+                return Some(winget_link);
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("ffmpeg.exe");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn open_cctv_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
+        let parsed = crate::config::validate_cctv_url(&config.cctv_url)?;
+        let ffmpeg_bin = find_ffmpeg_binary().ok_or_else(|| {
+            "ไม่พบ ffmpeg.exe สำหรับเชื่อมต่อกล้อง CCTV กรุณาใช้ตัวติดตั้งเวอร์ชันล่าสุดหรือติดตั้ง ffmpeg"
+                .to_string()
+        })?;
+
+        let width = if (160..=3840).contains(&config.width) {
+            config.width
+        } else {
+            1280
+        };
+        let height = if (120..=2160).contains(&config.height) {
+            config.height
+        } else {
+            720
+        };
+        let fps = if (1..=60).contains(&config.fps) {
+            config.fps
+        } else {
+            15
+        };
+
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "ขนาดวิดีโอ CCTV เกินขอบเขต".to_string())?;
+
+        let mut cmd = Command::new(&ffmpeg_bin);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-protocol_whitelist",
+                "tcp,udp,rtp,rtsp,rtsps,http,https,tls,crypto,pipe",
+            ]);
+
+        if matches!(parsed.scheme(), "rtsp" | "rtsps") {
+            cmd.args(["-rtsp_transport", "tcp"]);
+        }
+
+        let vf = format!(
+            "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps}"
+        );
+        cmd.args([
+            "-rw_timeout",
+            "8000000",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-i",
+            parsed.as_str(),
+            "-an",
+            "-vf",
+            &vf,
+            "-pix_fmt",
+            "bgra",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("เปิดตัวถอดรหัสกล้อง CCTV (ffmpeg) ไม่สำเร็จ: {e}"))?;
+
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "ไม่สามารถอ่านสตรีมวิดีโอจาก ffmpeg".to_string())?;
+        let stderr = child.stderr.take();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+
+        let stderr_stop = Arc::clone(&stop_flag);
+        let stderr_store = Arc::clone(&stderr_buf);
+        let stderr_thread = stderr.map(|mut err_pipe| {
+            thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                while !stderr_stop.load(Ordering::Acquire) {
+                    match err_pipe.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            if let Ok(mut guard) = stderr_store.lock() {
+                                if guard.len() < 4096 {
+                                    guard.push_str(&text);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+        let reader_stop = Arc::clone(&stop_flag);
+        let reader_thread = thread::spawn(move || {
+            let mut frame = vec![0u8; frame_bytes];
+            while !reader_stop.load(Ordering::Acquire) {
+                if stdout.read_exact(&mut frame).is_err() {
+                    break;
+                }
+                let _ = frame_tx.try_send(frame.clone());
+            }
+        });
+
+        let cctv = CctvReader {
+            frame_rx,
+            stop_flag,
+            child: Mutex::new(Some(child)),
+            reader_thread: Some(reader_thread),
+            stderr_thread,
+            stderr_buf,
+        };
+
+        // Wait up to 10 seconds for the first decoded frame so UI sees real connection failures.
+        let first_frame = cctv.frame_rx.recv_timeout(Duration::from_secs(10));
+        match first_frame {
+            Ok(_) => Ok(ActiveCamera {
+                source: ActiveSource::Cctv(cctv),
+                format: ActualCameraFormat { width, height, fps },
+                explicit_top_down_stride: true,
+            }),
+            Err(_) => {
+                let err_detail = cctv
+                    .stderr_buf
+                    .lock()
+                    .map(|s| redact_url_credentials(s.trim()))
+                    .unwrap_or_default();
+                drop(cctv);
+                let safe_url = redact_url_credentials(parsed.as_str());
+                if err_detail.is_empty() {
+                    Err(format!(
+                        "เชื่อมต่อกล้อง CCTV ({safe_url}) ไม่สำเร็จหรือหมดเวลา (10 วินาที)"
+                    ))
+                } else {
+                    Err(format!(
+                        "เชื่อมต่อกล้อง CCTV ({safe_url}) ไม่สำเร็จ: {err_detail}"
+                    ))
+                }
+            }
+        }
+    }
+
+    fn open_usb_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
         unsafe {
             let arr = enum_video_devices()?;
             let slice = arr.slice();
             if slice.is_empty() {
-                return Err("ไม่พบกล้องที่เชื่อมต่ออยู่".to_string());
+                return Err("ไม่พบกล้อง USB ที่เชื่อมต่ออยู่".to_string());
             }
 
             let mut selected: Option<&IMFActivate> = None;
@@ -465,16 +720,25 @@ mod platform {
                 .unwrap_or((width * 4) as i32);
 
             Ok(ActiveCamera {
-                reader,
+                source: ActiveSource::Usb { reader, stride },
                 format: ActualCameraFormat { width, height, fps },
-                stride,
+                explicit_top_down_stride: false,
             })
+        }
+    }
+
+    fn open_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
+        if config.source_type.eq_ignore_ascii_case("cctv") {
+            open_cctv_camera(config)
+        } else {
+            open_usb_camera(config)
         }
     }
 
     fn begin_sink_writer(
         meta: RecordingMeta,
         format: &ActualCameraFormat,
+        explicit_top_down_stride: bool,
     ) -> Result<ActiveRecording, String> {
         if meta.final_path.exists() {
             return Err("พบไฟล์ชื่อซ้ำในปลายทาง กรุณาสแกนใหม่อีกครั้ง".to_string());
@@ -565,6 +829,11 @@ mod platform {
             in_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| e.to_string())?;
+            if explicit_top_down_stride {
+                in_type
+                    .SetUINT32(&MF_MT_DEFAULT_STRIDE, format.width.saturating_mul(4))
+                    .map_err(|e| e.to_string())?;
+            }
 
             writer
                 .SetInputMediaType(stream_index, &in_type, None)
@@ -623,10 +892,58 @@ mod platform {
         })
     }
 
-    fn encode_preview_jpeg(sample: &IMFSample, width: u32, height: u32, stride: i32) -> Option<Vec<u8>> {
+    fn encode_bgra_preview_jpeg(
+        slice: &[u8],
+        width: u32,
+        height: u32,
+        stride: i32,
+    ) -> Option<Vec<u8>> {
         if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
             return None;
         }
+        let row_bytes = stride.unsigned_abs() as usize;
+        let row_width_bytes = (width as usize).checked_mul(4)?;
+        if row_bytes < row_width_bytes {
+            return None;
+        }
+        let needed = row_bytes.checked_mul(height as usize)?;
+        if slice.len() < needed {
+            return None;
+        }
+
+        let rgb_len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
+        let mut rgb = Vec::with_capacity(rgb_len);
+        let bottom_up = stride < 0;
+        for y in 0..(height as usize) {
+            let src_y = if bottom_up {
+                (height as usize) - 1 - y
+            } else {
+                y
+            };
+            let start = src_y.checked_mul(row_bytes)?;
+            let end = start.checked_add(row_width_bytes)?;
+            let row = slice.get(start..end)?;
+            for px in row.as_chunks::<4>().0 {
+                rgb.push(px[2]); // R
+                rgb.push(px[1]); // G
+                rgb.push(px[0]); // B
+            }
+        }
+
+        let mut out = Vec::new();
+        let encoder = jpeg_encoder::Encoder::new(&mut out, 70);
+        encoder
+            .encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
+            .ok()?;
+        Some(out)
+    }
+
+    fn encode_sample_preview_jpeg(
+        sample: &IMFSample,
+        width: u32,
+        height: u32,
+        stride: i32,
+    ) -> Option<Vec<u8>> {
         unsafe {
             let buffer = sample.ConvertToContiguousBuffer().ok()?;
             let mut raw_ptr: *mut u8 = std::ptr::null_mut();
@@ -640,41 +957,29 @@ mod platform {
                 return None;
             }
             let slice = std::slice::from_raw_parts(raw_ptr, cur_len as usize);
-            let row_bytes = stride.unsigned_abs() as usize;
-            let row_width_bytes = (width as usize).checked_mul(4)?;
-            if row_bytes < row_width_bytes {
+            encode_bgra_preview_jpeg(slice, width, height, stride)
+        }
+    }
+
+    fn create_bgra_mf_sample(frame: &[u8], rel_ts_100ns: i64, dur_100ns: i64) -> Option<IMFSample> {
+        unsafe {
+            let sample = MFCreateSample().ok()?;
+            let len = u32::try_from(frame.len()).ok()?;
+            let buffer = MFCreateMemoryBuffer(len).ok()?;
+            let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+            let mut max_len = 0u32;
+            buffer.Lock(&mut dst_ptr, Some(&mut max_len), None).ok()?;
+            if dst_ptr.is_null() || (max_len as usize) < frame.len() {
+                let _ = buffer.Unlock();
                 return None;
             }
-            let needed = row_bytes.checked_mul(height as usize)?;
-            if slice.len() < needed {
-                return None;
-            }
-
-            let rgb_len = (width as usize).checked_mul(height as usize)?.checked_mul(3)?;
-            let mut rgb = Vec::with_capacity(rgb_len);
-            let bottom_up = stride < 0;
-            for y in 0..(height as usize) {
-                let src_y = if bottom_up {
-                    (height as usize) - 1 - y
-                } else {
-                    y
-                };
-                let start = src_y.checked_mul(row_bytes)?;
-                let end = start.checked_add(row_width_bytes)?;
-                let row = slice.get(start..end)?;
-                for px in row.as_chunks::<4>().0 {
-                    rgb.push(px[2]); // R
-                    rgb.push(px[1]); // G
-                    rgb.push(px[0]); // B
-                }
-            }
-
-            let mut out = Vec::new();
-            let encoder = jpeg_encoder::Encoder::new(&mut out, 70);
-            encoder
-                .encode(&rgb, width as u16, height as u16, jpeg_encoder::ColorType::Rgb)
-                .ok()?;
-            Some(out)
+            std::ptr::copy_nonoverlapping(frame.as_ptr(), dst_ptr, frame.len());
+            let _ = buffer.Unlock();
+            buffer.SetCurrentLength(len).ok()?;
+            sample.AddBuffer(&buffer).ok()?;
+            let _ = sample.SetSampleTime(rel_ts_100ns);
+            let _ = sample.SetSampleDuration(dur_100ns);
+            Some(sample)
         }
     }
 
@@ -698,6 +1003,9 @@ mod platform {
         loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
+                    EngineCommand::ListCameras { reply } => {
+                        let _ = reply.send(list_cameras_on_thread());
+                    }
                     EngineCommand::StartCamera { config, reply } => {
                         if recording.is_some() {
                             let _ = reply.send(Err(
@@ -734,7 +1042,7 @@ mod platform {
                             let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
                             continue;
                         };
-                        match begin_sink_writer(meta, &cam.format) {
+                        match begin_sink_writer(meta, &cam.format, cam.explicit_top_down_stride) {
                             Ok(rec) => {
                                 recording = Some(rec);
                                 recording_flag.store(true, Ordering::Release);
@@ -757,53 +1065,99 @@ mod platform {
             }
 
             if let Some(ref cam) = camera {
-                let mut stream_idx = 0u32;
-                let mut flags = 0u32;
-                let mut timestamp = 0i64;
-                let mut sample: Option<IMFSample> = None;
+                match cam.source {
+                    ActiveSource::Usb { ref reader, stride } => {
+                        let mut stream_idx = 0u32;
+                        let mut flags = 0u32;
+                        let mut timestamp = 0i64;
+                        let mut sample: Option<IMFSample> = None;
 
-                let read_res = unsafe {
-                    cam.reader.ReadSample(
-                        MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                        0,
-                        Some(&mut stream_idx),
-                        Some(&mut flags),
-                        Some(&mut timestamp),
-                        Some(&mut sample),
-                    )
-                };
+                        let read_res = unsafe {
+                            reader.ReadSample(
+                                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                                0,
+                                Some(&mut stream_idx),
+                                Some(&mut flags),
+                                Some(&mut timestamp),
+                                Some(&mut sample),
+                            )
+                        };
 
-                if let Ok(()) = read_res {
-                    if let Some(sample) = sample {
-                        if last_preview.elapsed() >= Duration::from_millis(66) {
-                            if let Some(jpeg) = encode_preview_jpeg(
-                                &sample,
-                                cam.format.width,
-                                cam.format.height,
-                                cam.stride,
-                            ) {
-                                let _ = preview_tx.send(jpeg);
-                                last_preview = Instant::now();
-                            }
-                        }
-
-                        if let Some(ref mut rec) = recording {
-                            let base = *rec.first_sample_ts.get_or_insert(timestamp);
-                            let rel_ts = (timestamp - base).max(0);
-                            unsafe {
-                                let _ = sample.SetSampleTime(rel_ts);
-                                if let Err(err) = rec.writer.WriteSample(rec.stream_index, &sample) {
-                                    tracing::warn!("WriteSample error: {err}");
+                        if let Ok(()) = read_res {
+                            if let Some(sample) = sample {
+                                if last_preview.elapsed() >= Duration::from_millis(66) {
+                                    if let Some(jpeg) = encode_sample_preview_jpeg(
+                                        &sample,
+                                        cam.format.width,
+                                        cam.format.height,
+                                        stride,
+                                    ) {
+                                        let _ = preview_tx.send(jpeg);
+                                        last_preview = Instant::now();
+                                    }
                                 }
+
+                                if let Some(ref mut rec) = recording {
+                                    let base = *rec.first_sample_ts.get_or_insert(timestamp);
+                                    let rel_ts = (timestamp - base).max(0);
+                                    unsafe {
+                                        let _ = sample.SetSampleTime(rel_ts);
+                                        if let Err(err) =
+                                            rec.writer.WriteSample(rec.stream_index, &sample)
+                                        {
+                                            tracing::warn!("WriteSample error: {err}");
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    ActiveSource::Cctv(ref cctv) => {
+                        match cctv.frame_rx.recv_timeout(Duration::from_millis(15)) {
+                            Ok(frame) => {
+                                if last_preview.elapsed() >= Duration::from_millis(66) {
+                                    if let Some(jpeg) = encode_bgra_preview_jpeg(
+                                        &frame,
+                                        cam.format.width,
+                                        cam.format.height,
+                                        (cam.format.width * 4) as i32,
+                                    ) {
+                                        let _ = preview_tx.send(jpeg);
+                                        last_preview = Instant::now();
+                                    }
+                                }
+
+                                if let Some(ref mut rec) = recording {
+                                    let rel_ts = (rec.started_at.elapsed().as_nanos() / 100) as i64;
+                                    let dur_100ns = 10_000_000i64 / i64::from(cam.format.fps.max(1));
+                                    if let Some(sample) =
+                                        create_bgra_mf_sample(&frame, rel_ts, dur_100ns)
+                                    {
+                                        unsafe {
+                                            if let Err(err) =
+                                                rec.writer.WriteSample(rec.stream_index, &sample)
+                                            {
+                                                tracing::warn!("CCTV WriteSample error: {err}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => {
+                                thread::sleep(Duration::from_millis(30));
                             }
                         }
                     }
-                } else {
-                    thread::sleep(Duration::from_millis(10));
                 }
             } else {
                 match cmd_rx.recv() {
                     Ok(cmd) => match cmd {
+                        EngineCommand::ListCameras { reply } => {
+                            let _ = reply.send(list_cameras_on_thread());
+                        }
                         EngineCommand::StartCamera { config, reply } => match open_camera(&config) {
                             Ok(cam) => {
                                 let fmt = cam.format.clone();
@@ -836,10 +1190,6 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn list_cameras() -> Result<Vec<CameraDevice>, String> {
-        Err("Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string())
-    }
-
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
         _preview_tx: watch::Sender<Vec<u8>>,
@@ -847,6 +1197,11 @@ mod platform {
     ) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
+                EngineCommand::ListCameras { reply } => {
+                    let _ = reply.send(Err(
+                        "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
+                    ));
+                }
                 EngineCommand::StartCamera { reply, .. } => {
                     let _ = reply.send(Err(
                         "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),

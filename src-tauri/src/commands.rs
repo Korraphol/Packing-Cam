@@ -1,6 +1,6 @@
 use crate::config::{
     build_video_rel_path, disk_free_bytes, ensure_dir_writable, resolve_safe_video_path,
-    validate_video_dir, validate_work_url, AppConfig,
+    validate_cctv_url, validate_video_dir, validate_work_url, AppConfig,
 };
 use crate::db::{Database, NewVideo, VideoRecord};
 use crate::media_server::sanitize_rel_video_path;
@@ -41,6 +41,8 @@ pub struct RuntimeInfo {
     pub disk_free_bytes: Option<u64>,
     pub work_url: String,
     pub allowed_work_hosts: Vec<String>,
+    pub camera_source: String,
+    pub cctv_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,6 +145,8 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Strin
         disk_free_bytes: free,
         work_url: cfg.work_url,
         allowed_work_hosts: cfg.allowed_work_hosts,
+        camera_source: cfg.camera_source,
+        cctv_url: cfg.cctv_url,
     })
 }
 
@@ -158,6 +162,8 @@ pub fn start_camera(
     width: u32,
     height: u32,
     fps: u32,
+    source_type: Option<String>,
+    cctv_url: Option<String>,
 ) -> Result<ActualCameraFormat, String> {
     if state.engine.is_recording() {
         return Err("กรุณาจบคลิปก่อนเปลี่ยนกล้องหรือความละเอียด".to_string());
@@ -171,9 +177,36 @@ pub fn start_camera(
     if fps != 0 && !(1..=120).contains(&fps) {
         return Err("ค่า FPS ไม่ถูกต้อง (1–120)".to_string());
     }
+
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?
+        .clone();
+
+    let resolved_source = match source_type
+        .as_deref()
+        .unwrap_or(&cfg.camera_source)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "cctv" => "cctv".to_string(),
+        _ => "usb".to_string(),
+    };
+
+    let resolved_cctv_url = if resolved_source == "cctv" {
+        let raw_url = cctv_url.unwrap_or(cfg.cctv_url);
+        validate_cctv_url(&raw_url)?.to_string()
+    } else {
+        String::new()
+    };
+
     let clean_device_id: String = device_id.trim().chars().take(512).collect();
     state.engine.start_camera(CameraConfig {
+        source_type: resolved_source,
         device_id: clean_device_id,
+        cctv_url: resolved_cctv_url,
         width,
         height,
         fps,
@@ -503,6 +536,42 @@ pub fn set_work_url(state: State<'_, AppState>, url: String) -> Result<RuntimeIn
             let parsed = validate_work_url(trimmed, &cfg.allowed_work_hosts)?;
             cfg.work_url = parsed.to_string();
         }
+        cfg.save()?;
+    }
+    get_runtime_info(state)
+}
+
+#[tauri::command]
+pub fn set_camera_source(
+    state: State<'_, AppState>,
+    source_type: String,
+    cctv_url: String,
+) -> Result<RuntimeInfo, String> {
+    if state.engine.is_recording() {
+        return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนแหล่งสัญญาณกล้อง".to_string());
+    }
+    let clean_source = match source_type.trim().to_ascii_lowercase().as_str() {
+        "cctv" => "cctv".to_string(),
+        "usb" | "" => "usb".to_string(),
+        _ => return Err("แหล่งสัญญาณกล้องต้องเป็น usb หรือ cctv เท่านั้น".to_string()),
+    };
+
+    let trimmed_url = cctv_url.trim();
+    let clean_url = if clean_source == "cctv" {
+        validate_cctv_url(trimmed_url)?.to_string()
+    } else if trimmed_url.is_empty() {
+        String::new()
+    } else {
+        validate_cctv_url(trimmed_url)?.to_string()
+    };
+
+    {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        cfg.camera_source = clean_source;
+        cfg.cctv_url = clean_url;
         cfg.save()?;
     }
     get_runtime_info(state)
