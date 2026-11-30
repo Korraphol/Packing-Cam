@@ -63,3 +63,15 @@ export function setWorkUrl(url) {
 export function openWorkWindow(url) {
   return tauriInvoke('open_work_window', { url })
 }
+
+export function checkForUpdate() {
+  return tauriInvoke('check_for_update')
+}
+
+export function installUpdate() {
+  return tauriInvoke('install_update')
+}
+
+export function launchUninstaller() {
+  return tauriInvoke('launch_uninstaller')
+}

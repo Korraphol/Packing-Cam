@@ -1,0 +1,363 @@
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UninstallTarget {
+    Nsis(PathBuf),
+    Msi(String),
+    WindowsSettings,
+    Unsupported,
+}
+
+/// Validates a Windows Installer ProductCode GUID in exact `{8-4-4-4-12}` format.
+pub fn is_valid_msi_guid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx == 0 || idx == 37 {
+            continue;
+        }
+        if matches!(idx, 9 | 14 | 19 | 24) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts the first valid `{GUID}` ProductCode from a string such as
+/// `MsiExec.exe /X{...}`, `MsiExec.exe /I{...}`, or a bare `{GUID}` subkey name.
+pub fn parse_msi_product_code(raw: &str) -> Option<String> {
+    let start = raw.find('{')?;
+    let rest = &raw[start..];
+    if rest.len() < 38 {
+        return None;
+    }
+    let candidate = &rest[..38];
+    if is_valid_msi_guid(candidate) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_nsis_uninstaller() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let candidate = dir.join("uninstall.exe");
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(target_os = "windows")]
+mod win_reg {
+    use super::parse_msi_product_code;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn read_reg_string(key: HKEY, value_name: &str) -> Option<String> {
+        let wide_name = to_wide(value_name);
+        let mut reg_type = REG_VALUE_TYPE::default();
+        let mut buf_bytes: u32 = 0;
+
+        let err = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                None,
+                Some(&mut buf_bytes),
+            )
+        };
+        if err != ERROR_SUCCESS || buf_bytes == 0 || buf_bytes > 16 * 1024 {
+            return None;
+        }
+        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+            return None;
+        }
+
+        let mut buf: Vec<u16> = vec![0; (buf_bytes as usize).div_ceil(2)];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let err = unsafe {
+            RegQueryValueExW(
+                key,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut actual_bytes),
+            )
+        };
+        if err != ERROR_SUCCESS {
+            return None;
+        }
+
+        let char_len = (actual_bytes as usize) / 2;
+        let slice = &buf[..char_len.min(buf.len())];
+        let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let s = OsString::from_wide(&slice[..trimmed_len])
+            .to_string_lossy()
+            .into_owned();
+        Some(s)
+    }
+
+    pub fn find_msi_product_code() -> Option<String> {
+        const SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+        let wide_subkey = to_wide(SUBKEY);
+
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut hkey = HKEY::default();
+            let err = unsafe {
+                RegOpenKeyExW(
+                    root,
+                    PCWSTR(wide_subkey.as_ptr()),
+                    0,
+                    KEY_READ,
+                    &mut hkey,
+                )
+            };
+            if err != ERROR_SUCCESS {
+                continue;
+            }
+            let _guard = RegKeyGuard(hkey);
+
+            let mut index: u32 = 0;
+            loop {
+                let mut name_buf = [0u16; 256];
+                let mut name_len = name_buf.len() as u32;
+                let enum_err = unsafe {
+                    RegEnumKeyExW(
+                        hkey,
+                        index,
+                        windows::core::PWSTR(name_buf.as_mut_ptr()),
+                        &mut name_len,
+                        None,
+                        windows::core::PWSTR::null(),
+                        None,
+                        None,
+                    )
+                };
+                if enum_err != ERROR_SUCCESS {
+                    break;
+                }
+                index += 1;
+
+                let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
+                    .to_string_lossy()
+                    .into_owned();
+                let wide_child = to_wide(&sub_name);
+                let mut child_key = HKEY::default();
+                let open_child = unsafe {
+                    RegOpenKeyExW(
+                        hkey,
+                        PCWSTR(wide_child.as_ptr()),
+                        0,
+                        KEY_READ,
+                        &mut child_key,
+                    )
+                };
+                if open_child != ERROR_SUCCESS {
+                    continue;
+                }
+                let _child_guard = RegKeyGuard(child_key);
+
+                let Some(display_name) = read_reg_string(child_key, "DisplayName") else {
+                    continue;
+                };
+                if display_name.trim() != "Packing Cam" {
+                    continue;
+                }
+                if let Some(publisher) = read_reg_string(child_key, "Publisher") {
+                    if !publisher.trim().is_empty()
+                        && publisher.trim() != "Korraphol Dararattanasilp"
+                    {
+                        continue;
+                    }
+                }
+
+                if let Some(guid) = parse_msi_product_code(&sub_name) {
+                    return Some(guid);
+                }
+                if let Some(uninst) = read_reg_string(child_key, "UninstallString") {
+                    if let Some(guid) = parse_msi_product_code(&uninst) {
+                        return Some(guid);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+pub fn detect_uninstall_target() -> UninstallTarget {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(nsis_path) = find_nsis_uninstaller() {
+            return UninstallTarget::Nsis(nsis_path);
+        }
+        if let Some(guid) = win_reg::find_msi_product_code() {
+            return UninstallTarget::Msi(guid);
+        }
+        UninstallTarget::WindowsSettings
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        UninstallTarget::Unsupported
+    }
+}
+
+pub fn uninstall_method_name() -> &'static str {
+    match detect_uninstall_target() {
+        UninstallTarget::Nsis(_) => "nsis",
+        UninstallTarget::Msi(_) => "msi",
+        UninstallTarget::WindowsSettings => "windows-settings",
+        UninstallTarget::Unsupported => "unsupported",
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_windows_apps_settings() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = std::ffi::OsStr::new("ms-settings:appsfeatures")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err("ไม่สามารถเปิดหน้าต่าง Windows Apps & Features ได้".to_string());
+    }
+    Ok(())
+}
+
+/// Spawns the platform uninstaller. Returns `Ok(true)` if the caller should exit
+/// the app so the uninstaller can replace/remove files, or `Ok(false)` if only
+/// Windows Settings was opened.
+pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
+    match target {
+        UninstallTarget::Nsis(path) => {
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|_| "ไม่พบไฟล์ถอนการติดตั้ง (uninstall.exe)".to_string())?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("ไฟล์ถอนการติดตั้งไม่ถูกต้อง".to_string());
+            }
+            std::process::Command::new(path)
+                .spawn()
+                .map_err(|e| format!("เปิดโปรแกรมถอนการติดตั้งไม่สำเร็จ: {e}"))?;
+            Ok(true)
+        }
+        UninstallTarget::Msi(guid) => {
+            if !is_valid_msi_guid(guid) {
+                return Err("รหัส MSI ProductCode ไม่ถูกต้อง".to_string());
+            }
+            std::process::Command::new("msiexec.exe")
+                .args(["/x", guid])
+                .spawn()
+                .map_err(|e| format!("เปิด Windows Installer (msiexec) ไม่สำเร็จ: {e}"))?;
+            Ok(true)
+        }
+        UninstallTarget::WindowsSettings => {
+            #[cfg(target_os = "windows")]
+            {
+                open_windows_apps_settings()?;
+                Ok(false)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err("การถอนการติดตั้งรองรับบน Windows เท่านั้น".to_string())
+            }
+        }
+        UninstallTarget::Unsupported => {
+            Err("การถอนการติดตั้งอัตโนมัติรองรับบน Windows 10/11 เท่านั้น".to_string())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_valid_msi_guid, parse_msi_product_code};
+
+    #[test]
+    fn valid_msi_guids_are_accepted() {
+        assert!(is_valid_msi_guid("{12345678-1234-ABCD-EF01-1234567890AB}"));
+        assert!(is_valid_msi_guid("{abcdef01-2345-6789-abcd-ef0123456789}"));
+    }
+
+    #[test]
+    fn invalid_msi_guids_are_rejected() {
+        assert!(!is_valid_msi_guid(""));
+        assert!(!is_valid_msi_guid("12345678-1234-1234-1234-123456789012"));
+        assert!(!is_valid_msi_guid("{12345678-1234-1234-1234-12345678901}"));
+        assert!(!is_valid_msi_guid("{12345678-1234-1234-1234-1234567890123}"));
+        assert!(!is_valid_msi_guid("{1234567G-1234-1234-1234-123456789012}"));
+        assert!(!is_valid_msi_guid("{12345678_1234-1234-1234-123456789012}"));
+        assert!(!is_valid_msi_guid("{12345678-1234-1234-1234-123456789012} && calc"));
+    }
+
+    #[test]
+    fn parse_msi_product_code_extracts_guid_from_uninstall_strings() {
+        assert_eq!(
+            parse_msi_product_code("MsiExec.exe /X{A1B2C3D4-E5F6-1234-5678-90ABCDEF1234}"),
+            Some("{A1B2C3D4-E5F6-1234-5678-90ABCDEF1234}".to_string())
+        );
+        assert_eq!(
+            parse_msi_product_code("MsiExec.exe /I{a1b2c3d4-e5f6-1234-5678-90abcdef1234}"),
+            Some("{a1b2c3d4-e5f6-1234-5678-90abcdef1234}".to_string())
+        );
+        assert_eq!(
+            parse_msi_product_code("{A1B2C3D4-E5F6-1234-5678-90ABCDEF1234}"),
+            Some("{A1B2C3D4-E5F6-1234-5678-90ABCDEF1234}".to_string())
+        );
+        assert_eq!(parse_msi_product_code("C:\\Program Files\\Packing Cam\\uninstall.exe"), None);
+        assert_eq!(parse_msi_product_code("MsiExec.exe /X{invalid-guid}"), None);
+    }
+}

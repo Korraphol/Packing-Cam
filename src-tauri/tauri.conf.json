@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Packing Cam",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "identifier": "com.packingcam.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -18,7 +18,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
+    "createUpdaterArtifacts": false,
     "publisher": "Korraphol Dararattanasilp",
     "copyright": "Copyright (c) 2026 Korraphol Dararattanasilp",
     "license": "LicenseRef-Proprietary",
@@ -37,6 +41,17 @@
         "installMode": "both",
         "compression": "lzma",
         "installerHooks": "./nsis/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY4REM4Mjk2NEU3REI2MUEKUldRYXRuMU9sb0xjK0xhTTUycEdwc2pkalExWSs2dlhYRU1wY21INm8vWFg2YTkxaGlwbXM2TkYK",
+      "endpoints": [
+        "https://github.com/Korraphol/Packing-Cam/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

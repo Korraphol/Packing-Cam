@@ -1,6 +1,6 @@
 [package]
 name = "packing-cam"
-version = "1.0.5"
+version = "1.0.6"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "LicenseRef-Proprietary"
@@ -15,6 +15,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "time", "sync", "io-util"] }
@@ -38,6 +39,8 @@ windows = { version = "0.58", features = [
   "Win32_System_Com",
   "Win32_Media_MediaFoundation",
   "Win32_Storage_FileSystem",
+  "Win32_System_Registry",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
 ] }

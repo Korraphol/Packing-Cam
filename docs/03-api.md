@@ -8,7 +8,7 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts` |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `updaterConfigured`, `uninstallMethod`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts` |
 | `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (RAII `ComDeviceArray`) |
 | `start_camera` | `{ deviceId, width, height, fps }` | `ActualCameraFormat` | ปฏิเสธขณะกำลังอัด; ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
 | `stop_camera` | — | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง |
@@ -24,6 +24,14 @@
 | `set_video_dir` | `{ path }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตรวจ `validate_video_dir` + write probe + atomic save |
 | `set_work_url` | `{ url }` | `RuntimeInfo` | ตรวจ `validate_work_url` (`https://` + `allowed_work_hosts`, ห้าม userinfo/IP/localhost) แล้วบันทึกใน `config.json` |
 | `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, allowlist-only, deny popups นอก allowlist และ deny permissions) |
+| `check_for_update` | — | `UpdateCheckDto` | เช็กเวอร์ชันล่าสุดจาก `latest.json` (`tauri-plugin-updater`); คืน `{ currentVersion, available, version, date, body, configured }` |
+| `install_update` | — | `()` | ปฏิเสธขณะกำลังอัด; ดาวน์โหลด + ตรวจ Ed25519 signature + ติดตั้งแบบ `passive` และรีสตาร์ต (ส่ง event `update-progress`) |
+| `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด; เปิด `uninstall.exe` (NSIS), `msiexec /x {GUID}` (MSI), หรือ `ms-settings:appsfeatures` |
+
+## Tauri Events (Backend -> Frontend)
+
+- `recording-close-blocked` — ส่งเมื่อผู้ใช้พยายามปิดหน้าต่างหลักขณะกำลังอัดคลิป
+- `update-progress` — ส่งความคืบหน้าการอัปเดต `{ stage, downloaded, total, percent }` (`downloading` / `installing` / `restarting` / `error`)
 
 ## โครงสร้าง `VideoItemDto`
 

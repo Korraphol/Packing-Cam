@@ -1,7 +1,7 @@
 {
   "name": "packing-cam",
   "private": true,
-  "version": "1.0.5",
+  "version": "1.0.6",
   "author": "Korraphol Dararattanasilp",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",
@@ -9,7 +9,8 @@
     "dev": "vite",
     "build": "vite build",
     "tauri": "tauri",
-    "test": "node --test src/lib/*.test.js"
+    "test": "node --test src/lib/*.test.js",
+    "updater:keygen": "node scripts/setup-updater-key.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

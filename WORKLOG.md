@@ -356,3 +356,36 @@
 
 - แก้ SHA ของ `actions/upload-artifact` ใน job `build-windows` ของ `.github/workflows/build-windows.yml` เป็น `ea165f8d65b6e75b540449e92b4886f43607fa02` และปรับ input ของ `rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998` ให้ตรงสเปก (`working-directory: src-tauri` + `ignore`)
 - re-tag `v1.0.5` และ push ใหม่
+
+## [2026-11-30] Antigravity | auto-updater + 3-part uninstaller — ผ่านทดสอบ macOS + cross-check Windows 64-bit แล้ว
+
+- **ระบบถอนการติดตั้ง (Uninstall) 3 ส่วน:**
+  - อัปเกรด `src-tauri/nsis/hooks.nsh`: สร้าง/ลบ Start Menu shortcut (`Uninstall Packing Cam.lnk`), ป้องกันการลบ `video-dir.txt` และถามล้างค่าตั้งค่าเฉพาะตอนถอนการติดตั้งปกติ (`IfSilent` ข้ามเมื่ออัปเดตเงียบ), และคงไฟล์วิดีโอ (`.mp4`) กับ SQLite (`packing-cam.db`) ไว้เสมอ
+  - เพิ่ม `src-tauri/src/uninstall.rs` + คำสั่ง `launch_uninstaller`: ตรวจจับ NSIS (`uninstall.exe` ไม่เป็น symlink), MSI ProductCode `{GUID}` จาก Windows Registry (`Win32_System_Registry`), หรือเปิด `ms-settings:appsfeatures` (`ShellExecuteW`) พร้อมบล็อกขณะกำลังอัดคลิป
+- **ระบบเช็กและอัปเดตเวอร์ชันอัตโนมัติ (`tauri-plugin-updater` + Ed25519):**
+  - เพิ่ม `src-tauri/src/updater.rs` + คำสั่ง `check_for_update`, `install_update` และ event `update-progress` (ดาวน์โหลด + ตรวจลายเซ็น + ติดตั้งแบบ `passive` + รีสตาร์ต)
+  - ตั้งค่า `plugins.updater` ใน `src-tauri/tauri.conf.json` ชี้ไปยัง `https://github.com/Korraphol/Packing-Cam/releases/latest/download/latest.json` (`createUpdaterArtifacts: false` เพื่อให้ CI เซ็น `.sig` หลัง `signtool.exe`)
+  - อัปเดต `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, และ `.gitignore` (`*.key`, `*.sig`)
+- **UI & Helper & CI:**
+  - เพิ่ม `src/components/AppMaintenanceSettings.jsx`, `src/lib/maintenance.js`, `src/lib/maintenance.test.js`, และอัปเดต `src/App.jsx`, `src/lib/api.js`, `src/styles.css` (เช็กอัปเดตอัตโนมัติหลังเปิดแอป 3 วินาทีเมื่อตั้งค่า pubkey แล้ว, แสดงแบนเนอร์/ความคืบหน้า, และยืนยัน 2 ขั้นตอนก่อนถอนการติดตั้ง)
+  - เพิ่ม `scripts/setup-updater-key.mjs` (`npm run updater:keygen`), อัปเดต `.github/workflows/build-windows.yml` (สร้าง `*.sig` และ `latest.json` เมื่อมี `TAURI_SIGNING_PRIVATE_KEY`), และเพิ่มคู่มือ `docs/09-auto-updater-and-uninstall.md` พร้อมอัปเดต `docs/03-api.md`, `README.md`, `TODO.md`
+- **ผลการตรวจสอบหลังแก้ไขสุดท้าย:**
+  - `npm test` — 8 passed, 0 failed (`src/lib/maintenance.test.js`, `src/lib/tauri.test.js`, `src/lib/workUrl.test.js`)
+  - `npm run build` — passed (42 modules, built in 305ms)
+  - `npm audit --audit-level=high` — 0 vulnerabilities
+  - `node --check scripts/setup-updater-key.mjs` + YAML/JSON check — OK
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 21 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+## [2026-11-30] Antigravity | release v1.0.6 — อัปเวอร์ชันและออก tag v1.0.6 (Auto-Updater + 3-part Uninstaller)
+
+- ปรับเวอร์ชันเป็น `1.0.6` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `src/App.jsx`, `src/components/AppMaintenanceSettings.jsx`, และ `README.md`
+- ฝัง `plugins.updater.pubkey` ใน `src-tauri/tauri.conf.json` และยืนยัน GitHub Secrets (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) พร้อมปรับ `.github/workflows/build-windows.yml` ใช้ `UPDATER_SIGNING_KEY` → `TAURI_SIGNING_PRIVATE_KEY_PATH` + `--app-version` เพื่อกัน env conflict ใน `tauri signer sign`
+- ผลการตรวจสอบหลังปรับเวอร์ชัน `1.0.6`:
+  - `npm test` — 8 passed, 0 failed
+  - `npm run build` — passed (42 modules, built in 291ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 21 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors)

@@ -791,3 +791,122 @@ code { color: #7dd3fc; }
   .layout { grid-template-columns: 1fr; }
   .header { flex-direction: column; }
 }
+
+.update-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid #0284c7;
+  border-radius: 10px;
+  background: #082f49;
+  color: #bae6fd;
+  font-size: 12px;
+}
+
+.maintenance-settings {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #1e293b;
+}
+
+.version-pill {
+  padding: 2px 8px;
+  border: 1px solid #334155;
+  border-radius: 999px;
+  background: #0f172a;
+  color: #7dd3fc;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.maintenance-block {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid #1e293b;
+  border-radius: 10px;
+  background: #0b1220;
+}
+
+.maintenance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.maintenance-label {
+  color: #cbd5e1;
+  font-size: 12px;
+}
+
+.maintenance-title {
+  margin: 0;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.muted-mini {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.update-available-box {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid #0369a1;
+  border-radius: 9px;
+  background: #0c1f33;
+  display: grid;
+  gap: 8px;
+}
+
+.update-notes {
+  margin: 0;
+  color: #cbd5e1;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.update-progress-wrap {
+  margin-top: 8px;
+  display: grid;
+  gap: 6px;
+}
+
+.update-progress-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: #1e293b;
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  background: #38bdf8;
+  transition: width 0.2s ease;
+}
+
+.uninstall-confirm {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid #b91c1c;
+  border-radius: 9px;
+  background: #2a0b0f;
+  display: grid;
+  gap: 8px;
+}
+
+.uninstall-confirm p {
+  margin: 0;
+  color: #fecaca;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
