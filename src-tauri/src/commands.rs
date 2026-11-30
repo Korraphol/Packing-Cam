@@ -804,14 +804,34 @@ pub async fn launch_uninstaller(
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนถอนการติดตั้งโปรแกรม".to_string());
     }
 
-    let target = detect_uninstall_target();
-    let should_exit = spawn_uninstaller(&target)?;
+    let _ = state.engine.stop_camera();
+
+    let should_exit = tokio::task::spawn_blocking(move || {
+        let target = detect_uninstall_target();
+        spawn_uninstaller(&target)
+    })
+    .await
+    .map_err(|e| format!("เปิดตัวถอนการติดตั้งไม่สำเร็จ: {e}"))??;
+
     if should_exit {
-        let _ = state.engine.stop_camera();
+        state
+            .engine
+            .shutdown_and_wait(std::time::Duration::from_millis(800));
+        if let Some(wv) = app.get_webview("work-site") {
+            let _ = wv.close();
+        }
+
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            if let Some(win) = app_handle.get_window("main") {
+                let _ = win.close();
+            }
             app_handle.exit(0);
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::process::exit(0);
+            });
         });
         Ok("กำลังเปิดตัวถอนการติดตั้งและปิดโปรแกรม Packing Cam...".to_string())
     } else {

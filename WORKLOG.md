@@ -510,3 +510,16 @@
 
 - ลบข้อความข้อตกลงเดิมออกจาก `LICENSE`, `src-tauri/LICENSE.rtf` (คงโครง RTF ว่างที่ valid สำหรับตัวติดตั้ง NSIS/WiX), และ `src/components/LicenseModal.jsx` เพื่อรอใส่ข้อความใหม่ภายหลัง
 - ปรับเวอร์ชันเป็น `1.0.9` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md`
+
+## [2026-11-30] Antigravity | fix(uninstall) Windows STA COM, SEE_MASK_NOASYNC, UAC & clean exit — ผ่าน
+
+- แก้ปัญหาปุ่มถอนการติดตั้งในตัวโปรแกรม (`launch_uninstaller`) ที่ไม่ทำงานบน Windows:
+  - `src-tauri/src/uninstall.rs`: เปลี่ยนจาก `ShellExecuteW` เป็น `ShellExecuteExW` พร้อม `StaComGuard` (`COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE`), flag `SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS`, ใช้ `lpDirectory = %TEMP%` (แทน `$INSTDIR` เพื่อไม่ให้ล็อกโฟลเดอร์ตอนลบ), ตรวจสิทธิ์เขียนโฟลเดอร์โปรแกรมเพื่อใช้ `"runas"` กับ Per-Machine (`Program Files`) พร้อม fallback `"runas"` และจับ `ERROR_CANCELLED` ไม่ให้ปิดแอปเมื่อผู้ใช้กดยกเลิก UAC; สแกน Registry ครอบคลุมทั้ง `KEY_WOW64_64KEY` และ `KEY_WOW64_32KEY` และเรียก `%SystemRoot%\System32\msiexec.exe` สำหรับ MSI
+  - `src-tauri/src/recorder.rs`: เพิ่ม `EngineCommand::Shutdown { reply }` และ `shutdown_and_wait()` เพื่อปิดกล้อง/`ffmpeg.exe` ให้เรียบร้อยก่อนเริ่มถอนการติดตั้ง
+  - `src-tauri/src/commands.rs`: รัน `detect_uninstall_target()` + `spawn_uninstaller()` ใน `spawn_blocking`, ปิดกล้อง + `shutdown_and_wait` + ปิด child webview `work-site` + ปิดหน้าต่างหลักก่อน `app.exit(0)` (พร้อม watchdog `std::process::exit(0)`)
+  - `src-tauri/nsis/hooks.nsh`: เพิ่ม `RMDir "$INSTDIR"` หลัง `Delete "$INSTDIR\video-dir.txt"` เพื่อไม่ให้เหลือโฟลเดอร์ว่าง
+- ผลการตรวจสอบหลังแก้ไขสุดท้าย (ก่อนลบ build caches `src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 23 passed, 0 failed
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)

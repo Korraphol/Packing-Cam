@@ -32,6 +32,7 @@ _packing_cam_video_done:
 
   IfSilent _packing_cam_uninst_done
   Delete "$INSTDIR\video-dir.txt"
+  RMDir "$INSTDIR"
 
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 \
     "ต้องการลบไฟล์ตั้งค่าและแคชของโปรแกรม Packing Cam ด้วยหรือไม่?$\r$\n$\r$\nหมายเหตุ: ไฟล์วิดีโอ (.mp4) และฐานข้อมูลประวัติคลิป (packing-cam.db) จะไม่ถูกลบ เพื่อความปลอดภัยของข้อมูลหลักฐาน" \

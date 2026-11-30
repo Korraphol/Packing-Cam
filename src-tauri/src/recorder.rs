@@ -105,7 +105,9 @@ enum EngineCommand {
     StopRecording {
         reply: Sender<Result<CompletedRecording, String>>,
     },
-    Shutdown,
+    Shutdown {
+        reply: Option<Sender<()>>,
+    },
 }
 
 pub struct CameraEngine {
@@ -152,7 +154,14 @@ impl CameraEngine {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.send(EngineCommand::Shutdown);
+        let _ = self.send(EngineCommand::Shutdown { reply: None });
+    }
+
+    pub fn shutdown_and_wait(&self, timeout: std::time::Duration) {
+        let (tx, rx) = mpsc::channel();
+        if self.send(EngineCommand::Shutdown { reply: Some(tx) }).is_ok() {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 
     pub fn preview_receiver(&self) -> watch::Receiver<Vec<u8>> {
@@ -1174,10 +1183,13 @@ mod platform {
                         recording_flag.store(false, Ordering::Release);
                         let _ = reply.send(finish_sink_writer(rec));
                     }
-                    EngineCommand::Shutdown => {
+                    EngineCommand::Shutdown { reply } => {
                         drop(camera.take());
                         drop(recording.take());
                         recording_flag.store(false, Ordering::Release);
+                        if let Some(tx) = reply {
+                            let _ = tx.send(());
+                        }
                         break 'outer;
                     }
                 }
@@ -1326,9 +1338,12 @@ mod platform {
                             recording_flag.store(false, Ordering::Release);
                             let _ = reply.send(finish_sink_writer(rec));
                         }
-                        EngineCommand::Shutdown => {
+                        EngineCommand::Shutdown { reply } => {
                             drop(recording.take());
                             recording_flag.store(false, Ordering::Release);
+                            if let Some(tx) = reply {
+                                let _ = tx.send(());
+                            }
                             break 'outer;
                         }
                     },
@@ -1375,7 +1390,12 @@ mod platform {
                         "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
                     ));
                 }
-                EngineCommand::Shutdown => break,
+                EngineCommand::Shutdown { reply } => {
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
+                    break;
+                }
             }
         }
     }

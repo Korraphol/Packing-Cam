@@ -90,7 +90,8 @@ mod win_reg {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
-        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+        HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ, REG_SZ,
+        REG_VALUE_TYPE,
     };
 
     struct RegKeyGuard(HKEY);
@@ -161,74 +162,78 @@ mod win_reg {
         let wide_subkey = to_wide(SUBKEY);
 
         for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            let mut hkey = HKEY::default();
-            let err = unsafe {
-                RegOpenKeyExW(
-                    root,
-                    PCWSTR(wide_subkey.as_ptr()),
-                    0,
-                    KEY_READ,
-                    &mut hkey,
-                )
-            };
-            if err != ERROR_SUCCESS {
-                continue;
-            }
-            let _guard = RegKeyGuard(hkey);
-
-            let mut index: u32 = 0;
-            loop {
-                let mut name_buf = [0u16; 256];
-                let mut name_len = name_buf.len() as u32;
-                let enum_err = unsafe {
-                    RegEnumKeyExW(
-                        hkey,
-                        index,
-                        windows::core::PWSTR(name_buf.as_mut_ptr()),
-                        &mut name_len,
-                        None,
-                        windows::core::PWSTR::null(),
-                        None,
-                        None,
-                    )
-                };
-                if enum_err != ERROR_SUCCESS {
-                    break;
-                }
-                index += 1;
-
-                let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
-                    .to_string_lossy()
-                    .into_owned();
-                let wide_child = to_wide(&sub_name);
-                let mut child_key = HKEY::default();
-                let open_child = unsafe {
+            for view_flag in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+                let mut hkey = HKEY::default();
+                let err = unsafe {
                     RegOpenKeyExW(
-                        hkey,
-                        PCWSTR(wide_child.as_ptr()),
+                        root,
+                        PCWSTR(wide_subkey.as_ptr()),
                         0,
-                        KEY_READ,
-                        &mut child_key,
+                        KEY_READ | view_flag,
+                        &mut hkey,
                     )
                 };
-                if open_child != ERROR_SUCCESS {
+                if err != ERROR_SUCCESS {
                     continue;
                 }
-                let _child_guard = RegKeyGuard(child_key);
+                let _guard = RegKeyGuard(hkey);
 
-                let display_name = read_reg_string(child_key, "DisplayName");
-                let publisher = read_reg_string(child_key, "Publisher");
-                if !super::is_matching_uninstall_entry(display_name.as_deref(), publisher.as_deref())
-                {
-                    continue;
-                }
+                let mut index: u32 = 0;
+                loop {
+                    let mut name_buf = [0u16; 256];
+                    let mut name_len = name_buf.len() as u32;
+                    let enum_err = unsafe {
+                        RegEnumKeyExW(
+                            hkey,
+                            index,
+                            windows::core::PWSTR(name_buf.as_mut_ptr()),
+                            &mut name_len,
+                            None,
+                            windows::core::PWSTR::null(),
+                            None,
+                            None,
+                        )
+                    };
+                    if enum_err != ERROR_SUCCESS {
+                        break;
+                    }
+                    index += 1;
 
-                if let Some(guid) = parse_msi_product_code(&sub_name) {
-                    return Some(guid);
-                }
-                if let Some(uninst) = read_reg_string(child_key, "UninstallString") {
-                    if let Some(guid) = parse_msi_product_code(&uninst) {
+                    let sub_name = OsString::from_wide(&name_buf[..name_len as usize])
+                        .to_string_lossy()
+                        .into_owned();
+                    let wide_child = to_wide(&sub_name);
+                    let mut child_key = HKEY::default();
+                    let open_child = unsafe {
+                        RegOpenKeyExW(
+                            hkey,
+                            PCWSTR(wide_child.as_ptr()),
+                            0,
+                            KEY_READ | view_flag,
+                            &mut child_key,
+                        )
+                    };
+                    if open_child != ERROR_SUCCESS {
+                        continue;
+                    }
+                    let _child_guard = RegKeyGuard(child_key);
+
+                    let display_name = read_reg_string(child_key, "DisplayName");
+                    let publisher = read_reg_string(child_key, "Publisher");
+                    if !super::is_matching_uninstall_entry(
+                        display_name.as_deref(),
+                        publisher.as_deref(),
+                    ) {
+                        continue;
+                    }
+
+                    if let Some(guid) = parse_msi_product_code(&sub_name) {
                         return Some(guid);
+                    }
+                    if let Some(uninst) = read_reg_string(child_key, "UninstallString") {
+                        if let Some(guid) = parse_msi_product_code(&uninst) {
+                            return Some(guid);
+                        }
                     }
                 }
             }
@@ -265,86 +270,164 @@ pub fn uninstall_method_name() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-fn open_windows_apps_settings() -> Result<(), String> {
+mod win_shell {
+    use std::fs::{self, OpenOptions};
     use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
     use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED,
+        ERROR_ELEVATION_REQUIRED,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let verb: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let target: Vec<u16> = std::ffi::OsStr::new("ms-settings:appsfeatures")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let hinst = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(target.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (hinst.0 as isize) <= 32 {
-        return Err("ไม่สามารถเปิดหน้าต่าง Windows Apps & Features ได้".to_string());
+    pub enum ShellExecError {
+        Cancelled,
+        NeedsElevation,
+        Other(String),
     }
-    Ok(())
-}
 
-#[cfg(target_os = "windows")]
-fn launch_nsis_with_shell(path: &std::path::Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let display = path.to_string_lossy();
-    let clean_str = display.strip_prefix("\\\\?\\").unwrap_or(&display);
-    let clean_path = std::path::Path::new(clean_str);
-    let parent_str = clean_path
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    let verb: Vec<u16> = std::ffi::OsStr::new("open")
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let target: Vec<u16> = std::ffi::OsStr::new(clean_str)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let dir_wide: Vec<u16> = std::ffi::OsStr::new(&parent_str)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let hinst = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(target.as_ptr()),
-            PCWSTR::null(),
-            if parent_str.is_empty() {
-                PCWSTR::null()
-            } else {
-                PCWSTR(dir_wide.as_ptr())
-            },
-            SW_SHOWNORMAL,
-        )
-    };
-    if (hinst.0 as isize) <= 32 {
-        return Err(format!(
-            "เปิดโปรแกรมถอนการติดตั้งไม่สำเร็จ (ShellExecuteW code {})",
-            hinst.0 as isize
-        ));
+    struct StaComGuard {
+        should_uninit: bool,
     }
-    Ok(())
+
+    impl StaComGuard {
+        fn init() -> Self {
+            let hr = unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            };
+            Self {
+                should_uninit: hr.is_ok(),
+            }
+        }
+    }
+
+    impl Drop for StaComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub fn is_dir_writable(dir: &Path) -> bool {
+        let probe = dir.join(format!(".pcam-uninst-probe-{}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&probe) {
+            Ok(file) => {
+                drop(file);
+                let _ = fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn msiexec_executable() -> String {
+        if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+            let candidate = PathBuf::from(root).join("System32").join("msiexec.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+        "msiexec.exe".to_string()
+    }
+
+    pub fn shell_execute_sync(
+        verb: &str,
+        file: &str,
+        params: Option<&str>,
+    ) -> Result<(), ShellExecError> {
+        let _com = StaComGuard::init();
+        let temp_dir = std::env::temp_dir();
+        let temp_str = temp_dir.to_string_lossy();
+        let clean_temp = temp_str.strip_prefix("\\\\?\\").unwrap_or(&temp_str);
+
+        let verb_w = to_wide(verb);
+        let file_w = to_wide(file);
+        let params_w = params.map(to_wide);
+        let dir_w = to_wide(clean_temp);
+
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb_w.as_ptr()),
+            lpFile: PCWSTR(file_w.as_ptr()),
+            lpParameters: params_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            lpDirectory: PCWSTR(dir_w.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+
+        let res = unsafe { ShellExecuteExW(&mut info) };
+        if res.is_ok() {
+            if !info.hProcess.is_invalid() && !info.hProcess.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(info.hProcess);
+                }
+            }
+            return Ok(());
+        }
+
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            Err(ShellExecError::Cancelled)
+        } else if err == ERROR_ACCESS_DENIED || err == ERROR_ELEVATION_REQUIRED {
+            Err(ShellExecError::NeedsElevation)
+        } else {
+            Err(ShellExecError::Other(format!(
+                "ShellExecuteExW ล้มเหลว (Win32 error {})",
+                err.0
+            )))
+        }
+    }
+
+    pub fn launch_with_elevation_fallback(
+        prefer_runas: bool,
+        file: &str,
+        params: Option<&str>,
+        context_label: &str,
+    ) -> Result<(), String> {
+        let first_verb = if prefer_runas { "runas" } else { "open" };
+        match shell_execute_sync(first_verb, file, params) {
+            Ok(()) => Ok(()),
+            Err(ShellExecError::Cancelled) => {
+                Err("ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)".to_string())
+            }
+            Err(ShellExecError::NeedsElevation) if !prefer_runas => {
+                match shell_execute_sync("runas", file, params) {
+                    Ok(()) => Ok(()),
+                    Err(ShellExecError::Cancelled) => {
+                        Err("ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)".to_string())
+                    }
+                    Err(ShellExecError::NeedsElevation) => Err(format!(
+                        "{context_label}ไม่สำเร็จ: ต้องการสิทธิ์ผู้ดูแลระบบ (Administrator)"
+                    )),
+                    Err(ShellExecError::Other(msg)) => Err(format!("{context_label}ไม่สำเร็จ: {msg}")),
+                }
+            }
+            Err(ShellExecError::NeedsElevation) => Err(format!(
+                "{context_label}ไม่สำเร็จ: ต้องการสิทธิ์ผู้ดูแลระบบ (Administrator)"
+            )),
+            Err(ShellExecError::Other(msg)) => Err(format!("{context_label}ไม่สำเร็จ: {msg}")),
+        }
+    }
 }
 
 /// Spawns the platform uninstaller. Returns `Ok(true)` if the caller should exit
@@ -362,7 +445,15 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
                     .ok_or_else(|| "ไม่สามารถระบุโฟลเดอร์โปรแกรมได้".to_string())?;
                 let verified = is_contained_uninstaller(exe_dir, path)
                     .ok_or_else(|| "ไฟล์ถอนการติดตั้งไม่ถูกต้อง".to_string())?;
-                launch_nsis_with_shell(&verified)?;
+                let display = verified.to_string_lossy();
+                let clean_str = display.strip_prefix("\\\\?\\").unwrap_or(&display);
+                let prefer_runas = !win_shell::is_dir_writable(exe_dir);
+                win_shell::launch_with_elevation_fallback(
+                    prefer_runas,
+                    clean_str,
+                    None,
+                    "เปิดโปรแกรมถอนการติดตั้ง",
+                )?;
                 Ok(true)
             }
             #[cfg(not(target_os = "windows"))]
@@ -375,16 +466,32 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
             if !is_valid_msi_guid(guid) {
                 return Err("รหัส MSI ProductCode ไม่ถูกต้อง".to_string());
             }
-            std::process::Command::new("msiexec.exe")
-                .args(["/x", guid])
-                .spawn()
-                .map_err(|e| format!("เปิด Windows Installer (msiexec) ไม่สำเร็จ: {e}"))?;
-            Ok(true)
+            #[cfg(target_os = "windows")]
+            {
+                let msiexec = win_shell::msiexec_executable();
+                let params = format!("/x {guid}");
+                win_shell::launch_with_elevation_fallback(
+                    false,
+                    &msiexec,
+                    Some(&params),
+                    "เปิด Windows Installer (msiexec)",
+                )?;
+                Ok(true)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err("การถอนการติดตั้งรองรับบน Windows เท่านั้น".to_string())
+            }
         }
         UninstallTarget::WindowsSettings => {
             #[cfg(target_os = "windows")]
             {
-                open_windows_apps_settings()?;
+                win_shell::launch_with_elevation_fallback(
+                    false,
+                    "ms-settings:appsfeatures",
+                    None,
+                    "เปิดหน้าต่าง Windows Apps & Features",
+                )?;
                 Ok(false)
             }
             #[cfg(not(target_os = "windows"))]
