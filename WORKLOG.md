@@ -565,3 +565,8 @@
   - เปิด `dist/` ใน browser ด้วย CSP เดียวกับ `tauri.conf.json` (ไม่มี `'unsafe-inline'`) — UI แสดงสไตล์ครบ ไม่มี console/CSP error
   - ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` ที่สร้างระหว่างงานออกแล้ว
 - ยังต้องทดสอบบน Windows 10/11 จริง (เพิ่มรายการใน `TODO.md`): ดึงสาย USB ระหว่างอัด, ปิดเครื่อง/Sign out ระหว่างอัด, เพดานเวลา/ดิสก์ใกล้เต็ม, rename ขณะ AV ล็อกไฟล์, DPAPI key + `verify_audit_log`, หน้าต่างไม่ค้างตอนจบคลิปยาว
+
+## [2026-11-30] Antigravity | release v1.0.11 — รวม branch `security/round5-fixes` เข้า `main` และออก tag v1.0.11
+
+- Fast-forward merge `security/round5-fixes` (`fa78bb1`) เข้า `main` (รวมการแก้ไขรอบ 5 `G3–G8`, `G10–G16`, evidence-safe finalize, async commands, USB disconnect detection, HMAC/audit log, rotating log file, CSP `style-src 'self'`, `THIRD_PARTY_NOTICES.md`)
+- ปรับเวอร์ชันเป็น `1.0.11` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` เพื่อ trigger workflow ออก GitHub Release สำหรับ Windows 64-bit
