@@ -570,3 +570,7 @@
 
 - Fast-forward merge `security/round5-fixes` (`fa78bb1`) เข้า `main` (รวมการแก้ไขรอบ 5 `G3–G8`, `G10–G16`, evidence-safe finalize, async commands, USB disconnect detection, HMAC/audit log, rotating log file, CSP `style-src 'self'`, `THIRD_PARTY_NOTICES.md`)
 - ปรับเวอร์ชันเป็น `1.0.11` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` เพื่อ trigger workflow ออก GitHub Release สำหรับ Windows 64-bit
+
+## 2026-11-30 — ปรับปรุง README.md ให้เป็นปัจจุบัน (v1.0.11)
+- อัปเดต [README.md](file:///Users/xshize/My-Project/Packing-Cam/README.md) ให้สะท้อนสถานะปัจจุบันของ **v1.0.11 Desktop-only** (USB Media Foundation + CCTV FFmpeg LGPL, SHA-256/HMAC-SHA256 DPAPI, hash-chained `audit_log`, `recovered/`, rotating logs, ฝังหน้าเว็บงานในหน้าต่างหลักด้วย Multi-WebView, NSIS/WiX + in-app uninstall 3 ส่วน)
+- อัปเดตโครงสร้างโปรเจกต์ ลิงก์เอกสาร `docs/01`–`docs/10`, `THIRD_PARTY_NOTICES.md`, ตำแหน่งไฟล์ค่าเริ่มต้นบน Windows และคำสั่งพัฒนา/ทดสอบให้ตรงกับโค้ดปัจจุบัน โดยคงส่วนลิขสิทธิ์แบบกระชับตามแนวทางล่าสุด

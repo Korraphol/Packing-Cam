@@ -1,53 +1,121 @@
-# Packing Cam (Desktop Edition)
+# Packing Cam
 
-โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10 / Windows 11 (64-bit x86_64)** — เปิดกล้องเว็บแคม/USB, สแกนบาร์โค้ด/QR เพื่อเริ่ม–จบคลิปอัดวิดีโอ H.264 MP4 ลงเครื่อง และจัดเก็บ metadata ใน SQLite พร้อมตรวจย้อนหลังได้ทันที
+โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10/11 (64-bit)** ใช้เปิดกล้อง USB หรือกล้องเครือข่าย CCTV เพื่อบันทึกวิดีโอการแพ็กสินค้าเป็น H.264 MP4 พร้อมจัดเก็บ metadata และหลักฐานยืนยันความถูกต้องใน SQLite เพื่อตรวจสอบย้อนหลัง
 
-**ฟีเจอร์หลัก:** Native Windows Media Foundation capture/encoding · รองรับทั้ง **กล้อง USB / เว็บแคม** และ **กล้อง CCTV (RTSP / RTSPS / HTTP / HTTPS URL)** (bundle FFmpeg LGPL มาในตัวติดตั้งสำหรับโหมด CCTV) · ปรับความละเอียด 720p–4K และ FPS 15–60 · แท็บตั้งค่า (operator, station, ที่เก็บไฟล์วิดีโอ, ลิงก์เว็บงาน HTTPS) · เลือกโฟลเดอร์ติดตั้งและโฟลเดอร์เก็บวิดีโอได้ตอนติดตั้ง NSIS และเปลี่ยนภายหลังได้ · อัปเกรดด้วยการติดตั้งทับได้ทันที + ตัวถอนการติดตั้ง (Uninstall) ที่คงไฟล์วิดีโอ/SQLite ไว้เสมอ · ปักหมุดกันลบ + ลบอัตโนมัติหลัง 30 วัน · คำนวณ SHA-256 ทุกคลิป · ลงนาม record + audit log และจบคลิปอัตโนมัติเมื่อถึงเวลาสูงสุด/ดิสก์ใกล้เต็ม/กล้องหลุด · แสดงเว็บงาน EFLOW (`cloudapp.eflowsys.com`) ฝังในหน้าต่างหลักแบบ unprivileged
+- **สถานะปัจจุบัน:** `v1.0.11` (Desktop-only — Tauri v2 + React 19 + Rust)
+- **ความปลอดภัย:** ผ่านการทบทวนความปลอดภัย 5 รอบ ([รอบที่ 1](docs/06-security-review.md) · [รอบที่ 2](docs/07-security-review.md) · [รอบที่ 3](docs/08-security-review.md) · [รอบที่ 4](docs/09-security-review.md) · [รอบที่ 5](docs/10-security-review.md))
 
-> สถานะ: **v1.0.11 Desktop-only** · ผ่านการปรับปรุงความปลอดภัยรอบ 1–5 (`docs/06`–[`docs/10-security-review.md`](docs/10-security-review.md))
+---
 
-## การติดตั้งใช้งาน (Windows 10/11 64-bit)
+## ฟีเจอร์หลัก
 
-1. ดาวน์โหลดตัวติดตั้ง `.exe` (NSIS) หรือ `.msi` (WiX) จากหน้า **GitHub Releases**
-2. หากองค์กรใช้ใบรับรองภายใน (`.cer`) ให้ติดตั้งก่อนตาม [`docs/05-self-signed-code-signing.md`](docs/05-self-signed-code-signing.md)
-3. เปิด **Packing Cam** → ไปที่แท็บ **ตั้งค่า**:
-   - เลือกกล้อง, ความละเอียด, FPS, ชื่อผู้บันทึก/สถานี
-   - กำหนดหรือเปลี่ยนโฟลเดอร์เก็บไฟล์วิดีโอได้ตลอดเวลา (คลิปเก่ายังเล่นได้)
-   - ใส่ URL เว็บงาน (`https://...` ตาม allowlist) เช่น **EFLOW (`cloudapp.eflowsys.com`)** แล้วกดบันทึก — เว็บงานจะแสดงในพื้นที่ด้านซ้ายของหน้าต่างหลักโดยตรง (คุกกี้/เซสชันทำงานแบบ first-party)
+### กล้องและการบันทึก (USB & CCTV)
+- รองรับกล้อง USB / Webcam ผ่าน **Windows Media Foundation (`IMFSinkWriter`)** และกล้องเครือข่าย CCTV (`rtsp://`, `rtsps://`, `http://`, `https://`) ผ่าน **FFmpeg (LGPL)** ที่ bundle มาพร้อมตัวติดตั้ง
+- ยิงบาร์โค้ด / QR ด้วยเครื่องสแกน USB หรือพิมพ์เลขออเดอร์เพื่อเริ่มและหยุดบันทึกวิดีโอได้ทันที
+- ปรับความละเอียดได้ตั้งแต่ `720p` ถึง `4K`, เฟรมเรต `15–60 FPS`, และตั้งเวลาอัดสูงสุด `max_recording_minutes` (ค่าเริ่มต้น `60` นาที, สูงสุด `480` นาที)
+- หยุดบันทึกอัตโนมัติเมื่อครบเวลาสูงสุด พื้นที่ดิสก์เหลือน้อยกว่า `200 MB` หรือเมื่อกล้องหลุดการเชื่อมต่อ
+
+### ความครบถ้วนของหลักฐานและความปลอดภัย
+- เขียนไฟล์ MP4 แบบ atomic (`create_new` tmp + `rename_with_retry`) พร้อมคำนวณ **SHA-256** และลงนามบันทึกด้วย **HMAC-SHA256** (คีย์ถูกเข้ารหัสด้วย Windows DPAPI)
+- ระบบ `audit_log` แบบ append-only เชื่อมต่อกันด้วย hash chain พร้อมคำสั่ง `verify_audit_log` สำหรับตรวจสอบย้อนหลัง
+- คลิปที่บันทึกไม่สมบูรณ์จะถูกย้ายไปยังโฟลเดอร์ `recovered/` แทนการลบทิ้ง และมีระบบ background reconciliation/import คลิปเข้า SQLite
+- จัดเก็บ rotating logs (ขนาดไฟล์ละ `5 MB`) และล้างคลิปเก่าอัตโนมัติตามรอบ 30 วัน (ยกเว้นคลิปที่ปักหมุดกันลบ)
+- สตรีมภาพสดและเล่นซ้ำผ่าน Local Media Server (`axum` บน `127.0.0.1:0`) พร้อม random per-session token และรองรับ HTTP Range (`206`)
+
+### หน้าเว็บงานฝังในโปรแกรม
+- ฝังหน้าเว็บงาน (`work-site`) ภายในหน้าต่างหลักด้วย **Tauri v2 Multi-WebView** (`sync_work_webview`)
+- แยกสิทธิ์แบบ zero Tauri IPC capability, บังคับเปิดเฉพาะ `https://` ตาม allowlist, ปิดกั้นการดาวน์โหลด (`on_download` deny), และใช้ Strict CSP (`style-src 'self'`)
+
+### การติดตั้ง อัปเกรด และถอนการติดตั้ง
+- รองรับตัวติดตั้ง **NSIS** (`.exe` แบบ Per-User / Per-Machine) และ **WiX** (`.msi`)
+- อัปเกรดทับเวอร์ชันเดิมได้โดยยังคงการตั้งค่า วิดีโอ และฐานข้อมูล SQLite ไว้
+- รองรับการถอนการติดตั้งจากภายในโปรแกรมแบบ 3 ส่วน (เรียก uninstaller ด้วยสิทธิ์ UAC `runas`, ลบ Start Menu shortcut, และล้าง `$INSTDIR` โดยยังคงวิดีโอและฐานข้อมูลไว้)
+
+---
+
+## การติดตั้งและใช้งาน (Windows 10/11 64-bit)
+
+1. ดาวน์โหลดตัวติดตั้ง `.exe` (NSIS) หรือ `.msi` (WiX) จากหน้า Releases และตรวจสอบค่า **SHA-256** รวมถึง **Digital Signature** (หรือติดตั้งไฟล์ `.cer` กรณีทดสอบ)
+2. เปิดโปรแกรมและไปที่แท็บ **Settings** เพื่อเลือกกล้อง (USB หรือ URL ของกล้อง CCTV), กำหนดโฟลเดอร์เก็บวิดีโอ และตั้งค่า URL หน้าเว็บงาน (`https://`)
+3. ใช้งานการยิงบาร์โค้ด/QR เพื่อเริ่ม-หยุดอัด หรือค้นหา เล่นซ้ำ ปักหมุด และเปิดดูไฟล์ใน Windows Explorer
+
+**ตำแหน่งไฟล์ค่าเริ่มต้นบน Windows:**
+- วิดีโอ, ฐานข้อมูล SQLite และ logs: `%LOCALAPPDATA%\PackingCam\PackingCam\data\` (logs อยู่ในโฟลเดอร์ย่อย `logs\`)
+- ไฟล์ตั้งค่า: `%APPDATA%\PackingCam\PackingCam\config\`
+
+---
 
 ## คำสั่งสำหรับนักพัฒนา
 
-| คำสั่ง | ทำอะไร |
-|---|---|
-| `npm install` | ติดตั้ง dependencies ฝั่ง React/Vite/Tauri CLI |
-| `npm test` | รัน frontend unit tests (`src/lib/*.test.js`) |
-| `npm run build` | build static UI ลง `dist/` |
-| `cargo test --manifest-path src-tauri/Cargo.toml` | รัน Rust backend unit tests |
-| `npx --no-install tauri build --target x86_64-pc-windows-msvc` | สร้างตัวติดตั้ง `.exe` / `.msi` บน Windows 64-bit |
+### Frontend
+```bash
+npm ci
+npm audit --audit-level=high
+npm test
+npm run build
+```
 
-หรือสั่ง build และออก Release อัตโนมัติบน GitHub Actions (`windows-latest`) ผ่าน [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml)
+### Rust / Tauri Backend
+```bash
+cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --locked
+```
+
+### Build ตัวติดตั้ง Windows
+```bash
+npx --no-install tauri build --target x86_64-pc-windows-msvc
+```
+> หรือสั่ง build อัตโนมัติบน Windows runner ผ่าน GitHub Actions: [`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml)
+
+---
 
 ## เอกสาร
 
-- [Requirements](docs/01-requirements.md) · [Architecture](docs/02-architecture.md) · [Tauri Commands & Media Contract](docs/03-api.md)
-- [แผนพอร์ต Windows 64-bit (Rust + Tauri v2)](docs/04-windows-rust-port-plan.md)
-- [คู่มือ Self-Signed Code Signing ใช้ภายในองค์กร](docs/05-self-signed-code-signing.md)
-- Security & Code Review: [รอบ 1](docs/06-security-review.md) · [รอบ 2](docs/07-security-review.md) · [รอบ 3](docs/08-security-review.md) · [รอบ 4](docs/09-security-review.md) · [รอบ 5](docs/10-security-review.md)
-- [Third-Party Notices](THIRD_PARTY_NOTICES.md)
+- [`docs/01-requirements.md`](docs/01-requirements.md) — ความต้องการของระบบ
+- [`docs/02-architecture.md`](docs/02-architecture.md) — สถาปัตยกรรมระบบ
+- [`docs/03-api.md`](docs/03-api.md) — สัญญา Tauri IPC commands และ metadata
+- [`docs/04-security.md`](docs/04-security.md) — นโยบายความปลอดภัยและ CSP
+- [`docs/05-deployment.md`](docs/05-deployment.md) — การ build, code signing และติดตั้ง
+- [`docs/06-security-review.md`](docs/06-security-review.md) – [`docs/10-security-review.md`](docs/10-security-review.md) — รายงานการทบทวนความปลอดภัยรอบที่ 1–5
+- [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) — ประกาศลิขสิทธิ์ซอฟต์แวร์ภายนอก (รวม FFmpeg LGPL)
+
+---
 
 ## โครงสร้างโปรเจกต์
 
 ```text
 Packing-Cam/
-├─ RULES.md · AGENTS.md · TODO.md · WORKLOG.md · README.md
-├─ package.json · vite.config.js · index.html
-├─ docs/        ← requirements / architecture / commands / security review
-├─ scripts/     ← PowerShell scripts (self-signed code signing)
-├─ src/         ← React 19 UI (desktop-only)
-└─ src-tauri/   ← Rust + Tauri v2 backend (MF recorder, SQLite, local media server, NSIS hooks)
+├── .github/workflows/build-windows.yml  # CI/CD build & release บน Windows
+├── docs/                                # เอกสารสถาปัตยกรรม API และ security reviews
+├── src/                                 # React 19 + Vite 7 Frontend
+│   ├── components/
+│   ├── utils/
+│   │   └── recordingStatus.js
+│   └── App.jsx
+├── src-tauri/                           # Rust + Tauri v2 Desktop Backend
+│   ├── capabilities/default.json        # Tauri IPC permissions
+│   ├── icons/
+│   ├── windows/hooks.nsh                # NSIS installer/uninstaller hooks
+│   ├── build.rs                         # AppManifest & command registration
+│   ├── tauri.conf.json
+│   └── src/
+│       ├── commands.rs                  # Tauri IPC commands
+│       ├── config.rs                    # App configuration & validation
+│       ├── db.rs                        # SQLite metadata & audit_log
+│       ├── ffmpeg_cctv.rs               # CCTV capture via bundled FFmpeg
+│       ├── integrity.rs                 # SHA-256, HMAC-SHA256 & DPAPI key
+│       ├── lib.rs                       # App setup, Multi-WebView & lifecycle
+│       ├── logging.rs                   # Rotating file logger (5 MB)
+│       ├── media_server.rs              # Local axum HTTP/Range + MJPEG server
+│       ├── recorder.rs                  # Windows Media Foundation recorder
+│       └── uninstall.rs                 # In-app uninstall helper (UAC runas)
+├── LICENSE
+├── THIRD_PARTY_NOTICES.md
+└── package.json
 ```
 
-## ลิขสิทธิ์และข้อตกลงการใช้งาน (License)
+---
 
-- ลิขสิทธิ์ © 2026 **Korraphol Dararattanasilp** 
-- อ่านข้อตกลงฉบับเต็มได้ที่ [`LICENSE`](LICENSE)
+## ลิขสิทธิ์
+
+© 2026 Korraphol Dararattanasilp · ดูรายละเอียดเพิ่มเติมได้ที่ [`LICENSE`](LICENSE) และ [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
