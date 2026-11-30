@@ -35,7 +35,7 @@ export default function LicenseModal({ open, onClose }) {
           <div>
             <h2 id="license-modal-title">ข้อตกลงการใช้งานและลิขสิทธิ์</h2>
             <p className="modal-subtitle">
-              © 2026 Korraphol Dararattanasilp · ใช้งานฟรีเฉพาะองค์กรที่สังกัด (ผ่อนผัน 30 วัน)
+              © 2026 Korraphol Dararattanasilp
             </p>
           </div>
           <button type="button" className="secondary" onClick={onClose}>

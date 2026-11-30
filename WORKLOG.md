@@ -505,3 +505,8 @@
 ## [2026-11-30] Antigravity | release v1.0.8 — อัปเวอร์ชันและออก tag v1.0.8
 
 - ปรับเวอร์ชันเป็น `1.0.8` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` เพื่อ trigger workflow ออก GitHub Release สำหรับเวอร์ชันที่ฝังหน้าเว็บงานภายในหน้าต่างหลักและใช้ช่อง CCTV URL ช่องเดียว
+
+## [2026-11-30] Antigravity | release v1.0.9 — ล้างข้อความ ToS/License ชั่วคราวรอปรับปรุง
+
+- ลบข้อความข้อตกลงเดิมออกจาก `LICENSE`, `src-tauri/LICENSE.rtf` (คงโครง RTF ว่างที่ valid สำหรับตัวติดตั้ง NSIS/WiX), และ `src/components/LicenseModal.jsx` เพื่อรอใส่ข้อความใหม่ภายหลัง
+- ปรับเวอร์ชันเป็น `1.0.9` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md`
