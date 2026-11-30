@@ -7,6 +7,8 @@ use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 pub const MAX_RETENTION_DAYS: u32 = 3650;
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_INSTALLER_DIR_BYTES: u64 = 4096;
 
 pub fn default_allowed_work_hosts() -> Vec<String> {
     vec!["cloudapp.eflowsys.com".to_string()]
@@ -30,6 +32,8 @@ pub struct AppConfig {
     pub camera_source: String,
     #[serde(default)]
     pub cctv_url: String,
+    #[serde(default)]
+    pub cctv_username: String,
 }
 
 impl AppConfig {
@@ -44,47 +48,78 @@ impl AppConfig {
             allowed_work_hosts: default_allowed_work_hosts(),
             camera_source: default_camera_source(),
             cctv_url: String::new(),
+            cctv_username: String::new(),
         };
 
-        if let Ok(raw) = fs::read_to_string(&config_path) {
-            if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
-                parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
-                if parsed.video_dir.as_os_str().is_empty()
-                    || validate_video_dir(&parsed.video_dir).is_err()
-                {
-                    parsed.video_dir = defaults.video_dir.clone();
-                }
-                if parsed.db_file.as_os_str().is_empty()
-                    || validate_db_file(&parsed.db_file).is_err()
-                {
-                    parsed.db_file = defaults.db_file.clone();
-                }
-                parsed.allowed_work_hosts = sanitize_allowed_hosts(&parsed.allowed_work_hosts);
-                if !parsed.work_url.trim().is_empty() {
-                    if let Ok(valid_url) =
-                        validate_work_url(&parsed.work_url, &parsed.allowed_work_hosts)
+        let can_read_config = fs::symlink_metadata(&config_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_CONFIG_BYTES)
+            .unwrap_or(false);
+
+        if can_read_config {
+            if let Ok(raw) = fs::read_to_string(&config_path) {
+                if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
+                    parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
+                    if parsed.video_dir.as_os_str().is_empty()
+                        || validate_video_dir(&parsed.video_dir).is_err()
                     {
-                        parsed.work_url = valid_url.to_string();
+                        parsed.video_dir = defaults.video_dir.clone();
+                    }
+                    if parsed.db_file.as_os_str().is_empty()
+                        || validate_db_file(&parsed.db_file).is_err()
+                    {
+                        parsed.db_file = defaults.db_file.clone();
+                    }
+                    parsed.allowed_work_hosts = sanitize_allowed_hosts(&parsed.allowed_work_hosts);
+                    if !parsed.work_url.trim().is_empty() {
+                        if let Ok(valid_url) =
+                            validate_work_url(&parsed.work_url, &parsed.allowed_work_hosts)
+                        {
+                            parsed.work_url = valid_url.to_string();
+                        } else {
+                            parsed.work_url = String::new();
+                        }
                     } else {
                         parsed.work_url = String::new();
                     }
-                } else {
-                    parsed.work_url = String::new();
-                }
-                parsed.camera_source = match parsed.camera_source.trim().to_ascii_lowercase().as_str() {
-                    "cctv" => "cctv".to_string(),
-                    _ => "usb".to_string(),
-                };
-                if !parsed.cctv_url.trim().is_empty() {
-                    if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
-                        parsed.cctv_url = valid_cctv.to_string();
+                    parsed.camera_source =
+                        match parsed.camera_source.trim().to_ascii_lowercase().as_str() {
+                            "cctv" => "cctv".to_string(),
+                            _ => "usb".to_string(),
+                        };
+                    parsed.cctv_username = sanitize_cctv_username(&parsed.cctv_username);
+                    let mut migrated_creds = false;
+                    if !parsed.cctv_url.trim().is_empty() {
+                        if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
+                            let (clean_url, legacy_user, legacy_pass) =
+                                strip_cctv_url_credentials(&valid_cctv);
+                            if !legacy_user.is_empty() && parsed.cctv_username.is_empty() {
+                                parsed.cctv_username = sanitize_cctv_username(&legacy_user);
+                                migrated_creds = true;
+                            }
+                            if let Some(pw) = legacy_pass {
+                                if !pw.is_empty() {
+                                    let _ = crate::credentials::save_cctv_password(
+                                        &parsed.cctv_username,
+                                        &pw,
+                                    );
+                                    migrated_creds = true;
+                                }
+                            }
+                            if clean_url != parsed.cctv_url {
+                                parsed.cctv_url = clean_url;
+                                migrated_creds = true;
+                            }
+                        } else {
+                            parsed.cctv_url = String::new();
+                        }
                     } else {
                         parsed.cctv_url = String::new();
                     }
-                } else {
-                    parsed.cctv_url = String::new();
+                    if migrated_creds {
+                        let _ = parsed.save();
+                    }
+                    return parsed;
                 }
-                return parsed;
             }
         }
 
@@ -124,7 +159,7 @@ impl AppConfig {
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp_path, &config_path)?;
+            rename_with_retry(&tmp_path, &config_path)?;
             Ok(())
         })();
 
@@ -136,11 +171,87 @@ impl AppConfig {
     }
 }
 
+pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                );
+                last_err = Some(err);
+                if !retryable || attempt == 4 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+pub fn sanitize_cctv_username(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect()
+}
+
+fn is_valid_allowed_host(host: &str) -> bool {
+    const PUBLIC_TWO_LABEL_SUFFIXES: &[&str] = &[
+        "co.th", "or.th", "ac.th", "go.th", "in.th", "co.uk", "org.uk", "com.au", "co.jp",
+        "com.cn", "com.sg", "co.id",
+    ];
+    if host.is_empty()
+        || host.len() > 253
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+        || host.contains('*')
+        || host.contains('/')
+        || host.contains(':')
+    {
+        return false;
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if ip_candidate.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    if !host.contains('.') || PUBLIC_TWO_LABEL_SUFFIXES.contains(&host) {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    tld.len() >= 2 && !tld.chars().all(|c| c.is_ascii_digit())
+}
+
 fn sanitize_allowed_hosts(hosts: &[String]) -> Vec<String> {
     let cleaned: Vec<String> = hosts
         .iter()
-        .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
-        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .map(|h| {
+            h.trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .filter(|h| is_valid_allowed_host(h))
         .collect();
     if cleaned.is_empty() {
         default_allowed_work_hosts()
@@ -192,6 +303,10 @@ pub fn validate_work_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url
     Ok(parsed)
 }
 
+fn is_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+}
+
 pub fn validate_cctv_url(raw: &str) -> Result<url::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.chars().any(|c| c.is_control()) || trimmed.len() > 512 {
@@ -212,9 +327,16 @@ pub fn validate_cctv_url(raw: &str) -> Result<url::Url, String> {
     let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
         let is_blocked_ip = match ip {
-            IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local(),
+            IpAddr::V4(v4) => is_blocked_ipv4(v4),
             IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6
+                        .to_ipv4_mapped()
+                        .or_else(|| v6.to_ipv4())
+                        .map(is_blocked_ipv4)
+                        .unwrap_or(false)
             }
         };
         if is_blocked_ip {
@@ -224,15 +346,67 @@ pub fn validate_cctv_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-pub fn redact_url_credentials(raw: &str) -> String {
-    if let Ok(mut parsed) = url::Url::parse(raw.trim()) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("***");
-            let _ = parsed.set_password(Some("***"));
-        }
-        return parsed.to_string();
+pub fn strip_cctv_url_credentials(parsed: &url::Url) -> (String, String, Option<String>) {
+    let user = parsed.username().to_string();
+    let pass = parsed.password().map(|p| p.to_string());
+    let mut clean = parsed.clone();
+    if !user.is_empty() || pass.is_some() {
+        let _ = clean.set_username("");
+        let _ = clean.set_password(None);
     }
-    raw.to_string()
+    (clean.to_string(), user, pass)
+}
+
+pub fn build_cctv_connect_url(
+    base_url: &str,
+    username: &str,
+    password: Option<&str>,
+) -> Result<url::Url, String> {
+    let mut parsed = validate_cctv_url(base_url)?;
+    let clean_user = sanitize_cctv_username(username);
+    if !clean_user.is_empty() {
+        parsed
+            .set_username(&clean_user)
+            .map_err(|_| "ไม่สามารถกำหนดชื่อผู้ใช้ใน URL กล้อง CCTV ได้".to_string())?;
+    }
+    if let Some(pw) = password {
+        if !pw.is_empty() {
+            parsed
+                .set_password(Some(pw))
+                .map_err(|_| "ไม่สามารถกำหนดรหัสผ่านใน URL กล้อง CCTV ได้".to_string())?;
+        }
+    }
+    Ok(parsed)
+}
+
+pub fn redact_url_credentials(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0;
+
+    while let Some(rel_sep) = raw[cursor..].find("://") {
+        let auth_start = cursor + rel_sep + 3;
+        out.push_str(&raw[cursor..auth_start]);
+
+        let rest = &raw[auth_start..];
+        let auth_rel_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\'' | '"' | '<' | '>')
+            })
+            .unwrap_or(rest.len());
+        let authority = &rest[..auth_rel_end];
+
+        if let Some(at_rel) = authority.rfind('@') {
+            out.push_str("***:***");
+            out.push_str(&authority[at_rel..]);
+        } else {
+            out.push_str(authority);
+        }
+
+        cursor = auth_start + auth_rel_end;
+    }
+
+    out.push_str(&raw[cursor..]);
+    out
 }
 
 fn validate_path_structure(raw: &Path, empty_msg: &str) -> Result<(String, PathBuf), String> {
@@ -473,6 +647,10 @@ pub fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
 }
 
 pub fn read_installer_video_dir(path: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INSTALLER_DIR_BYTES {
+        return None;
+    }
     let bytes = fs::read(path).ok()?;
     let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]
@@ -662,6 +840,7 @@ mod tests {
         assert!(validate_cctv_url("rtsps://cam.warehouse.local/live").is_ok());
         assert!(validate_cctv_url("http://10.0.0.50:8080/video").is_ok());
         assert!(validate_cctv_url("https://cam.example.com/mjpeg").is_ok());
+        assert!(validate_cctv_url("rtsp://[::ffff:192.168.1.100]:554/stream").is_ok());
 
         assert!(validate_cctv_url("").is_err());
         assert!(validate_cctv_url("file:///C:/video.mp4").is_err());
@@ -670,10 +849,71 @@ mod tests {
         assert!(validate_cctv_url("rtsp://127.0.0.1:554/stream").is_err());
         assert!(validate_cctv_url("http://169.254.1.10/stream").is_err());
         assert!(validate_cctv_url("rtsp://[::1]:554/stream").is_err());
+        assert!(validate_cctv_url("rtsp://[::ffff:127.0.0.1]:554/stream").is_err());
+        assert!(validate_cctv_url("http://[::ffff:169.254.169.254]/latest").is_err());
+        assert!(validate_cctv_url("rtsp://[::ffff:0.0.0.0]:554/stream").is_err());
+        assert!(validate_cctv_url("rtsp://[::127.0.0.1]:554/stream").is_err());
 
         let redacted = redact_url_credentials("rtsp://admin:supersecret@192.168.1.100:554/live");
         assert!(!redacted.contains("supersecret"));
+        assert!(!redacted.contains("admin"));
         assert!(redacted.contains("192.168.1.100:554/live"));
+
+        let stderr_log = "[rtsp @ 000001a2] rtsp://admin:supersecret@192.168.1.100:554/stream1: 401 Unauthorized";
+        let redacted_stderr = redact_url_credentials(stderr_log);
+        assert!(!redacted_stderr.contains("supersecret"));
+        assert!(!redacted_stderr.contains("admin:"));
+        assert!(redacted_stderr.contains("rtsp://***:***@192.168.1.100:554/stream1"));
+
+        let multi = "input 'http://u1:p1@10.0.0.1/a' and \"rtsp://u2:p2@[::ffff:192.168.1.5]:554/b\" and http://10.0.0.2/c";
+        let redacted_multi = redact_url_credentials(multi);
+        assert!(!redacted_multi.contains("p1"));
+        assert!(!redacted_multi.contains("p2"));
+        assert!(redacted_multi.contains("http://***:***@10.0.0.1/a"));
+        assert!(redacted_multi.contains("rtsp://***:***@[::ffff:192.168.1.5]:554/b"));
+        assert!(redacted_multi.contains("http://10.0.0.2/c"));
+    }
+
+    #[test]
+    fn sanitize_allowed_hosts_rejects_tlds_wildcards_and_ips() {
+        let fallback = default_allowed_work_hosts();
+        assert_eq!(
+            sanitize_allowed_hosts(&["com".to_string(), "co.th".to_string()]),
+            fallback
+        );
+        assert_eq!(
+            sanitize_allowed_hosts(&[
+                "*.example.com".to_string(),
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "app.local".to_string(),
+            ]),
+            fallback
+        );
+        assert_eq!(
+            sanitize_allowed_hosts(&[
+                "com".to_string(),
+                "CloudApp.EflowSys.com".to_string(),
+                "wms.company.co.th".to_string(),
+            ]),
+            vec![
+                "cloudapp.eflowsys.com".to_string(),
+                "wms.company.co.th".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_and_build_cctv_credentials_work() {
+        let parsed =
+            validate_cctv_url("rtsp://admin:s3cr3t@192.168.1.100:554/stream1").unwrap();
+        let (clean, user, pass) = strip_cctv_url_credentials(&parsed);
+        assert_eq!(clean, "rtsp://192.168.1.100:554/stream1");
+        assert_eq!(user, "admin");
+        assert_eq!(pass, Some("s3cr3t".to_string()));
+
+        let built = build_cctv_connect_url(&clean, &user, pass.as_deref()).unwrap();
+        assert_eq!(built.as_str(), "rtsp://admin:s3cr3t@192.168.1.100:554/stream1");
     }
 
     #[test]

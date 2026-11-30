@@ -26,7 +26,7 @@ import {
 } from './lib/api.js'
 import { validateCctvUrl } from './lib/cctvUrl.js'
 import { isTauriRuntime } from './lib/tauri.js'
-import { EFLOW_HOST, loadWorkUrl, saveWorkUrl } from './lib/workUrl.js'
+import { EFLOW_HOST, clearWorkUrl, loadWorkUrl } from './lib/workUrl.js'
 
 const SETTINGS_STORAGE_KEY = 'packing-cam.settings'
 const HISTORY_PAGE_SIZE = 30
@@ -110,6 +110,9 @@ export default function App() {
   const [cameraSource, setCameraSourceState] = useState('usb')
   const [cctvUrl, setCctvUrl] = useState('')
   const [cctvUrlInput, setCctvUrlInput] = useState('')
+  const [cctvUsernameInput, setCctvUsernameInput] = useState('')
+  const [cctvPasswordInput, setCctvPasswordInput] = useState('')
+  const [cctvHasPassword, setCctvHasPassword] = useState(false)
   const [cameraSourceMessage, setCameraSourceMessage] = useState('')
   const [cameraSourceError, setCameraSourceError] = useState(false)
   const [videoDirInput, setVideoDirInput] = useState('')
@@ -137,7 +140,7 @@ export default function App() {
   const [resolutionId, setResolutionId] = useState(initialSettings.resolutionId)
   const [fps, setFps] = useState(initialSettings.fps)
   const [activeTab, setActiveTab] = useState('capture')
-  const [workUrl, setWorkUrl] = useState(() => loadWorkUrl())
+  const [workUrl, setWorkUrl] = useState('')
   const [actualVideo, setActualVideo] = useState(null)
   const [search, setSearch] = useState('')
   const [history, setHistory] = useState([])
@@ -157,9 +160,11 @@ export default function App() {
       setCameraSourceState(info.cameraSource === 'cctv' ? 'cctv' : 'usb')
       setCctvUrl(info.cctvUrl || '')
       setCctvUrlInput(info.cctvUrl || '')
+      setCctvUsernameInput(info.cctvUsername || '')
+      setCctvHasPassword(Boolean(info.cctvHasPassword))
       if (info.workUrl) {
         setWorkUrl(info.workUrl)
-        saveWorkUrl(info.workUrl)
+        clearWorkUrl()
       } else {
         const legacyLocal = loadWorkUrl()
         if (legacyLocal) {
@@ -167,12 +172,14 @@ export default function App() {
             const migrated = await persistWorkUrl(legacyLocal)
             setRuntimeInfo(migrated)
             setWorkUrl(migrated.workUrl || '')
-            saveWorkUrl(migrated.workUrl || '')
           } catch {
             // Invalid or non-allowlisted legacy URL; keep cleared.
             setWorkUrl('')
-            saveWorkUrl('')
+          } finally {
+            clearWorkUrl()
           }
+        } else {
+          setWorkUrl('')
         }
       }
     } catch {
@@ -188,7 +195,8 @@ export default function App() {
 
   useEffect(() => {
     if (!isTauriRuntime()) return undefined
-    let unlisten = null
+    let unlistenClose = null
+    let unlistenDisconnect = null
     let cancelled = false
 
     listen('recording-close-blocked', () => {
@@ -199,14 +207,32 @@ export default function App() {
         if (cancelled) {
           fn()
         } else {
-          unlisten = fn
+          unlistenClose = fn
+        }
+      })
+      .catch(() => {})
+
+    listen('camera-disconnected', (event) => {
+      setReady(false)
+      setError(
+        typeof event.payload === 'string' && event.payload
+          ? event.payload
+          : 'สัญญาณกล้อง CCTV ขาดการเชื่อมต่อ กรุณากดเชื่อมต่อใหม่',
+      )
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn()
+        } else {
+          unlistenDisconnect = fn
         }
       })
       .catch(() => {})
 
     return () => {
       cancelled = true
-      if (unlisten) unlisten()
+      if (unlistenClose) unlistenClose()
+      if (unlistenDisconnect) unlistenDisconnect()
     }
   }, [])
 
@@ -397,7 +423,7 @@ export default function App() {
     setRuntimeInfo(next)
     const saved = next.workUrl || ''
     setWorkUrl(saved)
-    saveWorkUrl(saved)
+    clearWorkUrl()
     return saved
   }
 
@@ -489,9 +515,12 @@ export default function App() {
                         setCameraSourceMessage('')
                         setCameraSourceError(false)
                         try {
-                          const next = await persistCameraSource('usb', cctvUrlInput)
+                          const next = await persistCameraSource('usb', cctvUrlInput, {
+                            cctvUsername: cctvUsernameInput,
+                          })
                           setRuntimeInfo(next)
                           setCameraSourceState('usb')
+                          setCctvHasPassword(Boolean(next.cctvHasPassword))
                           setCameraSourceMessage('เปลี่ยนเป็นกล้อง USB / เว็บแคมแล้ว')
                         } catch (err) {
                           setCameraSourceError(true)
@@ -515,11 +544,17 @@ export default function App() {
                           return
                         }
                         try {
-                          const next = await persistCameraSource('cctv', normalized)
+                          const next = await persistCameraSource('cctv', normalized, {
+                            cctvUsername: cctvUsernameInput,
+                            cctvPassword: cctvPasswordInput,
+                          })
                           setRuntimeInfo(next)
                           setCameraSourceState('cctv')
                           setCctvUrl(next.cctvUrl || normalized)
                           setCctvUrlInput(next.cctvUrl || normalized)
+                          setCctvUsernameInput(next.cctvUsername || '')
+                          setCctvHasPassword(Boolean(next.cctvHasPassword))
+                          setCctvPasswordInput('')
                           setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
                         } catch (err) {
                           setCameraSourceError(true)
@@ -547,11 +582,17 @@ export default function App() {
                           return
                         }
                         try {
-                          const next = await persistCameraSource('cctv', normalized)
+                          const next = await persistCameraSource('cctv', normalized, {
+                            cctvUsername: cctvUsernameInput,
+                            cctvPassword: cctvPasswordInput,
+                          })
                           setRuntimeInfo(next)
                           setCameraSourceState('cctv')
                           setCctvUrl(next.cctvUrl || normalized)
                           setCctvUrlInput(next.cctvUrl || normalized)
+                          setCctvUsernameInput(next.cctvUsername || '')
+                          setCctvHasPassword(Boolean(next.cctvHasPassword))
+                          setCctvPasswordInput('')
                           setRestartToken((v) => v + 1)
                           setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
                         } catch (err) {
@@ -561,7 +602,7 @@ export default function App() {
                       }}
                     >
                       <label>
-                        URL กล้อง CCTV (RTSP / HTTP)
+                        URL กล้อง CCTV (RTSP / HTTP ไม่ต้องใส่รหัสผ่าน)
                         <input
                           value={cctvUrlInput}
                           disabled={recording || saving}
@@ -570,11 +611,46 @@ export default function App() {
                             setCameraSourceMessage('')
                             setCameraSourceError(false)
                           }}
-                          placeholder="rtsp://admin:password@192.168.1.100:554/stream1"
+                          placeholder="rtsp://192.168.1.100:554/stream1"
                           autoComplete="off"
                           spellCheck="false"
                         />
                       </label>
+                      <div className="meta-fields">
+                        <label>
+                          ชื่อผู้ใช้กล้อง (Username)
+                          <input
+                            value={cctvUsernameInput}
+                            disabled={recording || saving}
+                            onChange={(event) => {
+                              setCctvUsernameInput(event.target.value)
+                              setCameraSourceMessage('')
+                              setCameraSourceError(false)
+                            }}
+                            placeholder="admin"
+                            autoComplete="off"
+                            spellCheck="false"
+                          />
+                        </label>
+                        <label>
+                          รหัสผ่านกล้อง (Password)
+                          <input
+                            type="password"
+                            value={cctvPasswordInput}
+                            disabled={recording || saving}
+                            onChange={(event) => {
+                              setCctvPasswordInput(event.target.value)
+                              setCameraSourceMessage('')
+                              setCameraSourceError(false)
+                            }}
+                            placeholder={
+                              cctvHasPassword ? 'บันทึกไว้แล้ว (เว้นว่างเพื่อใช้รหัสเดิม)' : 'รหัสผ่านกล้อง'
+                            }
+                            autoComplete="new-password"
+                            spellCheck="false"
+                          />
+                        </label>
+                      </div>
                       <div className="work-site-actions">
                         <button
                           className="primary small"
@@ -591,6 +667,36 @@ export default function App() {
                         >
                           เชื่อมต่อใหม่
                         </button>
+                        {cctvHasPassword && (
+                          <button
+                            className="secondary small"
+                            type="button"
+                            disabled={recording || saving}
+                            onClick={async () => {
+                              setCameraSourceMessage('')
+                              setCameraSourceError(false)
+                              try {
+                                const next = await persistCameraSource(
+                                  cameraSource,
+                                  cctvUrlInput,
+                                  {
+                                    cctvUsername: cctvUsernameInput,
+                                    clearCctvPassword: true,
+                                  },
+                                )
+                                setRuntimeInfo(next)
+                                setCctvHasPassword(Boolean(next.cctvHasPassword))
+                                setCctvPasswordInput('')
+                                setCameraSourceMessage('ลบรหัสผ่านกล้อง CCTV ที่บันทึกไว้แล้ว')
+                              } catch (err) {
+                                setCameraSourceError(true)
+                                setCameraSourceMessage(err.message)
+                              }
+                            }}
+                          >
+                            ล้างรหัสผ่าน
+                          </button>
+                        )}
                       </div>
                     </form>
                   )}
@@ -780,7 +886,7 @@ export default function App() {
                 </section>
 
                 <AppMaintenanceSettings
-                  appVersion={runtimeInfo?.appVersion || '1.0.6'}
+                  appVersion={runtimeInfo?.appVersion || ''}
                   uninstallMethod={runtimeInfo?.uninstallMethod || 'unsupported'}
                   recording={recording}
                   saving={saving}
@@ -1036,7 +1142,7 @@ export default function App() {
         <span>© 2026 Korraphol Dararattanasilp</span>
         <div className="footer-actions">
           <span>
-            Packing Cam v{runtimeInfo?.appVersion || '1.0.6'} · Desktop Edition · All rights reserved
+            {runtimeInfo?.appVersion ? `Packing Cam v${runtimeInfo.appVersion}` : 'Packing Cam'} · Desktop Edition · All rights reserved
           </span>
           <button
             type="button"

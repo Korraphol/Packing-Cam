@@ -34,7 +34,7 @@ export default function AppMaintenanceSettings({
     <section className="maintenance-settings">
       <div className="work-site-head">
         <h3>การอัปเกรดและถอนการติดตั้ง</h3>
-        <span className="version-pill">v{appVersion || '1.0.6'}</span>
+        <span className="version-pill">{appVersion ? `v${appVersion}` : '—'}</span>
       </div>
 
       <div className="maintenance-block">

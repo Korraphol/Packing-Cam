@@ -73,3 +73,11 @@ export function saveWorkUrl(value) {
   }
   return normalized
 }
+
+export function clearWorkUrl() {
+  try {
+    localStorage.removeItem(WORK_URL_STORAGE_KEY)
+  } catch {
+    // localStorage may be unavailable; ignore.
+  }
+}

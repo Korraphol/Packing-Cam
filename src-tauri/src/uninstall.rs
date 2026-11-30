@@ -45,16 +45,40 @@ pub fn parse_msi_product_code(raw: &str) -> Option<String> {
     }
 }
 
+const EXPECTED_APP_NAME: &str = "Packing Cam";
+const EXPECTED_PUBLISHER: &str = "Korraphol Dararattanasilp";
+
+pub fn is_matching_uninstall_entry(display_name: Option<&str>, publisher: Option<&str>) -> bool {
+    let Some(name) = display_name else {
+        return false;
+    };
+    let Some(pub_name) = publisher else {
+        return false;
+    };
+    name.trim() == EXPECTED_APP_NAME && pub_name.trim() == EXPECTED_PUBLISHER
+}
+
+#[cfg(target_os = "windows")]
+fn is_contained_uninstaller(exe_dir: &std::path::Path, candidate: &std::path::Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(exe_dir).ok()?;
+    let canon_cand = std::fs::canonicalize(candidate).ok()?;
+    if canon_cand.starts_with(&canon_dir) {
+        Some(canon_cand)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn find_nsis_uninstaller() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
     let candidate = dir.join("uninstall.exe");
-    let meta = std::fs::symlink_metadata(&candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    Some(candidate)
+    is_contained_uninstaller(dir, &candidate)
 }
 
 #[cfg(target_os = "windows")]
@@ -136,7 +160,7 @@ mod win_reg {
         const SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
         let wide_subkey = to_wide(SUBKEY);
 
-        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
             let mut hkey = HKEY::default();
             let err = unsafe {
                 RegOpenKeyExW(
@@ -192,18 +216,11 @@ mod win_reg {
                 }
                 let _child_guard = RegKeyGuard(child_key);
 
-                let Some(display_name) = read_reg_string(child_key, "DisplayName") else {
+                let display_name = read_reg_string(child_key, "DisplayName");
+                let publisher = read_reg_string(child_key, "Publisher");
+                if !super::is_matching_uninstall_entry(display_name.as_deref(), publisher.as_deref())
+                {
                     continue;
-                };
-                if display_name.trim() != "Packing Cam" {
-                    continue;
-                }
-                if let Some(publisher) = read_reg_string(child_key, "Publisher") {
-                    if !publisher.trim().is_empty()
-                        && publisher.trim() != "Korraphol Dararattanasilp"
-                    {
-                        continue;
-                    }
                 }
 
                 if let Some(guid) = parse_msi_product_code(&sub_name) {
@@ -279,21 +296,80 @@ fn open_windows_apps_settings() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn launch_nsis_with_shell(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let display = path.to_string_lossy();
+    let clean_str = display.strip_prefix("\\\\?\\").unwrap_or(&display);
+    let clean_path = std::path::Path::new(clean_str);
+    let parent_str = clean_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    let verb: Vec<u16> = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(clean_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_wide: Vec<u16> = std::ffi::OsStr::new(&parent_str)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            if parent_str.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(dir_wide.as_ptr())
+            },
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(format!(
+            "เปิดโปรแกรมถอนการติดตั้งไม่สำเร็จ (ShellExecuteW code {})",
+            hinst.0 as isize
+        ));
+    }
+    Ok(())
+}
+
 /// Spawns the platform uninstaller. Returns `Ok(true)` if the caller should exit
 /// the app so the uninstaller can replace/remove files, or `Ok(false)` if only
 /// Windows Settings was opened.
 pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
     match target {
         UninstallTarget::Nsis(path) => {
-            let meta = std::fs::symlink_metadata(path)
-                .map_err(|_| "ไม่พบไฟล์ถอนการติดตั้ง (uninstall.exe)".to_string())?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("ไฟล์ถอนการติดตั้งไม่ถูกต้อง".to_string());
+            #[cfg(target_os = "windows")]
+            {
+                let exe = std::env::current_exe()
+                    .map_err(|_| "ไม่สามารถระบุตำแหน่งโปรแกรมได้".to_string())?;
+                let exe_dir = exe
+                    .parent()
+                    .ok_or_else(|| "ไม่สามารถระบุโฟลเดอร์โปรแกรมได้".to_string())?;
+                let verified = is_contained_uninstaller(exe_dir, path)
+                    .ok_or_else(|| "ไฟล์ถอนการติดตั้งไม่ถูกต้อง".to_string())?;
+                launch_nsis_with_shell(&verified)?;
+                Ok(true)
             }
-            std::process::Command::new(path)
-                .spawn()
-                .map_err(|e| format!("เปิดโปรแกรมถอนการติดตั้งไม่สำเร็จ: {e}"))?;
-            Ok(true)
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = path;
+                Err("การถอนการติดตั้งรองรับบน Windows เท่านั้น".to_string())
+            }
         }
         UninstallTarget::Msi(guid) => {
             if !is_valid_msi_guid(guid) {
@@ -324,7 +400,25 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_valid_msi_guid, parse_msi_product_code};
+    use super::{is_matching_uninstall_entry, is_valid_msi_guid, parse_msi_product_code};
+
+    #[test]
+    fn uninstall_entry_requires_exact_name_and_publisher() {
+        assert!(is_matching_uninstall_entry(
+            Some("Packing Cam"),
+            Some("Korraphol Dararattanasilp")
+        ));
+        assert!(!is_matching_uninstall_entry(Some("Packing Cam"), None));
+        assert!(!is_matching_uninstall_entry(Some("Packing Cam"), Some("")));
+        assert!(!is_matching_uninstall_entry(
+            Some("Packing Cam"),
+            Some("Other Publisher")
+        ));
+        assert!(!is_matching_uninstall_entry(
+            Some("Other App"),
+            Some("Korraphol Dararattanasilp")
+        ));
+    }
 
     #[test]
     fn valid_msi_guids_are_accepted() {

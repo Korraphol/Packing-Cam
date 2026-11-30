@@ -59,6 +59,17 @@
 - [x] S15 SQLite `PRAGMA busy_timeout = 5000`, escape `LIKE` wildcards (`ESCAPE '\'`) + pagination `offset`, และ atomic `AppConfig::save()` (N9)
 - [x] S16 Close guard ขณะอัดคลิป (`CloseRequested`), เช็กพื้นที่ดิสก์ขั้นต่ำ 500 MB + เตือน < 2 GB, ย้าย `work_url` เข้า `config.json`, ลบ dead code และเพิ่ม `https://` timestamp + `SHA256SUMS.txt` ใน CI (N10)
 
+## Security — รีวิวรอบ 4 (2026-11-30) — [`docs/09-security-review.md`](docs/09-security-review.md)
+
+- [x] S17 แก้ `redact_url_credentials()` ให้เซนเซอร์ URL ในข้อความ stderr จริง + แยกช่องรหัสผ่าน CCTV (`type="password"`) เก็บด้วย Windows Credential Manager (`PackingCam/cctv`) แทน plaintext `config.json` (F1)
+- [x] S18 ล็อก `find_ffmpeg_binary()` ใน release เฉพาะ `<exe_dir>\ffmpeg\ffmpeg.exe` (non-symlink) และเซ็น `ffmpeg.exe` + `*.dll` ด้วย `signtool` ใน CI (F2)
+- [x] S19 Harden CCTV/FFmpeg: บล็อก IPv4-mapped IPv6, แยก `protocol_whitelist` ตาม scheme + `-follow_redirects 0` + `-timeout`, ผูก Windows Job Object (`KILL_ON_JOB_CLOSE`) + `RunEvent::Exit`, แจ้ง UI (`camera-disconnected`) เมื่อ CCTV หลุด และ monotonic `rel_ts` (F3, F9)
+- [x] S20 แก้ `export_video_as` กันเซฟทับไฟล์ต้นฉบับ (`dest == source_path`) และปฏิเสธ destination symlink (F4)
+- [x] S21 ย้าย step โหลด FFmpeg ไป job `build-windows`, ผูก `sign-and-bundle` กับ GitHub Environment `windows-signing` และทำความสะอาด ignore list ใน CI/`audit.toml` (F5)
+- [x] S22 แก้ Uninstaller & NSIS: ใช้ `ShellExecuteW` รองรับ UAC (`ERROR_ELEVATION_REQUIRED`), บังคับตรวจ `Publisher` ใน `find_msi_product_code`, และไม่เขียน `$LOCALAPPDATA` ของ Admin ลง `video-dir.txt` เมื่อใช้ค่าเริ่มต้น (F6)
+- [x] S23 Harden `sanitize_allowed_hosts` (กัน TLD กว้าง), จำกัดขนาด `config.json` + retry `fs::rename`, และแก้ popup `work-site` ให้ใช้ `NewWindowResponse::Create` สืบทอด `on_navigation`/`on_permission_request` (F7, F8)
+- [x] S24 ลบ `localStorage` workUrl หลัง migrate, ใช้ `ShellExecuteW` กับ `open_video_dir`, ลด TOCTOU ใน `media_server.rs`, และใช้เวอร์ชันจาก `runtimeInfo` (F10 — คงแผนย้าย `chrono` ไป `jiff`/`time` ไว้ใน Phase 3)
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย

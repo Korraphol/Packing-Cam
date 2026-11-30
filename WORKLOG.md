@@ -431,3 +431,41 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 20 passed, 0 failed
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
   - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)
+
+## [2026-11-30] Antigravity | security review round 4 (v1.0.6+ / `ddf3586`) — เขียนรายงาน `docs/09-security-review.md` (ไม่ได้แก้โค้ด)
+
+- ยืนยันผลการแก้ไขรอบ 2 & 3 (`S1–S16`): ปิดช่องโหว่เดิมได้ครบ รวมถึง `CVE-2026-119375` (`libsqlite3-sys` ผ่านการอัปเกรด `rusqlite 0.41`), `frame-src 'none'`, DB-backed media server, `SHOpenFolderAndSelectItems`, `verify_video_integrity`, และ `CloseRequested` guard
+- รีวิวฟีเจอร์ใหม่ (3-part Uninstaller + โหมดกล้อง CCTV/FFmpeg) พบ High 1 / Medium 5 / Low 4 (`F1–F10`):
+  - `F1 (High)`: `redact_url_credentials()` parse ทั้งข้อความเป็น URL เดียว ทำให้ไม่เซนเซอร์รหัสผ่าน CCTV ใน `ffmpeg stderr` ที่ส่งขึ้น UI error + รหัสผ่านวิ่งเป็น plaintext ใน CLI `ffmpeg.exe`, `config.json`, `RuntimeInfo` และ `<input>`
+  - `F2 (Medium-High)`: `find_ffmpeg_binary()` fallback ไป `%LOCALAPPDATA%`/WinGet/`PATH` โดยไม่ตรวจ symlink และ CI ยังไม่ได้เซ็น `ffmpeg.exe`/`*.dll`
+  - `F3 (Medium)`: CCTV/FFmpeg ยังไม่บล็อก IPv4-mapped IPv6, ไม่แยก `protocol_whitelist` ตาม scheme / ไม่ปิด HTTP redirect, ไม่มี Windows Job Object กัน `ffmpeg.exe` ค้างเป็น orphan process, และไม่แจ้ง UI เมื่อสัญญาณ CCTV หลุด
+  - `F4 (Medium)`: `export_video_as` ไม่ตรวจ `dest == source_path` (เสี่ยง truncate ไฟล์ต้นฉบับเหลือ 0 byte) และไม่ตรวจ destination symlink
+  - `F5 (Medium)`: CI ดาวน์โหลด FFmpeg ใน job `sign-and-bundle` ที่มี signing secrets และยังไม่มี GitHub Environment approval gate
+  - `F6 (Medium)`: `uninstall.rs` ใช้ `Command::new` (เสี่ยง UAC error 740 บน Per-Machine) และยอมรับ HKCU Registry entry ที่ไม่มี `Publisher`; NSIS `hooks.nsh` เขียน `$LOCALAPPDATA` ของบัญชี Admin ลง `video-dir.txt`
+  - `F7–F10 (Low)`: `sanitize_allowed_hosts` ยอมรับ TLD กว้าง, `work-site` popup `NewWindowResponse::Allow` ไม่สืบทอด guard, CCTV monotonic `rel_ts` และจุดปรับปรุงอื่น ๆ
+- ผลการตรวจสอบ:
+  - `npm audit` — 0 vulnerabilities
+  - OSV.dev advisory scan (`src-tauri/Cargo.lock`, 516 crates) — 0 CVEs / 0 soundness issues (เหลือ 4 `unmaintained`: `chrono 0.4.45` + 3 Linux-only `zbus`/`zvariant`)
+  - Standalone JS unit tests (`cctvUrl.test.js`, `maintenance.test.js`, `workUrl.test.js`) — 4 passed, 0 failed
+  - หมายเหตุ: ไม่ได้รัน `cargo test` / `tauri.test.js` ซ้ำเนื่องจาก build caches (`node_modules`, `src-tauri/target`, `~/.cargo/registry`) ถูกล้างไว้หลัง commit `ddf3586`; ยังรอทดสอบ runtime จริงบน Windows 10/11
+
+## [2026-11-30] Antigravity | security & reliability hardening round 4 (`docs/09-security-review.md`, `S17–S24` / `F1–F10`) — ผ่าน
+
+- แก้ไขประเด็นความปลอดภัยและเสถียรภาพจากรายงานรีวิวรอบ 4 (`docs/09-security-review.md`) ครบทั้ง `F1`–`F10` (`S17`–`S24`):
+  - **`F1` / `S17` (CCTV Credential Exposure):** แก้ `redact_url_credentials()` ใน `src-tauri/src/config.rs` ให้สแกนและเซนเซอร์ credential ของทุก URL token ภายในข้อความอิสระ (`ffmpeg stderr`); เพิ่ม `src-tauri/src/credentials.rs` เก็บรหัสผ่าน CCTV ผ่าน Windows Credential Manager (`PackingCam/cctv`) แทน plaintext `config.json` และไม่ส่ง password กลับ UI ใน `RuntimeInfo`; แยกช่องกรอก URL / Username / Password (`type="password"`) ใน `src/App.jsx` พร้อม migrate ข้อมูลเดิมอัตโนมัติ
+  - **`F2` / `S18` (FFmpeg Path Hijacking & Signing):** ล็อก `find_ffmpeg_binary()` ใน release build ให้ใช้เฉพาะ `<exe_dir>\ffmpeg\ffmpeg.exe` (ตรวจ non-symlink + canonical containment) และเพิ่มการเซ็น `ffmpeg.exe` + `*.dll` ด้วย `signtool` ใน `.github/workflows/build-windows.yml`
+  - **`F3` & `F9` / `S19` (CCTV / FFmpeg & Media Foundation Hardening):** บล็อก IPv4-mapped/IPv4-compatible IPv6 ทั้งใน `config.rs` และ `src/lib/cctvUrl.js`; แยก `-protocol_whitelist` ตาม scheme + ปิด `-follow_redirects 0` + `-timeout 8000000` + `-threads 2`; ผูก `ffmpeg.exe` กับ Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) และเรียก `engine.shutdown()` ใน `RunEvent::Exit`; ส่ง event `camera-disconnected` แจ้ง UI เมื่อสตรีม CCTV ขาด; บังคับ monotonic `rel_ts` และ clamp `width`/`height` ใน `open_usb_camera`
+  - **`F4` / `S20` (`export_video_as`):** เพิ่ม `validate_export_destination()` ปฏิเสธการเซฟทับไฟล์ต้นฉบับ (`dest == source_path`) และ destination symlink พร้อมคัดลอกแบบ atomic ผ่าน temp file + `rename_with_retry`
+  - **`F5` / `S21` (CI Supply Chain):** ย้าย step ดาวน์โหลดและตรวจ SHA-256 ของ FFmpeg ไปยัง job `build-windows` (ไม่มี secrets), ผูก job `sign-and-bundle` กับ GitHub Environment `windows-signing`, และล้าง stale advisories ใน `src-tauri/audit.toml` กับ `.github/workflows/build-windows.yml`
+  - **`F6` / `S22` (Uninstaller & NSIS):** เปลี่ยน `spawn_uninstaller(UninstallTarget::Nsis)` ไปใช้ `ShellExecuteW` เพื่อรองรับ UAC elevation (`ERROR_ELEVATION_REQUIRED`), บังคับตรวจ `Publisher == "Korraphol Dararattanasilp"` และสแกน `HKLM` ก่อน `HKCU` ใน `find_msi_product_code`, และแก้ `src-tauri/nsis/hooks.nsh` ไม่ให้เขียน `$LOCALAPPDATA` ของ Admin ลง `video-dir.txt` เมื่อเลือกค่าเริ่มต้น
+  - **`F7` & `F8` & `F10` / `S23–S24`:** Harden `sanitize_allowed_hosts` (กัน bare TLD / public suffix / wildcard / IP), จำกัดขนาด `config.json` (<= 256 KB) + `rename_with_retry`, เปลี่ยน popup ใน `open_work_window` เป็น `NewWindowResponse::Create` ที่สืบทอด `on_navigation`/`on_permission_request(Deny)` (จำกัดสูงสุด 8 popups), ลบ `localStorage` `workUrl` หลัง migrate (`clearWorkUrl`), ใช้ `ShellExecuteW` ใน `open_video_dir`, เปิดไฟล์ใน `spawn_blocking` ใน `media_server.rs`, และใช้เวอร์ชันจาก `runtimeInfo` ใน UI
+- อัปเดต `docs/03-api.md` และ `TODO.md` (`S17`–`S24` เสร็จสิ้น; คงแผนย้าย `chrono` ไป `jiff`/`time` ใน Phase 3 และการทดสอบบน Windows 10/11 จริง)
+- ผลการตรวจสอบหลังแก้ไขสุดท้าย (ก่อนลบ build caches `src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `ruby -ryaml` (`.github/workflows/build-windows.yml`) + JSON check — OK
+  - `npm audit --audit-level=high` — 0 vulnerabilities
+  - `npm test` — 7 passed, 0 failed
+  - `npm run build` — passed (43 modules, built in 291ms)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 25 passed, 0 failed
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)

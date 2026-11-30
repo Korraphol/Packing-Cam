@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod config;
+pub mod credentials;
 pub mod db;
 pub mod media_server;
 pub mod recorder;
@@ -92,6 +93,10 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app.state::<AppState>()
+                .engine
+                .attach_app_handle(app.handle().clone());
+
             let main_url = if cfg!(debug_assertions) {
                 tauri::WebviewUrl::External(
                     "http://localhost:5173"
@@ -134,8 +139,13 @@ pub fn run() {
             commands::open_work_window,
             commands::launch_uninstaller,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                app_handle.state::<AppState>().engine.shutdown();
+            }
+        });
 }
 
 #[cfg(test)]

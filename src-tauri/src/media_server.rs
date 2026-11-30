@@ -183,30 +183,28 @@ async fn video_handler(
     let db = state.db.clone();
     let clean_rel_for_lookup = clean_rel.clone();
 
-    let resolved = tokio::task::spawn_blocking(move || -> Option<PathBuf> {
+    let resolved = tokio::task::spawn_blocking(move || -> Option<(std::fs::File, u64)> {
         let rec = db.find_video_record(&rel_str)?;
         let base_dir = if rec.base_dir.trim().is_empty() {
             current_dir
         } else {
             PathBuf::from(rec.base_dir)
         };
-        resolve_safe_video_path(&base_dir, &clean_rel_for_lookup).ok()
+        let safe_path = resolve_safe_video_path(&base_dir, &clean_rel_for_lookup).ok()?;
+        let file = std::fs::File::open(&safe_path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some((file, meta.len()))
     })
     .await;
 
-    let full_path = match resolved {
-        Ok(Some(path)) => path,
+    let (std_file, size) = match resolved {
+        Ok(Some(pair)) => pair,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-
-    let mut file = match File::open(&full_path).await {
-        Ok(f) => f,
-        Err(_) => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let size = match file.metadata().await {
-        Ok(m) if m.is_file() => m.len(),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
+    let mut file = File::from_std(std_file);
 
     let content_type = if clean_rel.extension().and_then(|s| s.to_str()) == Some("webm") {
         "video/webm"

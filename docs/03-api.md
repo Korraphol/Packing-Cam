@@ -8,7 +8,7 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl` |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod`, `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl` (ไม่มี credential), `cctvUsername`, `cctvHasPassword` |
 | `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (รันบน dedicated MTA thread) |
 | `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
 | `stop_camera` | — | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง |
@@ -17,19 +17,20 @@
 | `list_videos` | `{ order?, limit?, offset? }` | `VideoListDto` | ค้นหารายการคลิป (escape LIKE wildcards + pagination offset, limit สูงสุด 200) |
 | `toggle_pin_video` | `{ id, pinned }` | `()` | ปักหมุดกันลบอัตโนมัติ |
 | `open_video_in_explorer` | `{ file }` | `()` | DB lookup + `resolve_safe_video_path` + `SHOpenFolderAndSelectItems` บน Windows |
-| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ตรวจ SHA-256 + Save dialog + `fs::copy` |
+| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ตรวจ SHA-256 + Save dialog + ปฏิเสธ destination symlink / ทับไฟล์ต้นฉบับ + atomic write & rename |
 | `verify_video_integrity` | `{ file }` | `VerifyIntegrityDto` | DB lookup + `resolve_safe_video_path` + คำนวณและเทียบ SHA-256 (`{ valid, expected, actual }`) |
 | `pick_video_dir` | — | `string \| null` | เปิด native folder dialog |
-| `open_video_dir` | — | `()` | ตรวจ `validate_video_dir` ก่อนเปิดโฟลเดอร์ใน Explorer |
+| `open_video_dir` | — | `()` | ตรวจ `validate_video_dir` + non-symlink ก่อนเปิดโฟลเดอร์ผ่าน `ShellExecuteW` |
 | `set_video_dir` | `{ path }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตรวจ `validate_video_dir` + write probe + atomic save |
 | `set_work_url` | `{ url }` | `RuntimeInfo` | ตรวจ `validate_work_url` (`https://` + `allowed_work_hosts`, ห้าม userinfo/IP/localhost) แล้วบันทึกใน `config.json` |
-| `set_camera_source` | `{ sourceType, cctvUrl }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; สลับ `usb`/`cctv` และตรวจ `validate_cctv_url` แล้วบันทึกใน `config.json` |
-| `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, allowlist-only, deny popups นอก allowlist และ deny permissions) |
-| `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด; เปิด `uninstall.exe` (NSIS), `msiexec /x {GUID}` (MSI), หรือ `ms-settings:appsfeatures` |
+| `set_camera_source` | `{ sourceType, cctvUrl, cctvUsername?, cctvPassword?, clearCctvPassword? }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; สลับ `usb`/`cctv`, แยก credential เก็บรหัสผ่านใน Windows Credential Manager (`PackingCam/cctv`) และเก็บ URL แบบไร้รหัสผ่านใน `config.json` |
+| `open_work_window` | `{ url }` | `()` | เปิดหน้าต่าง `work-site` (unprivileged, allowlist-only, popup `NewWindowResponse::Create` สืบทอด `on_navigation`/`on_permission_request(Deny)` และจำกัดสูงสุด 8 popups) |
+| `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด; เปิด `uninstall.exe` ผ่าน `ShellExecuteW` (รองรับ UAC), `msiexec /x {GUID}` (ตรวจ `Publisher`), หรือ `ms-settings:appsfeatures` |
 
 ## Tauri Events (Backend -> Frontend)
 
 - `recording-close-blocked` — ส่งเมื่อผู้ใช้พยายามปิดหน้าต่างหลักขณะกำลังอัดคลิป
+- `camera-disconnected` — ส่งเมื่อสตรีมกล้อง CCTV (`ffmpeg.exe`) ขาดการเชื่อมต่อ พร้อมข้อความที่ผ่านการ redact credential แล้ว
 
 ## โครงสร้าง `VideoItemDto`
 

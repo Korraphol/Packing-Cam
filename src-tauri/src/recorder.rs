@@ -105,12 +105,14 @@ enum EngineCommand {
     StopRecording {
         reply: Sender<Result<CompletedRecording, String>>,
     },
+    Shutdown,
 }
 
 pub struct CameraEngine {
     tx: Mutex<Sender<EngineCommand>>,
     preview_rx: watch::Receiver<Vec<u8>>,
     recording_flag: Arc<AtomicBool>,
+    app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
 }
 
 impl Default for CameraEngine {
@@ -125,11 +127,13 @@ impl CameraEngine {
         let (preview_tx, preview_rx) = watch::channel::<Vec<u8>>(Vec::new());
         let recording_flag = Arc::new(AtomicBool::new(false));
         let loop_flag = Arc::clone(&recording_flag);
+        let app_handle = Arc::new(Mutex::new(None));
+        let loop_app = Arc::clone(&app_handle);
 
         thread::Builder::new()
             .name("packing-cam-capture".to_string())
             .spawn(move || {
-                platform::run_capture_loop(cmd_rx, preview_tx, loop_flag);
+                platform::run_capture_loop(cmd_rx, preview_tx, loop_flag, loop_app);
             })
             .expect("failed to spawn camera capture thread");
 
@@ -137,7 +141,18 @@ impl CameraEngine {
             tx: Mutex::new(cmd_tx),
             preview_rx,
             recording_flag,
+            app_handle,
         }
+    }
+
+    pub fn attach_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut guard) = self.app_handle.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.send(EngineCommand::Shutdown);
     }
 
     pub fn preview_receiver(&self) -> watch::Receiver<Vec<u8>> {
@@ -213,12 +228,20 @@ mod platform {
     use std::fs;
     use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
+    use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
+    use tauri::Emitter;
     use windows::core::{GUID, PCWSTR};
-    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFSample, IMFSinkWriter,
         IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
@@ -335,10 +358,48 @@ mod platform {
         }
     }
 
+    struct JobObjectGuard(HANDLE);
+
+    impl JobObjectGuard {
+        fn new_kill_on_close(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(None, None).ok()?;
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+                .is_err()
+                {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                let proc_handle = HANDLE(child.as_raw_handle());
+                if AssignProcessToJobObject(job, proc_handle).is_err() {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+    }
+
+    impl Drop for JobObjectGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
     struct CctvReader {
         frame_rx: Receiver<Vec<u8>>,
         stop_flag: Arc<AtomicBool>,
         child: Mutex<Option<Child>>,
+        _job: Option<JobObjectGuard>,
         reader_thread: Option<thread::JoinHandle<()>>,
         stderr_thread: Option<thread::JoinHandle<()>>,
         stderr_buf: Arc<Mutex<String>>,
@@ -383,6 +444,7 @@ mod platform {
         tmp_path: PathBuf,
         started_at: Instant,
         first_sample_ts: Option<i64>,
+        last_rel_ts: Option<i64>,
         format: ActualCameraFormat,
     }
 
@@ -436,42 +498,60 @@ mod platform {
         Ok(devices)
     }
 
+    fn safe_exe_in_dir(base_dir: &Path, candidate: &Path) -> Option<PathBuf> {
+        let meta = fs::symlink_metadata(candidate).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let canon_base = fs::canonicalize(base_dir).ok()?;
+        let canon_cand = fs::canonicalize(candidate).ok()?;
+        if canon_cand.starts_with(&canon_base) {
+            Some(canon_cand)
+        } else {
+            None
+        }
+    }
+
     fn find_ffmpeg_binary() -> Option<PathBuf> {
         if let Ok(exe_path) = std::env::current_exe() {
             if let Some(exe_dir) = exe_path.parent() {
-                let bundled = exe_dir.join("ffmpeg").join("ffmpeg.exe");
-                if bundled.is_file() {
-                    return Some(bundled);
+                let bundled_dir = exe_dir.join("ffmpeg");
+                let bundled = bundled_dir.join("ffmpeg.exe");
+                if let Some(valid) = safe_exe_in_dir(exe_dir, &bundled) {
+                    return Some(valid);
                 }
-                let beside = exe_dir.join("ffmpeg.exe");
-                if beside.is_file() {
-                    return Some(beside);
-                }
-            }
-        }
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
-            let base = PathBuf::from(local_app);
-            let app_ffmpeg = base.join("PackingCam").join("ffmpeg").join("ffmpeg.exe");
-            if app_ffmpeg.is_file() {
-                return Some(app_ffmpeg);
-            }
-            let winget_link = base
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Links")
-                .join("ffmpeg.exe");
-            if winget_link.is_file() {
-                return Some(winget_link);
-            }
-        }
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("ffmpeg.exe");
-                if candidate.is_file() {
-                    return Some(candidate);
+                #[cfg(debug_assertions)]
+                {
+                    let beside = exe_dir.join("ffmpeg.exe");
+                    if let Some(valid) = safe_exe_in_dir(exe_dir, &beside) {
+                        return Some(valid);
+                    }
                 }
             }
         }
+
+        #[cfg(debug_assertions)]
+        {
+            if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+                let base = PathBuf::from(local_app);
+                let app_dir = base.join("PackingCam").join("ffmpeg");
+                if let Some(valid) = safe_exe_in_dir(&app_dir, &app_dir.join("ffmpeg.exe")) {
+                    return Some(valid);
+                }
+                let winget_dir = base.join("Microsoft").join("WinGet").join("Links");
+                if let Some(valid) = safe_exe_in_dir(&winget_dir, &winget_dir.join("ffmpeg.exe")) {
+                    return Some(valid);
+                }
+            }
+            if let Some(path_var) = std::env::var_os("PATH") {
+                for dir in std::env::split_paths(&path_var) {
+                    if let Some(valid) = safe_exe_in_dir(&dir, &dir.join("ffmpeg.exe")) {
+                        return Some(valid);
+                    }
+                }
+            }
+        }
+
         None
     }
 
@@ -508,25 +588,32 @@ mod platform {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-protocol_whitelist",
-                "tcp,udp,rtp,rtsp,rtsps,http,https,tls,crypto,pipe",
-            ]);
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2"]);
 
         if matches!(parsed.scheme(), "rtsp" | "rtsps") {
-            cmd.args(["-rtsp_transport", "tcp"]);
+            cmd.args([
+                "-protocol_whitelist",
+                "tcp,udp,rtp,rtsp,rtsps,tls,pipe",
+                "-rtsp_transport",
+                "tcp",
+                "-timeout",
+                "8000000",
+            ]);
+        } else {
+            cmd.args([
+                "-protocol_whitelist",
+                "tcp,http,https,tls,pipe",
+                "-follow_redirects",
+                "0",
+                "-rw_timeout",
+                "8000000",
+            ]);
         }
 
         let vf = format!(
             "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps}"
         );
         cmd.args([
-            "-rw_timeout",
-            "8000000",
             "-fflags",
             "nobuffer",
             "-flags",
@@ -546,6 +633,8 @@ mod platform {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("เปิดตัวถอดรหัสกล้อง CCTV (ffmpeg) ไม่สำเร็จ: {e}"))?;
+
+        let job = JobObjectGuard::new_kill_on_close(&child);
 
         let mut stdout = child
             .stdout
@@ -593,6 +682,7 @@ mod platform {
             frame_rx,
             stop_flag,
             child: Mutex::new(Some(child)),
+            _job: job,
             reader_thread: Some(reader_thread),
             stderr_thread,
             stderr_buf,
@@ -704,8 +794,18 @@ mod platform {
             let frame_size = actual
                 .GetUINT64(&MF_MT_FRAME_SIZE)
                 .unwrap_or((((config.width.max(1280)) as u64) << 32) | (config.height.max(720)) as u64);
-            let width = (frame_size >> 32) as u32;
-            let height = (frame_size & 0xFFFF_FFFF) as u32;
+            let raw_width = (frame_size >> 32) as u32;
+            let raw_height = (frame_size & 0xFFFF_FFFF) as u32;
+            let width = if (160..=4096).contains(&raw_width) {
+                raw_width
+            } else {
+                1280
+            };
+            let height = if (120..=2160).contains(&raw_height) {
+                raw_height
+            } else {
+                720
+            };
 
             let frame_rate = actual
                 .GetUINT64(&MF_MT_FRAME_RATE)
@@ -717,7 +817,7 @@ mod platform {
             let stride = actual
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .map(|v| v as i32)
-                .unwrap_or((width * 4) as i32);
+                .unwrap_or_else(|_| width.saturating_mul(4) as i32);
 
             Ok(ActiveCamera {
                 source: ActiveSource::Usb { reader, stride },
@@ -852,6 +952,7 @@ mod platform {
                 tmp_path,
                 started_at: Instant::now(),
                 first_sample_ts: None,
+                last_rel_ts: None,
                 format: format.clone(),
             })
         }
@@ -983,10 +1084,22 @@ mod platform {
         }
     }
 
+    fn next_monotonic_rel_ts(last_rel_ts: &mut Option<i64>, candidate: i64) -> i64 {
+        let mut ts = candidate.max(0);
+        if let Some(prev) = *last_rel_ts {
+            if ts <= prev {
+                ts = prev + 1;
+            }
+        }
+        *last_rel_ts = Some(ts);
+        ts
+    }
+
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
         preview_tx: watch::Sender<Vec<u8>>,
         recording_flag: Arc<AtomicBool>,
+        app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     ) {
         let _guard = match ComGuard::init() {
             Ok(g) => g,
@@ -1000,7 +1113,7 @@ mod platform {
         let mut recording: Option<ActiveRecording> = None;
         let mut last_preview = Instant::now() - Duration::from_secs(1);
 
-        loop {
+        'outer: loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     EngineCommand::ListCameras { reply } => {
@@ -1061,8 +1174,16 @@ mod platform {
                         recording_flag.store(false, Ordering::Release);
                         let _ = reply.send(finish_sink_writer(rec));
                     }
+                    EngineCommand::Shutdown => {
+                        drop(camera.take());
+                        drop(recording.take());
+                        recording_flag.store(false, Ordering::Release);
+                        break 'outer;
+                    }
                 }
             }
+
+            let mut cctv_disconnected_msg: Option<String> = None;
 
             if let Some(ref cam) = camera {
                 match cam.source {
@@ -1099,7 +1220,10 @@ mod platform {
 
                                 if let Some(ref mut rec) = recording {
                                     let base = *rec.first_sample_ts.get_or_insert(timestamp);
-                                    let rel_ts = (timestamp - base).max(0);
+                                    let rel_ts = next_monotonic_rel_ts(
+                                        &mut rec.last_rel_ts,
+                                        timestamp - base,
+                                    );
                                     unsafe {
                                         let _ = sample.SetSampleTime(rel_ts);
                                         if let Err(err) =
@@ -1122,7 +1246,7 @@ mod platform {
                                         &frame,
                                         cam.format.width,
                                         cam.format.height,
-                                        (cam.format.width * 4) as i32,
+                                        cam.format.width.saturating_mul(4) as i32,
                                     ) {
                                         let _ = preview_tx.send(jpeg);
                                         last_preview = Instant::now();
@@ -1130,7 +1254,9 @@ mod platform {
                                 }
 
                                 if let Some(ref mut rec) = recording {
-                                    let rel_ts = (rec.started_at.elapsed().as_nanos() / 100) as i64;
+                                    let raw_ts = (rec.started_at.elapsed().as_nanos() / 100) as i64;
+                                    let rel_ts =
+                                        next_monotonic_rel_ts(&mut rec.last_rel_ts, raw_ts);
                                     let dur_100ns = 10_000_000i64 / i64::from(cam.format.fps.max(1));
                                     if let Some(sample) =
                                         create_bgra_mf_sample(&frame, rel_ts, dur_100ns)
@@ -1147,8 +1273,26 @@ mod platform {
                             }
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => {
-                                thread::sleep(Duration::from_millis(30));
+                                let detail = cctv
+                                    .stderr_buf
+                                    .lock()
+                                    .map(|s| redact_url_credentials(s.trim()))
+                                    .unwrap_or_default();
+                                let msg = if detail.is_empty() {
+                                    "สัญญาณกล้อง CCTV ขาดการเชื่อมต่อ กรุณาตรวจสอบเครือข่ายและกดเชื่อมต่อใหม่".to_string()
+                                } else {
+                                    format!("สัญญาณกล้อง CCTV ขาดการเชื่อมต่อ: {detail}")
+                                };
+                                cctv_disconnected_msg = Some(msg);
                             }
+                        }
+                    }
+                }
+                if let Some(msg) = cctv_disconnected_msg {
+                    camera = None;
+                    if let Ok(guard) = app_handle.lock() {
+                        if let Some(ref handle) = *guard {
+                            let _ = handle.emit("camera-disconnected", msg);
                         }
                     }
                 }
@@ -1175,7 +1319,17 @@ mod platform {
                             let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
                         }
                         EngineCommand::StopRecording { reply } => {
-                            let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
+                            let Some(rec) = recording.take() else {
+                                let _ = reply.send(Err("ยังไม่ได้เริ่มอัดวิดีโอ".to_string()));
+                                continue;
+                            };
+                            recording_flag.store(false, Ordering::Release);
+                            let _ = reply.send(finish_sink_writer(rec));
+                        }
+                        EngineCommand::Shutdown => {
+                            drop(recording.take());
+                            recording_flag.store(false, Ordering::Release);
+                            break 'outer;
                         }
                     },
                     Err(_) => break,
@@ -1194,6 +1348,7 @@ mod platform {
         cmd_rx: Receiver<EngineCommand>,
         _preview_tx: watch::Sender<Vec<u8>>,
         _recording_flag: Arc<AtomicBool>,
+        _app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     ) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
@@ -1220,6 +1375,7 @@ mod platform {
                         "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
                     ));
                 }
+                EngineCommand::Shutdown => break,
             }
         }
     }

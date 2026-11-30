@@ -51,55 +51,13 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: src-tauri
-          ignore: RUSTSEC-2024-0429,RUSTSEC-2026-0543,RUSTSEC-2024-0370,RUSTSEC-2026-0370,RUSTSEC-2026-0371,RUSTSEC-2026-0372
+          ignore: RUSTSEC-2026-0543,RUSTSEC-2026-0370,RUSTSEC-2026-0371,RUSTSEC-2026-0372
 
       - name: Run Rust Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
-
-      - name: Build Windows binary (unbundled, no signing secrets)
-        shell: pwsh
-        run: |
-          npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Upload compiled binary and dist
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: packing-cam-compiled-x64
-          path: |
-            dist/
-            src-tauri/target/x86_64-pc-windows-msvc/release/packing-cam.exe
-
-  sign-and-bundle:
-    needs: build-windows
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '24'
-          cache: 'npm'
-
-      - name: Setup Rust stable (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Install Tauri CLI without lifecycle scripts
-        run: npm ci --ignore-scripts
-
-      - name: Download compiled binary and dist
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: packing-cam-compiled-x64
-          path: .
 
       - name: Download and verify pinned LGPL FFmpeg runtime (for CCTV mode)
         shell: pwsh
@@ -130,7 +88,51 @@ jobs:
           Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
-      - name: Sign binary, build NSIS/MSI installers, sign installers, and compute SHA256SUMS
+      - name: Build Windows binary (unbundled, no signing secrets)
+        shell: pwsh
+        run: |
+          npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload compiled binary, FFmpeg runtime, and dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: packing-cam-compiled-x64
+          path: |
+            dist/
+            src-tauri/resources/ffmpeg/
+            src-tauri/target/x86_64-pc-windows-msvc/release/packing-cam.exe
+
+  sign-and-bundle:
+    needs: build-windows
+    runs-on: windows-latest
+    environment: windows-signing
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup Rust stable (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Tauri CLI without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Download compiled binary, FFmpeg runtime, and dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packing-cam-compiled-x64
+          path: .
+
+      - name: Sign binary, FFmpeg runtime, build NSIS/MSI installers, sign installers, and compute SHA256SUMS
         shell: pwsh
         env:
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
@@ -166,6 +168,14 @@ jobs:
 
               & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $appExe
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+              $ffmpegBins = @()
+              $ffmpegBins += Get-ChildItem -Path 'src-tauri/resources/ffmpeg/ffmpeg.exe' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+              $ffmpegBins += Get-ChildItem -Path 'src-tauri/resources/ffmpeg/*.dll' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+              foreach ($bin in $ffmpegBins) {
+                & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $bin
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              }
 
               npx --no-install tauri bundle --ci --no-binary-patching --target x86_64-pc-windows-msvc
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
