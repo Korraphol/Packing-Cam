@@ -4,6 +4,7 @@ pub mod db;
 pub mod integrity;
 pub mod logging;
 pub mod media_server;
+pub mod overlay;
 pub mod recorder;
 pub mod retention;
 pub mod uninstall;

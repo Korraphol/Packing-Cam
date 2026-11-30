@@ -574,3 +574,18 @@
 ## 2026-11-30 — ปรับปรุง README.md ให้เป็นปัจจุบัน (v1.0.11)
 - อัปเดต [README.md](file:///Users/xshize/My-Project/Packing-Cam/README.md) ให้สะท้อนสถานะปัจจุบันของ **v1.0.11 Desktop-only** (USB Media Foundation + CCTV FFmpeg LGPL, SHA-256/HMAC-SHA256 DPAPI, hash-chained `audit_log`, `recovered/`, rotating logs, ฝังหน้าเว็บงานในหน้าต่างหลักด้วย Multi-WebView, NSIS/WiX + in-app uninstall 3 ส่วน)
 - อัปเดตโครงสร้างโปรเจกต์ ลิงก์เอกสาร `docs/01`–`docs/10`, `THIRD_PARTY_NOTICES.md`, ตำแหน่งไฟล์ค่าเริ่มต้นบน Windows และคำสั่งพัฒนา/ทดสอบให้ตรงกับโค้ดปัจจุบัน โดยคงส่วนลิขสิทธิ์แบบกระชับตามแนวทางล่าสุด
+
+## [2026-12-01] Claude Code | ฝังเลขออเดอร์ + วันเวลา + station/operator ลงในภาพทุกเฟรมของคลิป (burn-in overlay) — ผ่าน (ยังไม่ได้ทดสอบบน Windows จริง)
+
+- ปัญหาเดิม: เลขออเดอร์/เวลาอยู่แค่ในชื่อไฟล์, โฟลเดอร์ `YYYY/MM/DD` และ SQLite — ถ้าคลิปถูกเปลี่ยนชื่อหรือส่งต่อ (ลูกค้า/ขนส่ง/แพลตฟอร์ม) ในภาพจะไม่มีข้อมูลว่าเป็นออเดอร์ไหน อัดเมื่อไร
+- ไฟล์ใหม่ `src-tauri/src/overlay.rs`: ฟอนต์ bitmap 5×7 (ASCII ครบ 95 ตัว, `0` มีขีดเฉียงแยกจาก `O`), `FrameOverlay` วาดกล่องทึบ + ข้อความขาวมุมซ้ายบน 3 บรรทัด `ORDER: …` / `YYYY-MM-DD HH:MM:SS +07:00` / `STATION: …   OPERATOR: …`, รองรับ stride ติดลบ (bottom-up), ปรับขนาดตามความละเอียด (720p 3×, 1080p 4×, 4K 9×) และย่อให้บรรทัดออเดอร์ยาว 64 ตัวไม่ล้นจอ; บรรทัดที่มีอักษรไทยใช้ `overlay::gdi::render_text` (GDI + Tahoma, grayscale AA) แล้ว fallback เป็นฟอนต์ bitmap (`?`) ถ้า GDI ล้มเหลว/ได้ภาพว่าง
+- `recorder.rs`: วาด overlay ก่อน preview + `WriteSample` ทั้ง USB (แก้ใน `IMFSample` buffer ผ่าน `ConvertToContiguousBuffer` + `Lock` ตาม `MF_MT_DEFAULT_STRIDE`) และ CCTV (BGRA frame จาก FFmpeg); เวลาในภาพ = `started_wall` + sample time; วาดไม่สำเร็จ → เฟรมยังถูกบันทึก + `recording-warning` ครั้งเดียวต่อคลิป + log แบบ throttle
+- `Cargo.toml` เพิ่ม feature `Win32_Graphics_Gdi` ของ `windows` 0.58 (ไม่มี dependency ใหม่ / `Cargo.lock` ไม่เปลี่ยน); `lib.rs` เพิ่ม `mod overlay`; อัปเดต `docs/01`, `docs/02`, `README.md`, `TODO.md`
+- หลักฐานผลรันจริงบน macOS (Rust 1.100.0):
+  - baseline ก่อนแก้: `cargo test --locked` — 33 passed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 44 passed, 0 failed (เพิ่ม overlay 11 tests: glyph, scale, bottom-up stride, buffer ไม่ตรงขนาด, เวลาเปลี่ยนทุกวินาที, renderer ภาษาไทย/fallback)
+  - `cargo clippy --all-targets -- -D warnings` — passed · `cargo xwin clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (ตรวจแล้วว่า build รวม `overlay.rs` + feature GDI)
+  - `npm test` — 11 passed · `npm audit --audit-level=high` — 0 vulnerabilities · `npm run build` — passed
+  - ทดลองวาด overlay ด้วยโค้ดจริงลงเฟรม 720p/1080p แล้วเข้ารหัส H.264 3 Mbps ด้วย ffmpeg — ข้อความอ่านออกชัด เวลาเดินตามคลิป; render ฟอนต์ครบทุกตัวตรวจด้วยตา
+  - ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` ที่สร้างระหว่างงานออกแล้ว
+- ยังต้องทดสอบบน Windows 10/11 จริง (เพิ่มใน `TODO.md`): ข้อความไม่กลับหัวในไฟล์ MP4 จากกล้อง USB, ชื่อ operator ภาษาไทยผ่าน GDI, fps ไม่ตกที่ 1080p/4K

@@ -249,8 +249,9 @@ mod platform {
     use super::*;
     use crate::config::{disk_free_bytes, redact_url_credentials, rename_with_retry_for};
     use crate::db::RECOVERED_DIR_NAME;
+    use crate::overlay::{frame_time_text, FrameOverlay};
     use crate::retention::unique_recovered_path;
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, Local, Utc};
     use std::ffi::c_void;
     use std::fs;
     use std::io::Read;
@@ -491,6 +492,9 @@ mod platform {
         write_errors: u32,
         last_disk_check: Instant,
         max_duration: Option<Duration>,
+        /// Order / time / station text burned into every frame.
+        overlay: FrameOverlay,
+        overlay_failures: u32,
     }
 
     #[derive(PartialEq, Eq)]
@@ -1044,6 +1048,14 @@ mod platform {
 
             let max_duration = (meta.max_duration_secs > 0)
                 .then_some(Duration::from_secs(meta.max_duration_secs));
+            let overlay = FrameOverlay::new(
+                &meta.order,
+                &meta.operator,
+                &meta.station,
+                format.width,
+                format.height,
+                &crate::overlay::gdi::render_text,
+            );
             Ok(ActiveRecording {
                 writer,
                 stream_index,
@@ -1057,6 +1069,8 @@ mod platform {
                 write_errors: 0,
                 last_disk_check: Instant::now(),
                 max_duration,
+                overlay,
+                overlay_failures: 0,
             })
         }
     }
@@ -1279,6 +1293,70 @@ mod platform {
         }
     }
 
+    fn note_overlay_failure(
+        rec: &mut ActiveRecording,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        detail: &str,
+    ) {
+        rec.overlay_failures = rec.overlay_failures.saturating_add(1);
+        if rec.overlay_failures == 1 || rec.overlay_failures.is_multiple_of(300) {
+            tracing::warn!("overlay skipped on frame #{}: {detail}", rec.overlay_failures);
+        }
+        if rec.overlay_failures == 1 {
+            emit_event(
+                app_handle,
+                "recording-warning",
+                "ฝังเลขออเดอร์/วันเวลาลงในภาพไม่สำเร็จ — คลิปยังบันทึกต่อตามปกติ แต่บางเฟรมอาจไม่มีข้อความกำกับ"
+                    .to_string(),
+            );
+        }
+    }
+
+    /// Burns the order code, the frame's wall-clock time and the station/operator into
+    /// a 32-bit frame before it is previewed and encoded. If that fails the frame is
+    /// still recorded, without the text.
+    fn burn_overlay(
+        rec: &mut ActiveRecording,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        frame: &mut [u8],
+        stride: i32,
+        rel_ts: i64,
+    ) {
+        let time_text = frame_time_text(rec.started_wall, rel_ts, &Local);
+        if !rec.overlay.apply(frame, stride, &time_text) {
+            let detail = format!("buffer {} bytes, stride {stride}", frame.len());
+            note_overlay_failure(rec, app_handle, &detail);
+        }
+    }
+
+    /// Same as [`burn_overlay`] for a USB camera sample, edited in place so the sink
+    /// writer encodes the stamped pixels.
+    fn burn_overlay_into_sample(
+        rec: &mut ActiveRecording,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        sample: &IMFSample,
+        stride: i32,
+        rel_ts: i64,
+    ) {
+        unsafe {
+            let buffer = match sample.ConvertToContiguousBuffer() {
+                Ok(buffer) => buffer,
+                Err(err) => return note_overlay_failure(rec, app_handle, &err.to_string()),
+            };
+            let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            if let Err(err) = buffer.Lock(&mut raw_ptr, None, Some(&mut cur_len)) {
+                return note_overlay_failure(rec, app_handle, &err.to_string());
+            }
+            let _unlock = BufferUnlockGuard(buffer);
+            if raw_ptr.is_null() || cur_len == 0 {
+                return note_overlay_failure(rec, app_handle, "empty sample buffer");
+            }
+            let frame = std::slice::from_raw_parts_mut(raw_ptr, cur_len as usize);
+            burn_overlay(rec, app_handle, frame, stride, rel_ts);
+        }
+    }
+
     /// Returns why the active clip must be stopped automatically, if at all.
     fn recording_limit_reason(rec: &mut ActiveRecording) -> Option<&'static str> {
         if let Some(max) = rec.max_duration {
@@ -1487,6 +1565,25 @@ mod platform {
 
                                 if disconnected_msg.is_none() {
                                     if let Some(sample) = sample {
+                                        // Stamp before the preview so the screen shows
+                                        // exactly what is being recorded.
+                                        let rel_ts = recording.as_mut().map(|rec| {
+                                            let base =
+                                                *rec.first_sample_ts.get_or_insert(timestamp);
+                                            let rel_ts = next_monotonic_rel_ts(
+                                                &mut rec.last_rel_ts,
+                                                timestamp - base,
+                                            );
+                                            burn_overlay_into_sample(
+                                                rec,
+                                                &app_handle,
+                                                &sample,
+                                                active_stride,
+                                                rel_ts,
+                                            );
+                                            rel_ts
+                                        });
+
                                         if last_preview.elapsed() >= Duration::from_millis(66) {
                                             if let Some(jpeg) = encode_sample_preview_jpeg(
                                                 &sample,
@@ -1499,12 +1596,9 @@ mod platform {
                                             }
                                         }
 
-                                        if let Some(ref mut rec) = recording {
-                                            let base = *rec.first_sample_ts.get_or_insert(timestamp);
-                                            let rel_ts = next_monotonic_rel_ts(
-                                                &mut rec.last_rel_ts,
-                                                timestamp - base,
-                                            );
+                                        if let (Some(rec), Some(rel_ts)) =
+                                            (recording.as_mut(), rel_ts)
+                                        {
                                             let write_res = unsafe {
                                                 let _ = sample.SetSampleTime(rel_ts);
                                                 rec.writer.WriteSample(rec.stream_index, &sample)
@@ -1530,7 +1624,17 @@ mod platform {
                     }
                     ActiveSource::Cctv(ref cctv) => {
                         match cctv.frame_rx.recv_timeout(Duration::from_millis(15)) {
-                            Ok(frame) => {
+                            Ok(mut frame) => {
+                                let rel_ts = recording.as_mut().map(|rec| {
+                                    let raw_ts =
+                                        (rec.started_at.elapsed().as_nanos() / 100) as i64;
+                                    let rel_ts =
+                                        next_monotonic_rel_ts(&mut rec.last_rel_ts, raw_ts);
+                                    let stride = cam.format.width.saturating_mul(4) as i32;
+                                    burn_overlay(rec, &app_handle, &mut frame, stride, rel_ts);
+                                    rel_ts
+                                });
+
                                 if last_preview.elapsed() >= Duration::from_millis(66) {
                                     if let Some(jpeg) = encode_bgra_preview_jpeg(
                                         &frame,
@@ -1543,10 +1647,7 @@ mod platform {
                                     }
                                 }
 
-                                if let Some(ref mut rec) = recording {
-                                    let raw_ts = (rec.started_at.elapsed().as_nanos() / 100) as i64;
-                                    let rel_ts =
-                                        next_monotonic_rel_ts(&mut rec.last_rel_ts, raw_ts);
+                                if let (Some(rec), Some(rel_ts)) = (recording.as_mut(), rel_ts) {
                                     let dur_100ns = 10_000_000i64 / i64::from(cam.format.fps.max(1));
                                     if let Some(sample) =
                                         create_bgra_mf_sample(&frame, rel_ts, dur_100ns)

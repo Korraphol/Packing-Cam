@@ -25,6 +25,8 @@
 - [x] รองรับหน้าต่างเว็บงานแยก (`open_work_window`) แบบ HTTPS-only และ unprivileged สำหรับ EFLOW
 - [x] เพิ่มระบบถอนการติดตั้ง (Uninstall 3 ส่วน: ปุ่มในแท็บตั้งค่า, Start Menu shortcut, ถามล้าง config โดยคงวิดีโอ/SQLite ไว้เสมอ)
 - [x] แก้ `CoInitializeEx (0x80010106 / RPC_E_CHANGED_MODE)` บน Windows และเพิ่มโหมดกล้อง CCTV (`rtsp://`, `rtsps://`, `http://`, `https://`) พร้อม bundle FFmpeg LGPL ในตัวติดตั้ง
+- [x] ฝังเลขออเดอร์ + วันเวลา (เดินตามคลิป) + station/operator ลงในภาพทุกเฟรม (`overlay.rs`) ทั้งกล้อง USB และ CCTV
+- [ ] ทดสอบ overlay บน Windows จริง: ข้อความไม่กลับหัวในไฟล์ MP4 (กล้อง USB ที่เป็น bottom-up), ชื่อ operator ภาษาไทยแสดงถูก (GDI/Tahoma), fps ไม่ตกที่ 1080p/4K
 - [ ] ทดสอบติดตั้ง `.exe`/`.msi` และเปิดกล้อง USB / CCTV จริงบน Windows 10/11 64-bit
 - [ ] Barcode USB Serial fallback / auth & roles สำหรับ 10–15 users (`L4`)
 

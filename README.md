@@ -12,6 +12,7 @@
 ### กล้องและการบันทึก (USB & CCTV)
 - รองรับกล้อง USB / Webcam ผ่าน **Windows Media Foundation (`IMFSinkWriter`)** และกล้องเครือข่าย CCTV (`rtsp://`, `rtsps://`, `http://`, `https://`) ผ่าน **FFmpeg (LGPL)** ที่ bundle มาพร้อมตัวติดตั้ง
 - ยิงบาร์โค้ด / QR ด้วยเครื่องสแกน USB หรือพิมพ์เลขออเดอร์เพื่อเริ่มและหยุดบันทึกวิดีโอได้ทันที
+- ฝัง **เลขออเดอร์ + วันเวลาที่เดินตามคลิป + station/operator** ลงในภาพทุกเฟรม (มุมซ้ายบน) ข้อมูลยังอยู่ในภาพแม้ไฟล์ถูกเปลี่ยนชื่อหรือส่งต่อ
 - ปรับความละเอียดได้ตั้งแต่ `720p` ถึง `4K`, เฟรมเรต `15–60 FPS`, และตั้งเวลาอัดสูงสุด `max_recording_minutes` (ค่าเริ่มต้น `60` นาที, สูงสุด `480` นาที)
 - หยุดบันทึกอัตโนมัติเมื่อครบเวลาสูงสุด พื้นที่ดิสก์เหลือน้อยกว่า `200 MB` หรือเมื่อกล้องหลุดการเชื่อมต่อ
 
@@ -107,6 +108,7 @@ Packing-Cam/
 │       ├── lib.rs                       # App setup, Multi-WebView & lifecycle
 │       ├── logging.rs                   # Rotating file logger (5 MB)
 │       ├── media_server.rs              # Local axum HTTP/Range + MJPEG server
+│       ├── overlay.rs                   # Burn-in order / time / station text on frames
 │       ├── recorder.rs                  # Windows Media Foundation recorder
 │       └── uninstall.rs                 # In-app uninstall helper (UAC runas)
 ├── LICENSE
