@@ -1,10 +1,7 @@
 use crate::config::{
-    build_cctv_connect_url, build_video_rel_path, disk_free_bytes, ensure_dir_writable,
-    rename_with_retry, resolve_safe_video_path, sanitize_cctv_username,
-    strip_cctv_url_credentials, validate_cctv_url, validate_video_dir, validate_work_url,
-    AppConfig,
+    build_video_rel_path, disk_free_bytes, ensure_dir_writable, rename_with_retry,
+    resolve_safe_video_path, validate_cctv_url, validate_video_dir, validate_work_url, AppConfig,
 };
-use crate::credentials;
 use crate::db::{Database, NewVideo, VideoRecord};
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::{
@@ -18,7 +15,7 @@ use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{
-    webview::{NewWindowFeatures, NewWindowResponse, PermissionResponse},
+    webview::{NewWindowResponse, PermissionResponse},
     Manager, State,
 };
 
@@ -31,6 +28,7 @@ pub struct AppState {
     pub engine: CameraEngine,
     pub media_base_url: String,
     pub media_token: String,
+    pub last_work_webview_url: Mutex<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -47,8 +45,6 @@ pub struct RuntimeInfo {
     pub allowed_work_hosts: Vec<String>,
     pub camera_source: String,
     pub cctv_url: String,
-    pub cctv_username: String,
-    pub cctv_has_password: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,13 +137,6 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Strin
         .map_err(|_| "config lock poisoned".to_string())?
         .clone();
     let free = disk_free_bytes(&cfg.video_dir);
-    let clean_cctv_url = if cfg.cctv_url.trim().is_empty() {
-        String::new()
-    } else if let Ok(parsed) = validate_cctv_url(&cfg.cctv_url) {
-        strip_cctv_url_credentials(&parsed).0
-    } else {
-        String::new()
-    };
     Ok(RuntimeInfo {
         mode: "tauri-windows-mf",
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -159,9 +148,7 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, Strin
         work_url: cfg.work_url,
         allowed_work_hosts: cfg.allowed_work_hosts,
         camera_source: cfg.camera_source,
-        cctv_url: clean_cctv_url,
-        cctv_username: cfg.cctv_username,
-        cctv_has_password: credentials::has_cctv_password(),
+        cctv_url: cfg.cctv_url,
     })
 }
 
@@ -211,17 +198,8 @@ pub fn start_camera(
     };
 
     let resolved_cctv_url = if resolved_source == "cctv" {
-        let raw_url = cctv_url.unwrap_or(cfg.cctv_url.clone());
-        let parsed = validate_cctv_url(&raw_url)?;
-        let (clean_url, inline_user, inline_pass) = strip_cctv_url_credentials(&parsed);
-        let eff_user = if !cfg.cctv_username.is_empty() {
-            cfg.cctv_username.clone()
-        } else {
-            inline_user
-        };
-        let stored_pass = credentials::load_cctv_password();
-        let eff_pass = stored_pass.or(inline_pass);
-        build_cctv_connect_url(&clean_url, &eff_user, eff_pass.as_deref())?.to_string()
+        let raw_url = cctv_url.unwrap_or(cfg.cctv_url);
+        validate_cctv_url(&raw_url)?.to_string()
     } else {
         String::new()
     };
@@ -680,9 +658,6 @@ pub fn set_camera_source(
     state: State<'_, AppState>,
     source_type: String,
     cctv_url: String,
-    cctv_username: Option<String>,
-    cctv_password: Option<String>,
-    clear_cctv_password: Option<bool>,
 ) -> Result<RuntimeInfo, String> {
     if state.engine.is_recording() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนแหล่งสัญญาณกล้อง".to_string());
@@ -694,38 +669,13 @@ pub fn set_camera_source(
     };
 
     let trimmed_url = cctv_url.trim();
-    let (clean_url, inline_user, inline_pass) = if clean_source == "cctv" {
-        let parsed = validate_cctv_url(trimmed_url)?;
-        strip_cctv_url_credentials(&parsed)
+    let clean_url = if clean_source == "cctv" {
+        validate_cctv_url(trimmed_url)?.to_string()
     } else if trimmed_url.is_empty() {
-        (String::new(), String::new(), None)
+        String::new()
     } else {
-        let parsed = validate_cctv_url(trimmed_url)?;
-        strip_cctv_url_credentials(&parsed)
+        validate_cctv_url(trimmed_url)?.to_string()
     };
-
-    let clean_username = match cctv_username {
-        Some(u) => sanitize_cctv_username(&u),
-        None if !inline_user.is_empty() => sanitize_cctv_username(&inline_user),
-        None => {
-            let cfg = state
-                .config
-                .lock()
-                .map_err(|_| "config lock poisoned".to_string())?;
-            cfg.cctv_username.clone()
-        }
-    };
-
-    if clear_cctv_password == Some(true) {
-        credentials::delete_cctv_password()?;
-    } else {
-        let explicit_pass = cctv_password.filter(|p| !p.is_empty());
-        if let Some(pw) = explicit_pass.or(inline_pass) {
-            if !pw.is_empty() {
-                credentials::save_cctv_password(&clean_username, &pw)?;
-            }
-        }
-    }
 
     {
         let mut cfg = state
@@ -734,75 +684,49 @@ pub fn set_camera_source(
             .map_err(|_| "config lock poisoned".to_string())?;
         cfg.camera_source = clean_source;
         cfg.cctv_url = clean_url;
-        cfg.cctv_username = clean_username;
         cfg.save()?;
     }
     get_runtime_info(state)
 }
 
-const MAX_WORK_POPUPS: usize = 8;
-
-fn build_work_webview_window(
-    app: &tauri::AppHandle,
-    label: String,
-    url: url::Url,
-    title: &str,
-    allowed_hosts: Vec<String>,
-    features: Option<NewWindowFeatures>,
-) -> Result<tauri::WebviewWindow, String> {
-    let nav_hosts = allowed_hosts.clone();
-    let popup_hosts = allowed_hosts;
-    let popup_app = app.clone();
-
-    let mut builder =
-        tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(url))
-            .title(title)
-            .on_navigation(move |nav_url| validate_work_url(nav_url.as_str(), &nav_hosts).is_ok())
-            .on_new_window(move |win_url, win_features| {
-                if validate_work_url(win_url.as_str(), &popup_hosts).is_err() {
-                    return NewWindowResponse::Deny;
-                }
-                let active_popups = popup_app
-                    .webview_windows()
-                    .keys()
-                    .filter(|k| k.starts_with("work-site-popup-"))
-                    .count();
-                if active_popups >= MAX_WORK_POPUPS {
-                    return NewWindowResponse::Deny;
-                }
-                let popup_label =
-                    format!("work-site-popup-{}", uuid::Uuid::new_v4().simple());
-                match build_work_webview_window(
-                    &popup_app,
-                    popup_label,
-                    win_url,
-                    "เว็บงาน — Packing Cam",
-                    popup_hosts.clone(),
-                    Some(win_features),
-                ) {
-                    Ok(window) => NewWindowResponse::Create { window },
-                    Err(_) => NewWindowResponse::Deny,
-                }
-            })
-            .on_permission_request(|_webview, _kind| PermissionResponse::Deny);
-
-    if let Some(feat) = features {
-        builder = builder.window_features(feat);
-    } else {
-        builder = builder.inner_size(1200.0, 820.0);
-    }
-
-    builder
-        .build()
-        .map_err(|e| format!("เปิดหน้าต่างเว็บงานไม่สำเร็จ: {e}"))
-}
-
 #[tauri::command]
-pub async fn open_work_window(
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_work_webview(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+    action: Option<String>,
 ) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        if let Some(wv) = app.get_webview("work-site") {
+            let _ = wv.close();
+        }
+        if let Ok(mut last) = state.last_work_webview_url.lock() {
+            last.clear();
+        }
+        return Ok(());
+    }
+
+    if !visible
+        || !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width < 80.0
+        || height < 80.0
+    {
+        if let Some(wv) = app.get_webview("work-site") {
+            let _ = wv.hide();
+        }
+        return Ok(());
+    }
+
     let allowed_hosts = state
         .config
         .lock()
@@ -810,24 +734,63 @@ pub async fn open_work_window(
         .allowed_work_hosts
         .clone();
 
-    let parsed = validate_work_url(&url, &allowed_hosts)?;
+    let parsed = validate_work_url(trimmed, &allowed_hosts)?;
+    let pos = tauri::LogicalPosition::new(x.max(0.0), y.max(0.0));
+    let size = tauri::LogicalSize::new(width.clamp(80.0, 7680.0), height.clamp(80.0, 4320.0));
 
-    if let Some(win) = app.get_webview_window("work-site") {
-        win.navigate(parsed)
-            .map_err(|e| format!("ไม่สามารถเปิด URL ในหน้าต่างเว็บงาน: {e}"))?;
-        let _ = win.show();
-        let _ = win.set_focus();
+    if let Some(wv) = app.get_webview("work-site") {
+        wv.set_bounds(tauri::Rect {
+            position: pos.into(),
+            size: size.into(),
+        })
+        .map_err(|e| format!("ปรับขนาดพื้นที่เว็บงานไม่สำเร็จ: {e}"))?;
+        let _ = wv.show();
+
+        let prev_url = state
+            .last_work_webview_url
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if action.as_deref() == Some("reload") {
+            wv.reload()
+                .map_err(|e| format!("รีโหลดหน้าเว็บงานไม่สำเร็จ: {e}"))?;
+        } else if action.as_deref() == Some("home") || prev_url != parsed.as_str() {
+            wv.navigate(parsed.clone())
+                .map_err(|e| format!("ไม่สามารถเปิด URL ในพื้นที่เว็บงาน: {e}"))?;
+            if let Ok(mut last) = state.last_work_webview_url.lock() {
+                *last = parsed.to_string();
+            }
+        }
         return Ok(());
     }
 
-    build_work_webview_window(
-        &app,
-        "work-site".to_string(),
-        parsed,
-        "เว็บงาน — Packing Cam",
-        allowed_hosts,
-        None,
-    )?;
+    let parent = app
+        .get_window("main")
+        .ok_or_else(|| "ไม่พบหน้าต่างหลักของโปรแกรม".to_string())?;
+    let nav_hosts = allowed_hosts.clone();
+    let popup_hosts = allowed_hosts;
+    let popup_app = app.clone();
+
+    let builder =
+        tauri::webview::WebviewBuilder::new("work-site", tauri::WebviewUrl::External(parsed.clone()))
+            .on_navigation(move |nav_url| validate_work_url(nav_url.as_str(), &nav_hosts).is_ok())
+            .on_new_window(move |win_url, _features| {
+                if validate_work_url(win_url.as_str(), &popup_hosts).is_ok() {
+                    if let Some(wv) = popup_app.get_webview("work-site") {
+                        let _ = wv.navigate(win_url);
+                    }
+                }
+                NewWindowResponse::Deny
+            })
+            .on_permission_request(|_webview, _kind| PermissionResponse::Deny);
+
+    parent
+        .add_child(builder, pos, size)
+        .map_err(|e| format!("แสดงเว็บงานภายในโปรแกรมไม่สำเร็จ: {e}"))?;
+
+    if let Ok(mut last) = state.last_work_webview_url.lock() {
+        *last = parsed.to_string();
+    }
 
     Ok(())
 }

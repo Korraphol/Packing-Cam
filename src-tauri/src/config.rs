@@ -32,8 +32,6 @@ pub struct AppConfig {
     pub camera_source: String,
     #[serde(default)]
     pub cctv_url: String,
-    #[serde(default)]
-    pub cctv_username: String,
 }
 
 impl AppConfig {
@@ -48,7 +46,6 @@ impl AppConfig {
             allowed_work_hosts: default_allowed_work_hosts(),
             camera_source: default_camera_source(),
             cctv_url: String::new(),
-            cctv_username: String::new(),
         };
 
         let can_read_config = fs::symlink_metadata(&config_path)
@@ -86,37 +83,14 @@ impl AppConfig {
                             "cctv" => "cctv".to_string(),
                             _ => "usb".to_string(),
                         };
-                    parsed.cctv_username = sanitize_cctv_username(&parsed.cctv_username);
-                    let mut migrated_creds = false;
                     if !parsed.cctv_url.trim().is_empty() {
                         if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
-                            let (clean_url, legacy_user, legacy_pass) =
-                                strip_cctv_url_credentials(&valid_cctv);
-                            if !legacy_user.is_empty() && parsed.cctv_username.is_empty() {
-                                parsed.cctv_username = sanitize_cctv_username(&legacy_user);
-                                migrated_creds = true;
-                            }
-                            if let Some(pw) = legacy_pass {
-                                if !pw.is_empty() {
-                                    let _ = crate::credentials::save_cctv_password(
-                                        &parsed.cctv_username,
-                                        &pw,
-                                    );
-                                    migrated_creds = true;
-                                }
-                            }
-                            if clean_url != parsed.cctv_url {
-                                parsed.cctv_url = clean_url;
-                                migrated_creds = true;
-                            }
+                            parsed.cctv_url = valid_cctv.to_string();
                         } else {
                             parsed.cctv_url = String::new();
                         }
                     } else {
                         parsed.cctv_url = String::new();
-                    }
-                    if migrated_creds {
-                        let _ = parsed.save();
                     }
                     return parsed;
                 }
@@ -190,14 +164,6 @@ pub fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
-}
-
-pub fn sanitize_cctv_username(raw: &str) -> String {
-    raw.trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect()
 }
 
 fn is_valid_allowed_host(host: &str) -> bool {
@@ -341,39 +307,6 @@ pub fn validate_cctv_url(raw: &str) -> Result<url::Url, String> {
         };
         if is_blocked_ip {
             return Err("ไม่อนุญาตให้ใช้ loopback หรือ link-local IP เป็น URL กล้อง CCTV".to_string());
-        }
-    }
-    Ok(parsed)
-}
-
-pub fn strip_cctv_url_credentials(parsed: &url::Url) -> (String, String, Option<String>) {
-    let user = parsed.username().to_string();
-    let pass = parsed.password().map(|p| p.to_string());
-    let mut clean = parsed.clone();
-    if !user.is_empty() || pass.is_some() {
-        let _ = clean.set_username("");
-        let _ = clean.set_password(None);
-    }
-    (clean.to_string(), user, pass)
-}
-
-pub fn build_cctv_connect_url(
-    base_url: &str,
-    username: &str,
-    password: Option<&str>,
-) -> Result<url::Url, String> {
-    let mut parsed = validate_cctv_url(base_url)?;
-    let clean_user = sanitize_cctv_username(username);
-    if !clean_user.is_empty() {
-        parsed
-            .set_username(&clean_user)
-            .map_err(|_| "ไม่สามารถกำหนดชื่อผู้ใช้ใน URL กล้อง CCTV ได้".to_string())?;
-    }
-    if let Some(pw) = password {
-        if !pw.is_empty() {
-            parsed
-                .set_password(Some(pw))
-                .map_err(|_| "ไม่สามารถกำหนดรหัสผ่านใน URL กล้อง CCTV ได้".to_string())?;
         }
     }
     Ok(parsed)
@@ -901,19 +834,6 @@ mod tests {
                 "wms.company.co.th".to_string(),
             ]
         );
-    }
-
-    #[test]
-    fn strip_and_build_cctv_credentials_work() {
-        let parsed =
-            validate_cctv_url("rtsp://admin:s3cr3t@192.168.1.100:554/stream1").unwrap();
-        let (clean, user, pass) = strip_cctv_url_credentials(&parsed);
-        assert_eq!(clean, "rtsp://192.168.1.100:554/stream1");
-        assert_eq!(user, "admin");
-        assert_eq!(pass, Some("s3cr3t".to_string()));
-
-        let built = build_cctv_connect_url(&clean, &user, pass.as_deref()).unwrap();
-        assert_eq!(built.as_str(), "rtsp://admin:s3cr3t@192.168.1.100:554/stream1");
     }
 
     #[test]

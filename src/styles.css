@@ -173,6 +173,23 @@ h2 { margin: 0 0 10px; font-size: 15px; }
   margin-bottom: 8px;
 }
 
+.browser-url {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.browser-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
 .browser-label {
   color: #94a3b8;
   font-size: 12px;

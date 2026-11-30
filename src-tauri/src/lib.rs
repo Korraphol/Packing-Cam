@@ -1,6 +1,5 @@
 pub mod commands;
 pub mod config;
-pub mod credentials;
 pub mod db;
 pub mod media_server;
 pub mod recorder;
@@ -77,6 +76,7 @@ pub fn run() {
         engine,
         media_base_url: media_handle.base_url,
         media_token: media_handle.token,
+        last_work_webview_url: Mutex::new(String::new()),
     };
 
     tauri::Builder::default()
@@ -107,15 +107,22 @@ pub fn run() {
                 tauri::WebviewUrl::App("index.html".into())
             };
 
-            tauri::WebviewWindowBuilder::new(app, "main", main_url)
+            let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("Packing Cam")
                 .inner_size(1360.0, 860.0)
                 .min_inner_size(960.0, 640.0)
                 .resizable(true)
-                .on_navigation(is_allowed_main_navigation)
-                .on_new_window(|_url, _features| NewWindowResponse::Deny)
-                .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
                 .build()?;
+
+            window.add_child(
+                tauri::webview::WebviewBuilder::new("main", main_url)
+                    .auto_resize()
+                    .on_navigation(is_allowed_main_navigation)
+                    .on_new_window(|_url, _features| NewWindowResponse::Deny)
+                    .on_permission_request(|_webview, _kind| PermissionResponse::Deny),
+                tauri::LogicalPosition::new(0.0, 0.0),
+                tauri::LogicalSize::new(1360.0, 860.0),
+            )?;
 
             Ok(())
         })
@@ -136,7 +143,7 @@ pub fn run() {
             commands::set_video_dir,
             commands::set_work_url,
             commands::set_camera_source,
-            commands::open_work_window,
+            commands::sync_work_webview,
             commands::launch_uninstaller,
         ])
         .build(tauri::generate_context!())

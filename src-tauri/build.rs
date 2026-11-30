@@ -17,7 +17,7 @@ fn main() {
             "set_video_dir",
             "set_work_url",
             "set_camera_source",
-            "open_work_window",
+            "sync_work_webview",
             "launch_uninstaller",
         ]),
     );

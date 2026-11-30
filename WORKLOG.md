@@ -473,3 +473,31 @@
 ## [2026-11-30] Antigravity | release v1.0.7 — อัปเวอร์ชันและออก tag v1.0.7
 
 - ปรับเวอร์ชันเป็น `1.0.7` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` เพื่อ trigger workflow ออก GitHub Release สำหรับเวอร์ชันที่รวมการแก้ไขความปลอดภัยและเสถียรภาพรอบ 4 (`docs/09-security-review.md`, `F1`–`F10` / `S17`–`S24`)
+
+## [2026-11-30] Antigravity | ลบข้อความใน LICENSE.rtf สำหรับตัวติดตั้งให้เป็นกล่องว่าง — ผ่าน
+
+- ลบข้อความข้อตกลงใน `src-tauri/LICENSE.rtf` เหลือเป็นเอกสาร RTF ว่างเปล่าที่ถูกต้องตามรูปแบบ (`{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fnil\fcharset0 Segoe UI;}}\uc1\pard\f0\fs20\par}`) เพื่อให้ตัวติดตั้ง Windows (NSIS `.exe` และ WiX `.msi`) แสดงกล่องข้อตกลงว่างเปล่าก่อน
+- คงไฟล์ `LICENSE`, `README.md`, `src-tauri/tauri.conf.json` (`licenseFile: "LICENSE.rtf"`), และหน้าต่างข้อตกลงในแอป (`LicenseModal.jsx`) ไว้ตามเดิม
+- ผลการตรวจสอบ:
+  - ตรวจสอบ [`src-tauri/LICENSE.rtf`](src-tauri/LICENSE.rtf) (93 bytes, pure ASCII, CRLF, starts with `{\rtf1`, balanced braces) และ `src-tauri/tauri.conf.json` (`bundle.licenseFile === "LICENSE.rtf"`) — passed
+  - `npm test` — 4 passed, 1 failed (`src/lib/tauri.test.js` ไม่พบ `@tauri-apps/api` เนื่องจากยังไม่ได้ติดตั้ง `node_modules`)
+
+
+## [2026-11-30] Antigravity | embed work-site webview & simplify CCTV URL — ผ่าน
+
+- **ฝังเว็บงาน (`work-site`) ภายในหน้าต่างหลักแทนหน้าต่าง popup แยก:**
+  - เปิดใช้ `tauri` feature `"unstable"` ใน `src-tauri/Cargo.toml`
+  - ปรับ `src-tauri/src/lib.rs` ใช้ `WindowBuilder` + `window.add_child(WebviewBuilder::new("work-site"...))` สำหรับ UI หลัก และจำกัดสิทธิ์ใน `src-tauri/capabilities/default.json` ด้วย `"local": true`, `"webviews": ["main"]` เพื่อไม่ให้ child webview `"work-site"` ได้รับ Tauri IPC capability ใด ๆ
+  - แทนที่ `open_work_window` ด้วย `sync_work_webview` ใน `src-tauri/src/commands.rs` และ `src-tauri/build.rs` (สร้าง/ซ่อน/แสดง/ปรับขนาดตาม `ResizeObserver` ของ `.browser-frame`, จำกัด allowlist, deny permissions และ redirect ลิงก์ popup ภายใน `work-site` เอง)
+  - อัปเดต `src/components/BrowserPanel.jsx`, `src/lib/api.js`, `src/App.jsx`, `src/styles.css` (แสดงเว็บงานในโปรแกรมโดยตรงพร้อมปุ่ม รีโหลด / หน้าแรก และซ่อนชั่วคราวเมื่อเปิด modal)
+- **ยุบช่อง CCTV เป็น URL ช่องเดียวตามที่ผู้ใช้ต้องการ:**
+  - ถอด `src-tauri/src/credentials.rs`, `cctv_username`, และช่อง Username/Password แยกออก เหลือเพียงช่องกรอก URL กล้อง CCTV ช่องเดียว (ยังคง `validate_cctv_url` บล็อก IPv4-mapped IPv6/loopback และ `redact_url_credentials` เซนเซอร์รหัสผ่านใน error/stderr ไว้ครบ)
+- อัปเดต `docs/03-api.md` และตรวจสอบหลังแก้ไขสุดท้าย (ก่อนลบ build caches `src-tauri/target`, `dist`, `node_modules`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry`):
+  - `ruby -ryaml` + JSON check — OK
+  - `npm audit --audit-level=high` — 0 vulnerabilities
+  - `npm test` — 7 passed, 0 failed
+  - `npm run build` — passed (43 modules, built in 320ms)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 23 passed, 0 failed
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `cargo xwin check --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc` — passed (0 errors, 0 warnings)

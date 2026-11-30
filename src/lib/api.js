@@ -60,18 +60,12 @@ export function setWorkUrl(url) {
   return tauriInvoke('set_work_url', { url })
 }
 
-export function setCameraSource(sourceType, cctvUrl, options = {}) {
-  return tauriInvoke('set_camera_source', {
-    sourceType,
-    cctvUrl,
-    cctvUsername: options.cctvUsername ?? null,
-    cctvPassword: options.cctvPassword ?? null,
-    clearCctvPassword: options.clearCctvPassword ?? false,
-  })
+export function setCameraSource(sourceType, cctvUrl) {
+  return tauriInvoke('set_camera_source', { sourceType, cctvUrl })
 }
 
-export function openWorkWindow(url) {
-  return tauriInvoke('open_work_window', { url })
+export function syncWorkWebview(params) {
+  return tauriInvoke('sync_work_webview', params)
 }
 
 export function launchUninstaller() {

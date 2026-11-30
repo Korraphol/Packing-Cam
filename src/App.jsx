@@ -110,9 +110,6 @@ export default function App() {
   const [cameraSource, setCameraSourceState] = useState('usb')
   const [cctvUrl, setCctvUrl] = useState('')
   const [cctvUrlInput, setCctvUrlInput] = useState('')
-  const [cctvUsernameInput, setCctvUsernameInput] = useState('')
-  const [cctvPasswordInput, setCctvPasswordInput] = useState('')
-  const [cctvHasPassword, setCctvHasPassword] = useState(false)
   const [cameraSourceMessage, setCameraSourceMessage] = useState('')
   const [cameraSourceError, setCameraSourceError] = useState(false)
   const [videoDirInput, setVideoDirInput] = useState('')
@@ -160,8 +157,6 @@ export default function App() {
       setCameraSourceState(info.cameraSource === 'cctv' ? 'cctv' : 'usb')
       setCctvUrl(info.cctvUrl || '')
       setCctvUrlInput(info.cctvUrl || '')
-      setCctvUsernameInput(info.cctvUsername || '')
-      setCctvHasPassword(Boolean(info.cctvHasPassword))
       if (info.workUrl) {
         setWorkUrl(info.workUrl)
         clearWorkUrl()
@@ -439,7 +434,7 @@ export default function App() {
 
       <section className="layout">
         <div className="main-column">
-          <BrowserPanel url={workUrl} allowedHosts={allowedWorkHosts} />
+          <BrowserPanel url={workUrl} allowedHosts={allowedWorkHosts} hidden={licenseOpen} />
         </div>
 
         <div className="side-column">
@@ -515,12 +510,9 @@ export default function App() {
                         setCameraSourceMessage('')
                         setCameraSourceError(false)
                         try {
-                          const next = await persistCameraSource('usb', cctvUrlInput, {
-                            cctvUsername: cctvUsernameInput,
-                          })
+                          const next = await persistCameraSource('usb', cctvUrlInput)
                           setRuntimeInfo(next)
                           setCameraSourceState('usb')
-                          setCctvHasPassword(Boolean(next.cctvHasPassword))
                           setCameraSourceMessage('เปลี่ยนเป็นกล้อง USB / เว็บแคมแล้ว')
                         } catch (err) {
                           setCameraSourceError(true)
@@ -544,17 +536,11 @@ export default function App() {
                           return
                         }
                         try {
-                          const next = await persistCameraSource('cctv', normalized, {
-                            cctvUsername: cctvUsernameInput,
-                            cctvPassword: cctvPasswordInput,
-                          })
+                          const next = await persistCameraSource('cctv', normalized)
                           setRuntimeInfo(next)
                           setCameraSourceState('cctv')
                           setCctvUrl(next.cctvUrl || normalized)
                           setCctvUrlInput(next.cctvUrl || normalized)
-                          setCctvUsernameInput(next.cctvUsername || '')
-                          setCctvHasPassword(Boolean(next.cctvHasPassword))
-                          setCctvPasswordInput('')
                           setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
                         } catch (err) {
                           setCameraSourceError(true)
@@ -582,17 +568,11 @@ export default function App() {
                           return
                         }
                         try {
-                          const next = await persistCameraSource('cctv', normalized, {
-                            cctvUsername: cctvUsernameInput,
-                            cctvPassword: cctvPasswordInput,
-                          })
+                          const next = await persistCameraSource('cctv', normalized)
                           setRuntimeInfo(next)
                           setCameraSourceState('cctv')
                           setCctvUrl(next.cctvUrl || normalized)
                           setCctvUrlInput(next.cctvUrl || normalized)
-                          setCctvUsernameInput(next.cctvUsername || '')
-                          setCctvHasPassword(Boolean(next.cctvHasPassword))
-                          setCctvPasswordInput('')
                           setRestartToken((v) => v + 1)
                           setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
                         } catch (err) {
@@ -602,7 +582,7 @@ export default function App() {
                       }}
                     >
                       <label>
-                        URL กล้อง CCTV (RTSP / HTTP ไม่ต้องใส่รหัสผ่าน)
+                        URL กล้อง CCTV (RTSP / HTTP)
                         <input
                           value={cctvUrlInput}
                           disabled={recording || saving}
@@ -616,41 +596,6 @@ export default function App() {
                           spellCheck="false"
                         />
                       </label>
-                      <div className="meta-fields">
-                        <label>
-                          ชื่อผู้ใช้กล้อง (Username)
-                          <input
-                            value={cctvUsernameInput}
-                            disabled={recording || saving}
-                            onChange={(event) => {
-                              setCctvUsernameInput(event.target.value)
-                              setCameraSourceMessage('')
-                              setCameraSourceError(false)
-                            }}
-                            placeholder="admin"
-                            autoComplete="off"
-                            spellCheck="false"
-                          />
-                        </label>
-                        <label>
-                          รหัสผ่านกล้อง (Password)
-                          <input
-                            type="password"
-                            value={cctvPasswordInput}
-                            disabled={recording || saving}
-                            onChange={(event) => {
-                              setCctvPasswordInput(event.target.value)
-                              setCameraSourceMessage('')
-                              setCameraSourceError(false)
-                            }}
-                            placeholder={
-                              cctvHasPassword ? 'บันทึกไว้แล้ว (เว้นว่างเพื่อใช้รหัสเดิม)' : 'รหัสผ่านกล้อง'
-                            }
-                            autoComplete="new-password"
-                            spellCheck="false"
-                          />
-                        </label>
-                      </div>
                       <div className="work-site-actions">
                         <button
                           className="primary small"
@@ -667,36 +612,6 @@ export default function App() {
                         >
                           เชื่อมต่อใหม่
                         </button>
-                        {cctvHasPassword && (
-                          <button
-                            className="secondary small"
-                            type="button"
-                            disabled={recording || saving}
-                            onClick={async () => {
-                              setCameraSourceMessage('')
-                              setCameraSourceError(false)
-                              try {
-                                const next = await persistCameraSource(
-                                  cameraSource,
-                                  cctvUrlInput,
-                                  {
-                                    cctvUsername: cctvUsernameInput,
-                                    clearCctvPassword: true,
-                                  },
-                                )
-                                setRuntimeInfo(next)
-                                setCctvHasPassword(Boolean(next.cctvHasPassword))
-                                setCctvPasswordInput('')
-                                setCameraSourceMessage('ลบรหัสผ่านกล้อง CCTV ที่บันทึกไว้แล้ว')
-                              } catch (err) {
-                                setCameraSourceError(true)
-                                setCameraSourceMessage(err.message)
-                              }
-                            }}
-                          >
-                            ล้างรหัสผ่าน
-                          </button>
-                        )}
                       </div>
                     </form>
                   )}
@@ -1132,7 +1047,7 @@ export default function App() {
             <ul>
               <li>รองรับเครื่องสแกนบาร์โค้ด USB และกล้องเว็บแคม/USB บน Windows 10/11</li>
               <li>เปลี่ยนโฟลเดอร์เก็บไฟล์วิดีโอได้ในแท็บ ตั้งค่า</li>
-              <li>เว็บงานเปิดผ่านหน้าต่างแยกแบบ HTTPS-only ตาม allowlist</li>
+              <li>เว็บงานแสดงผลภายในโปรแกรมโดยตรงแบบ HTTPS-only ตาม allowlist</li>
             </ul>
           </aside>
         </div>
