@@ -1,6 +1,6 @@
 [package]
 name = "packing-cam"
-version = "1.0.12"
+version = "1.0.13"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "LicenseRef-Proprietary"
