@@ -25,6 +25,82 @@ use tauri::{
 /// How long app exit waits for an in-progress clip to be finalized and hashed.
 const EXIT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
 
+struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: isize,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.handle != 0 {
+            use std::ffi::c_void;
+            use windows::Win32::Foundation::{CloseHandle, HANDLE};
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
+            }
+        }
+    }
+}
+
+fn acquire_single_instance() -> SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::w;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+
+        unsafe {
+            match CreateMutexW(None, false, w!("Local\\PackingCam_SingleInstance_v1")) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        if let Ok(hwnd) = FindWindowW(None, w!("Packing Cam")) {
+                            if !hwnd.is_invalid() {
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = SetForegroundWindow(hwnd);
+                            }
+                        }
+                        let _ = windows::Win32::Foundation::CloseHandle(handle);
+                        std::process::exit(0);
+                    }
+                    return SingleInstanceGuard {
+                        handle: handle.0 as isize,
+                    };
+                }
+                Err(err) => {
+                    tracing::warn!("single-instance mutex failed: {err}");
+                }
+            }
+        }
+    }
+    SingleInstanceGuard {
+        #[cfg(target_os = "windows")]
+        handle: 0,
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "panic".to_string()
+        };
+        tracing::error!("panic at {location}: {msg}");
+        default_hook(info);
+    }));
+}
+
 /// Shows a native error box (the release build has no console) and exits.
 fn fatal_startup_error(message: &str) -> ! {
     tracing::error!("startup failed: {message}");
@@ -65,6 +141,8 @@ fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init(&logs_dir());
+    install_panic_hook();
+    let _single_instance = acquire_single_instance();
     tracing::info!("Packing Cam v{} starting", env!("CARGO_PKG_VERSION"));
 
     let cfg = AppConfig::load();
@@ -82,17 +160,19 @@ pub fn run() {
         tracing::warn!("record signing key rotated: {reason}");
         let _ = db.log_event("key_rotated", None, "", &reason);
     }
-    // Hashing legacy/untracked clips can take a while; never block the window on it.
-    commands::spawn_background_import(db.clone(), cfg.video_dir.clone());
 
+    let video_dir_init = cfg.video_dir.clone();
     let video_dir = Arc::new(RwLock::new(cfg.video_dir.clone()));
+    let retention_days_init = cfg.retention_days;
+    let max_clip_init = cfg.max_recording_minutes;
+    let config = Arc::new(Mutex::new(cfg));
     let engine = Arc::new(CameraEngine::new());
     let preview_rx = engine.preview_receiver();
 
     let media_result = tauri::async_runtime::block_on(async {
         let handle =
             media_server::start_media_server(video_dir.clone(), db.clone(), preview_rx).await?;
-        retention::spawn_retention_task(db.clone(), video_dir.clone(), cfg.retention_days);
+        retention::spawn_retention_task(db.clone(), config.clone());
         Ok::<_, String>(handle)
     });
     let media_handle = media_result
@@ -101,18 +181,19 @@ pub fn run() {
     tracing::info!(
         "Packing Cam desktop backend ready (media={}, retention={}d, max_clip={}min)",
         media_handle.base_url,
-        cfg.retention_days,
-        cfg.max_recording_minutes
+        retention_days_init,
+        max_clip_init
     );
 
     let state = AppState {
-        config: Mutex::new(cfg),
+        config,
         video_dir,
-        db,
+        db: db.clone(),
         engine,
         media_base_url: media_handle.base_url,
         media_token: media_handle.token,
         last_work_webview_url: Mutex::new(String::new()),
+        work_webview_lock: tokio::sync::Mutex::new(()),
         uninstall_method: uninstall::uninstall_method_name(),
     };
 
@@ -129,10 +210,17 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             app.state::<AppState>()
                 .engine
                 .attach_app_handle(app.handle().clone());
+
+            // Hashing legacy/untracked clips can take a while; never block the window on it.
+            commands::spawn_background_import(
+                db.clone(),
+                video_dir_init.clone(),
+                Some(app.handle().clone()),
+            );
 
             let main_url = if cfg!(debug_assertions) {
                 tauri::WebviewUrl::External(
@@ -150,6 +238,13 @@ pub fn run() {
                 .min_inner_size(960.0, 640.0)
                 .resizable(true)
                 .build()?;
+
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = window.hwnd() {
+                app.state::<AppState>()
+                    .engine
+                    .attach_main_hwnd(hwnd.0 as isize);
+            }
 
             window.add_child(
                 tauri::webview::WebviewBuilder::new("main", main_url)
@@ -182,6 +277,7 @@ pub fn run() {
             commands::set_video_dir,
             commands::set_work_url,
             commands::set_camera_source,
+            commands::set_recording_policy,
             commands::sync_work_webview,
             commands::launch_uninstaller,
         ])

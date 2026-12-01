@@ -6,36 +6,40 @@
 
 ทุกคำสั่งต้องประกาศใน `src-tauri/build.rs` และอนุญาตใน `src-tauri/capabilities/default.json` เฉพาะ child webview `"main"` (`"local": true`, `"webviews": ["main"]`) โดย child webview `"work-site"` ที่ฝังในหน้าต่างหลักจะไม่ได้รับ Tauri IPC capability ใด ๆ
 
+นอกจาก command ของแอป webview `"main"` ได้สิทธิ์ core เพิ่ม 1 รายการคือ `core:window:allow-set-theme` (เรียกผ่าน `getCurrentWindow().setTheme('light' | 'dark' | null)`) เพื่อให้ title bar ของ Windows เปลี่ยนตามธีมของโปรแกรม
+
 ทุก command เป็น `async` (ไม่รันบน UI thread) และงานที่บล็อก — คุยกับ CameraEngine, คำนวณ SHA-256, เรียก Win32 Shell — รันใน `spawn_blocking`
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir` |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
 | `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (รันบน dedicated MTA thread) |
-| `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` (`width`, `height`, `fps`, `deviceLabel`, `deviceFallback`) | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
-| `stop_camera` | — | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง |
+| `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` (`width`, `height`, `fps`, `deviceLabel`, `deviceFallback`, `formatFallback`, `cameraGen`) | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` (เลือกจาก native mode + fallback) และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
+| `stop_camera` | `{ expectedGen? }` | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง (ข้ามคำสั่งเก่าเมื่อ `expectedGen` ไม่ตรงกับ session ปัจจุบัน) |
 | `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars; เช็กพื้นที่ดิสก์ >= 500 MB; คลิปจะถูกจบอัตโนมัติเมื่อถึง `max_recording_minutes` หรือดิสก์เหลือ < 200 MB |
-| `stop_recording` | — | `VideoItemDto` | Finalize, rename แบบ retry (ไม่ลบไฟล์ที่บันทึกแล้วเมื่อผิดพลาด), คำนวณ `sha256`, บันทึก SQLite แบบลงนาม (`record_mac`) + audit `record` |
-| `list_videos` | `{ order?, limit?, offset? }` | `VideoListDto` | ค้นหารายการคลิป (escape LIKE wildcards + pagination offset, limit สูงสุด 200) |
+| `stop_recording` | — | `VideoItemDto` | Finalize, rename แบบ retry (ไม่ลบไฟล์ที่บันทึกแล้วเมื่อผิดพลาด), คำนวณ `sha256`, บันทึก SQLite แบบลงนาม (`record_mac`) + audit `record` (มี timeout 60 วินาที) |
+| `list_videos` | `{ order?, dateFrom?, dateTo?, limit?, offset?, beforeCreatedAt?, beforeId? }` | `VideoListDto` | ค้นหารายการคลิปจาก `order_code`/`operator`/`station` + กรองวันที่ (`YYYY-MM-DD` หรือ RFC 3339) + cursor pagination (`beforeCreatedAt` + `beforeId`) |
 | `toggle_pin_video` | `{ id, pinned }` | `()` | ปักหมุดกันลบอัตโนมัติ + audit `pin`/`unpin` |
 | `open_video_in_explorer` | `{ file }` | `()` | DB lookup + `resolve_safe_video_path` + `SHOpenFolderAndSelectItems` บน Windows |
-| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ปฏิเสธเมื่อลายเซ็น record เป็น `invalid` + ตรวจ SHA-256 + Save dialog + ปฏิเสธ destination symlink / ทับไฟล์ต้นฉบับ + atomic write & rename + audit `export` |
+| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ปฏิเสธเมื่อลายเซ็น record เป็น `invalid` + ตรวจ SHA-256 + Save dialog (ผูก parent window) + ปฏิเสธ destination symlink / ทับไฟล์ต้นฉบับ + atomic write & rename + audit `export` |
 | `verify_video_integrity` | `{ file }` | `VerifyIntegrityDto` | DB lookup + `resolve_safe_video_path` + คำนวณและเทียบ SHA-256 (`{ valid, expected, actual, recordSignature }` โดย `recordSignature` = `valid` / `invalid` / `unsigned` / `unverifiable`) |
 | `verify_audit_log` | — | `AuditStatus` | ตรวจ hash chain + MAC ของ `audit_log` ทั้งหมด (`{ entries, valid, firstInvalidId, unverifiableEntries }`) |
-| `pick_video_dir` | — | `string \| null` | เปิด native folder dialog |
+| `pick_video_dir` | — | `string \| null` | เปิด native folder dialog (ผูก parent window) |
 | `open_video_dir` | — | `()` | ตรวจ `validate_video_dir` + non-symlink ก่อนเปิดโฟลเดอร์ผ่าน `ShellExecuteW` |
 | `set_video_dir` | `{ path }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตรวจ `validate_video_dir` + write probe + atomic save |
 | `set_work_url` | `{ url }` | `RuntimeInfo` | ตรวจ `validate_work_url` (`https://` + `allowed_work_hosts`, ห้าม userinfo/IP/localhost) แล้วบันทึกใน `config.json` |
 | `set_camera_source` | `{ sourceType, cctvUrl }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; สลับ `usb`/`cctv` และตรวจ `validate_cctv_url` แล้วบันทึกใน `config.json` |
-| `sync_work_webview` | `{ url, x, y, width, height, visible, action? }` | `()` | สร้าง/ปรับตำแหน่ง/แสดง/ซ่อน child webview `work-site` ภายในหน้าต่างหลัก (unprivileged, allowlist-only, redirect ลิงก์ popup ภายใน `work-site` เอง, deny permissions) |
+| `set_recording_policy` | `{ retentionDays, maxRecordingMinutes, autoCleanupMinFreeGb? }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตั้งค่าอายุเก็บคลิป (`0–3650` วัน), เวลาอัดสูงสุด (`0–480` นาที) และเกณฑ์ลบคลิปเก่าสุดเมื่อพื้นที่ว่างต่ำกว่า (`0–500` GB, `0` = ปิด) แล้วบันทึกใน `config.json` |
+| `sync_work_webview` | `{ url, x, y, width, height, visible, action? }` | `()` | สร้าง/ปรับตำแหน่ง/แสดง/ซ่อน child webview `work-site` ภายในหน้าต่างหลัก (serialized lock, unprivileged, allowlist-only, redirect ลิงก์ popup ภายใน `work-site` เอง, deny permissions) |
 | `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด; เปิด `uninstall.exe` ผ่าน `ShellExecuteW` (รองรับ UAC), `msiexec /x {GUID}` (ตรวจ `Publisher`), หรือ `ms-settings:appsfeatures` |
 
 ## Tauri Events (Backend -> Frontend)
 
 - `recording-close-blocked` — ส่งเมื่อผู้ใช้พยายามปิดหน้าต่างหลักขณะกำลังอัดคลิป
-- `camera-disconnected` — ส่งเมื่อกล้อง USB หยุดส่งภาพ (`ReadSample` error/ENDOFSTREAM, ล้มเหลวต่อเนื่อง > 2 วินาที, หรือรูปแบบภาพเปลี่ยน) หรือสตรีม CCTV (`ffmpeg.exe`) ขาด พร้อมข้อความที่ผ่านการ redact credential แล้ว
+- `camera-disconnected` — ส่งเมื่อกล้อง USB หยุดส่งภาพ (`ReadSample` error/ENDOFSTREAM, ล้มเหลวต่อเนื่อง > 2 วินาที, หรือรูปแบบภาพเปลี่ยน), สตรีม CCTV (`ffmpeg.exe`) ขาด, หรือ capture thread panic พร้อมข้อความที่ผ่านการ redact credential แล้ว
 - `recording-auto-stopped` — ส่งเมื่อ backend จบคลิปเอง payload `{ reason, video, error }` โดย `reason` = `max_duration` / `disk_low` / `camera_disconnected` และ `video` เป็น `VideoItemDto` เมื่อบันทึกสำเร็จ
-- `recording-warning` — ส่งครั้งแรกที่ encoder ปฏิเสธเฟรม (`WriteSample` error) ระหว่างอัด
+- `recording-warning` — ส่งครั้งแรกที่ encoder ปฏิเสธเฟรม (`WriteSample` error) หรือฝัง overlay ไม่สำเร็จระหว่างอัด
+- `videos-imported` — ส่งจำนวนคลิปที่นำเข้าจาก background legacy/reconcile import เพื่อให้ UI รีเฟรชประวัติคลิปอัตโนมัติ
 
 ## โครงสร้าง `VideoItemDto`
 
@@ -63,10 +67,13 @@
 
 - ทุก endpoint ตรวจ `Host: 127.0.0.1:<port>` และ constant-time `token`
 - `GET /media/:token/preview.mjpeg` — MJPEG live camera stream (จำกัดสูงสุด 4 concurrent clients, `X-Content-Type-Options: nosniff`)
-- `GET` / `HEAD /media/:token/videos/*rel_path` — DB-backed video playback พร้อม `resolve_safe_video_path`, Range `206 Partial Content`, `X-Content-Type-Options: nosniff` (ไม่มี `Access-Control-Allow-Origin: *`)
+- `GET` / `HEAD /media/:token/videos/*rel_path` — DB-backed video playback พร้อม `resolve_safe_video_path`, Range `206 Partial Content` (clamp `end` ตาม RFC 9110), `X-Content-Type-Options: nosniff` (ไม่มี `Access-Control-Allow-Origin: *`)
 
 หมายเหตุ `VideoItemDto`: `created_at` คือเวลาเริ่มคลิป (UTC) และ `ended_at` คือเวลาจบคลิป — แถวที่บันทึกก่อน schema v2 (v1.0.10 ลงไป) เก็บเวลาจบไว้ใน `created_at` และ `ended_at` เป็นค่าว่าง
 
 ## `config.json` ที่เกี่ยวข้องกับการบันทึก
 
-- `maxRecordingMinutes` (ค่าเริ่มต้น `60`, สูงสุด `480`, `0` = ไม่จำกัด) — แก้ได้ใน `%APPDATA%\PackingCam\PackingCam\config\config.json` แล้วเปิดโปรแกรมใหม่
+- `retentionDays` (ค่าเริ่มต้น `30`, สูงสุด `3650`, `0` = ไม่ลบอัตโนมัติ)
+- `maxRecordingMinutes` (ค่าเริ่มต้น `60`, สูงสุด `480`, `0` = ไม่จำกัด)
+- `autoCleanupMinFreeGb` (ค่าเริ่มต้น `0` = ปิด, สูงสุด `500` GB — ลบคลิปเก่าสุดที่ไม่ได้ปักหมุดเมื่อพื้นที่ว่างต่ำกว่าเกณฑ์)
+- ปรับค่าทั้ง 3 รายการได้ทันทีในหน้า **ตั้งค่า → นโยบายการบันทึก** ผ่าน `set_recording_policy` (หรือแก้ใน `%APPDATA%\PackingCam\PackingCam\config\config.json` แล้วเปิดโปรแกรมใหม่)

@@ -9,8 +9,13 @@ use std::path::{Component, Path, PathBuf, Prefix};
 pub const MAX_RETENTION_DAYS: u32 = 3650;
 pub const DEFAULT_MAX_RECORDING_MINUTES: u32 = 60;
 pub const MAX_RECORDING_MINUTES_LIMIT: u32 = 480;
+pub const MAX_AUTO_CLEANUP_MIN_FREE_GB: u32 = 500;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_INSTALLER_DIR_BYTES: u64 = 4096;
+
+pub fn default_retention_days() -> u32 {
+    30
+}
 
 pub fn default_allowed_work_hosts() -> Vec<String> {
     vec!["cloudapp.eflowsys.com".to_string()]
@@ -27,8 +32,11 @@ pub fn default_max_recording_minutes() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
+    #[serde(default)]
     pub video_dir: PathBuf,
+    #[serde(default = "default_retention_days")]
     pub retention_days: u32,
+    #[serde(default)]
     pub db_file: PathBuf,
     #[serde(default)]
     pub work_url: String,
@@ -41,71 +49,132 @@ pub struct AppConfig {
     /// Auto-stop a clip after this many minutes (0 = no limit, max 480).
     #[serde(default = "default_max_recording_minutes")]
     pub max_recording_minutes: u32,
+    /// Opt-in: delete oldest unpinned clips when free disk space drops below this GB threshold (0 = disabled).
+    #[serde(default)]
+    pub auto_cleanup_min_free_gb: u32,
+}
+
+fn backup_bad_config(config_path: &Path) {
+    let bad_path = config_path.with_file_name("config.json.bad");
+    if let Err(err) = fs::copy(config_path, &bad_path) {
+        tracing::warn!("failed to back up broken config to {:?}: {err}", bad_path);
+    } else {
+        tracing::warn!("backed up broken config to {:?}", bad_path);
+    }
 }
 
 impl AppConfig {
     pub fn load() -> Self {
         let (config_dir, data_dir) = resolve_app_dirs();
+        Self::load_from_paths(&config_dir, &data_dir)
+    }
+
+    pub fn load_from_paths(config_dir: &Path, data_dir: &Path) -> Self {
         let config_path = config_dir.join("config.json");
         let defaults = Self {
             video_dir: data_dir.join("videos"),
-            retention_days: 30,
+            retention_days: default_retention_days(),
             db_file: data_dir.join("packing-cam.db"),
             work_url: String::new(),
             allowed_work_hosts: default_allowed_work_hosts(),
             camera_source: default_camera_source(),
             cctv_url: String::new(),
             max_recording_minutes: DEFAULT_MAX_RECORDING_MINUTES,
+            auto_cleanup_min_free_gb: 0,
         };
 
-        let can_read_config = fs::symlink_metadata(&config_path)
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() <= MAX_CONFIG_BYTES)
-            .unwrap_or(false);
-
-        if can_read_config {
-            if let Ok(raw) = fs::read_to_string(&config_path) {
-                if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&raw) {
-                    parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
-                    parsed.max_recording_minutes =
-                        parsed.max_recording_minutes.min(MAX_RECORDING_MINUTES_LIMIT);
-                    if parsed.video_dir.as_os_str().is_empty()
-                        || validate_video_dir(&parsed.video_dir).is_err()
-                    {
-                        parsed.video_dir = defaults.video_dir.clone();
+        match fs::symlink_metadata(&config_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+                    tracing::error!(
+                        "config.json at {:?} is invalid (symlink={}, file={}, len={}); using defaults",
+                        config_path,
+                        meta.file_type().is_symlink(),
+                        meta.is_file(),
+                        meta.len()
+                    );
+                    if meta.is_file() && !meta.file_type().is_symlink() {
+                        backup_bad_config(&config_path);
                     }
-                    if parsed.db_file.as_os_str().is_empty()
-                        || validate_db_file(&parsed.db_file).is_err()
-                    {
-                        parsed.db_file = defaults.db_file.clone();
-                    }
-                    parsed.allowed_work_hosts = sanitize_allowed_hosts(&parsed.allowed_work_hosts);
-                    if !parsed.work_url.trim().is_empty() {
-                        if let Ok(valid_url) =
-                            validate_work_url(&parsed.work_url, &parsed.allowed_work_hosts)
-                        {
-                            parsed.work_url = valid_url.to_string();
-                        } else {
-                            parsed.work_url = String::new();
-                        }
-                    } else {
-                        parsed.work_url = String::new();
-                    }
-                    parsed.camera_source =
-                        match parsed.camera_source.trim().to_ascii_lowercase().as_str() {
-                            "cctv" => "cctv".to_string(),
-                            _ => "usb".to_string(),
-                        };
-                    if !parsed.cctv_url.trim().is_empty() {
-                        if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
-                            parsed.cctv_url = valid_cctv.to_string();
-                        } else {
-                            parsed.cctv_url = String::new();
-                        }
-                    } else {
-                        parsed.cctv_url = String::new();
-                    }
-                    return parsed;
+                    return defaults;
                 }
+
+                match fs::read_to_string(&config_path) {
+                    Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                        Ok(mut parsed) => {
+                            parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
+                            parsed.max_recording_minutes =
+                                parsed.max_recording_minutes.min(MAX_RECORDING_MINUTES_LIMIT);
+                            parsed.auto_cleanup_min_free_gb =
+                                parsed.auto_cleanup_min_free_gb.min(MAX_AUTO_CLEANUP_MIN_FREE_GB);
+                            if parsed.video_dir.as_os_str().is_empty()
+                                || validate_video_dir(&parsed.video_dir).is_err()
+                            {
+                                if !parsed.video_dir.as_os_str().is_empty() {
+                                    tracing::warn!(
+                                        "config.json video_dir {:?} is invalid; falling back to default",
+                                        parsed.video_dir
+                                    );
+                                }
+                                parsed.video_dir = defaults.video_dir.clone();
+                            }
+                            if parsed.db_file.as_os_str().is_empty()
+                                || validate_db_file(&parsed.db_file).is_err()
+                            {
+                                if !parsed.db_file.as_os_str().is_empty() {
+                                    tracing::warn!(
+                                        "config.json db_file {:?} is invalid; falling back to default",
+                                        parsed.db_file
+                                    );
+                                }
+                                parsed.db_file = defaults.db_file.clone();
+                            }
+                            parsed.allowed_work_hosts =
+                                sanitize_allowed_hosts(&parsed.allowed_work_hosts);
+                            if !parsed.work_url.trim().is_empty() {
+                                if let Ok(valid_url) =
+                                    validate_work_url(&parsed.work_url, &parsed.allowed_work_hosts)
+                                {
+                                    parsed.work_url = valid_url.to_string();
+                                } else {
+                                    parsed.work_url = String::new();
+                                }
+                            } else {
+                                parsed.work_url = String::new();
+                            }
+                            parsed.camera_source =
+                                match parsed.camera_source.trim().to_ascii_lowercase().as_str() {
+                                    "cctv" => "cctv".to_string(),
+                                    _ => "usb".to_string(),
+                                };
+                            if !parsed.cctv_url.trim().is_empty() {
+                                if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
+                                    parsed.cctv_url = valid_cctv.to_string();
+                                } else {
+                                    parsed.cctv_url = String::new();
+                                }
+                            } else {
+                                parsed.cctv_url = String::new();
+                            }
+                            return parsed;
+                        }
+                        Err(err) => {
+                            tracing::error!("failed to parse config.json {:?}: {err}", config_path);
+                            backup_bad_config(&config_path);
+                            return defaults;
+                        }
+                    },
+                    Err(err) => {
+                        tracing::error!("failed to read config.json {:?}: {err}", config_path);
+                        backup_bad_config(&config_path);
+                        return defaults;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::error!("failed to stat config.json {:?}: {err}", config_path);
+                return defaults;
             }
         }
 
@@ -533,7 +602,11 @@ fn resolve_via_existing_ancestor(path: &Path) -> Option<String> {
 }
 
 fn is_blocked_normalized(rel_lower: &str, full_lower: &str) -> bool {
-    const BLOCKED_PREFIXES: &[&str] = &[
+    is_blocked_normalized_for_os(rel_lower, full_lower, cfg!(target_os = "windows"))
+}
+
+fn is_blocked_normalized_for_os(rel_lower: &str, full_lower: &str, is_windows: bool) -> bool {
+    const WINDOWS_PREFIXES: &[&str] = &[
         "/windows",
         "/program files",
         "/program files (x86)",
@@ -546,6 +619,8 @@ fn is_blocked_normalized(rel_lower: &str, full_lower: &str) -> bool {
         "/recovery",
         "/system volume information",
         "/$recycle.bin",
+    ];
+    const UNIX_PREFIXES: &[&str] = &[
         "/system",
         "/bin",
         "/sbin",
@@ -555,45 +630,54 @@ fn is_blocked_normalized(rel_lower: &str, full_lower: &str) -> bool {
         "/applications",
     ];
 
-    for prefix in BLOCKED_PREFIXES {
+    let prefixes = if is_windows {
+        WINDOWS_PREFIXES
+    } else {
+        UNIX_PREFIXES
+    };
+
+    for prefix in prefixes {
         if rel_lower == *prefix || rel_lower.starts_with(&format!("{prefix}/")) {
             return true;
         }
     }
 
-    if rel_lower == "/var"
-        || rel_lower == "/private/var"
-        || rel_lower == "/private/etc"
-        || rel_lower.starts_with("/private/etc/")
+    if !is_windows
+        && (rel_lower == "/var"
+            || rel_lower == "/private/var"
+            || rel_lower == "/private/etc"
+            || rel_lower.starts_with("/private/etc/"))
     {
         return true;
     }
 
-    for env_key in [
-        "WINDIR",
-        "SYSTEMROOT",
-        "PROGRAMFILES",
-        "PROGRAMFILES(X86)",
-        "PROGRAMDATA",
-    ] {
-        if let Some(val) = std::env::var_os(env_key) {
-            let val_str = val.to_string_lossy();
-            let (_, env_full) = normalize_for_system_check(&val_str);
-            if !env_full.is_empty()
-                && env_full != "/"
-                && (full_lower == env_full || full_lower.starts_with(&format!("{env_full}/")))
-            {
-                return true;
-            }
-            if let Ok(canon_env) = fs::canonicalize(Path::new(&*val_str)) {
-                let (_, canon_env_full) =
-                    normalize_for_system_check(&canon_env.to_string_lossy());
-                if !canon_env_full.is_empty()
-                    && canon_env_full != "/"
-                    && (full_lower == canon_env_full
-                        || full_lower.starts_with(&format!("{canon_env_full}/")))
+    if is_windows {
+        for env_key in [
+            "WINDIR",
+            "SYSTEMROOT",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "PROGRAMDATA",
+        ] {
+            if let Some(val) = std::env::var_os(env_key) {
+                let val_str = val.to_string_lossy();
+                let (_, env_full) = normalize_for_system_check(&val_str);
+                if !env_full.is_empty()
+                    && env_full != "/"
+                    && (full_lower == env_full || full_lower.starts_with(&format!("{env_full}/")))
                 {
                     return true;
+                }
+                if let Ok(canon_env) = fs::canonicalize(Path::new(&*val_str)) {
+                    let (_, canon_env_full) =
+                        normalize_for_system_check(&canon_env.to_string_lossy());
+                    if !canon_env_full.is_empty()
+                        && canon_env_full != "/"
+                        && (full_lower == canon_env_full
+                            || full_lower.starts_with(&format!("{canon_env_full}/")))
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -936,5 +1020,50 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_paths_defaults_missing_fields_and_backs_up_corrupt_json() {
+        let root = std::env::temp_dir().join(format!("packing-cam-cfg-load-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg_path = cfg_dir.join("config.json");
+        fs::write(&cfg_path, r#"{"workUrl":"https://cloudapp.eflowsys.com/app"}"#).unwrap();
+        let partial = AppConfig::load_from_paths(&cfg_dir, &data_dir);
+        assert_eq!(partial.retention_days, 30);
+        assert_eq!(partial.video_dir, data_dir.join("videos"));
+        assert_eq!(partial.db_file, data_dir.join("packing-cam.db"));
+        assert_eq!(partial.work_url, "https://cloudapp.eflowsys.com/app");
+        assert_eq!(partial.auto_cleanup_min_free_gb, 0);
+
+        fs::write(&cfg_path, "{broken json").unwrap();
+        let recovered = AppConfig::load_from_paths(&cfg_dir, &data_dir);
+        assert_eq!(recovered.retention_days, 30);
+        assert_eq!(recovered.video_dir, data_dir.join("videos"));
+        assert_eq!(
+            fs::read_to_string(cfg_dir.join("config.json.bad")).unwrap(),
+            "{broken json"
+        );
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{broken json");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn blocked_prefixes_are_os_specific() {
+        let (rel_apps, full_apps) = normalize_for_system_check("D:\\Applications\\PackingCam");
+        assert!(!is_blocked_normalized_for_os(&rel_apps, &full_apps, true));
+        assert!(is_blocked_normalized_for_os(&rel_apps, &full_apps, false));
+
+        let (rel_lib, full_lib) = normalize_for_system_check("E:\\Library\\clips");
+        assert!(!is_blocked_normalized_for_os(&rel_lib, &full_lib, true));
+        assert!(is_blocked_normalized_for_os(&rel_lib, &full_lib, false));
+
+        let (rel_win, full_win) = normalize_for_system_check("C:\\Windows\\System32");
+        assert!(is_blocked_normalized_for_os(&rel_win, &full_win, true));
     }
 }

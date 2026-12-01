@@ -1,10 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+use tauri::Emitter;
 use tokio::sync::watch;
+
+const CAMERA_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const STOP_RECORDING_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +40,56 @@ pub struct ActualCameraFormat {
     pub device_label: String,
     /// `true` when the saved USB camera was not found and another one was opened instead.
     pub device_fallback: bool,
+    /// `true` when the camera did not support the requested resolution/FPS and a fallback mode was used.
+    pub format_fallback: bool,
+    /// Monotonic generation ID of this camera session (prevents stale stop races).
+    pub camera_gen: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveRecordingInfo {
+    pub order: String,
+    pub started_at_ms: i64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub device_label: String,
+}
+
+/// Picks the closest native `(width, height, fps)` mode for a USB camera.
+/// Returns `Some((w, h, fps, format_fallback))` or `None` when `modes` is empty.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn select_best_usb_mode(
+    modes: &[(u32, u32, u32)],
+    req_w: u32,
+    req_h: u32,
+    req_fps: u32,
+) -> Option<(u32, u32, u32, bool)> {
+    if modes.is_empty() {
+        return None;
+    }
+    if req_w > 0 && req_h > 0 && req_fps > 0 && modes.contains(&(req_w, req_h, req_fps)) {
+        return Some((req_w, req_h, req_fps, false));
+    }
+    let target_w = if req_w > 0 { req_w } else { 1280 };
+    let target_h = if req_h > 0 { req_h } else { 720 };
+    let target_fps = if req_fps > 0 { req_fps } else { 30 };
+    let target_area = i64::from(target_w) * i64::from(target_h);
+
+    let best = modes
+        .iter()
+        .copied()
+        .min_by_key(|&(w, h, fps)| {
+            let exact_res = u8::from(!(w == target_w && h == target_h));
+            let area_diff = (i64::from(w) * i64::from(h) - target_area).abs();
+            let fps_above = u8::from(fps > target_fps);
+            let fps_diff = (i64::from(fps) - i64::from(target_fps)).abs();
+            (exact_res, area_diff, fps_above, fps_diff)
+        })?;
+
+    let fallback = best.0 != target_w || best.1 != target_h || best.2 != target_fps;
+    Some((best.0, best.1, best.2, fallback))
 }
 
 #[derive(Debug, Clone)]
@@ -104,9 +159,11 @@ enum EngineCommand {
     },
     StartCamera {
         config: CameraConfig,
+        gen: u64,
         reply: Sender<Result<ActualCameraFormat, String>>,
     },
     StopCamera {
+        expected_gen: Option<u64>,
         reply: Sender<Result<(), String>>,
     },
     StartRecording {
@@ -126,6 +183,9 @@ pub struct CameraEngine {
     tx: Mutex<Sender<EngineCommand>>,
     preview_rx: watch::Receiver<Vec<u8>>,
     recording_flag: Arc<AtomicBool>,
+    active_recording: Arc<Mutex<Option<ActiveRecordingInfo>>>,
+    camera_gen: Arc<AtomicU64>,
+    main_hwnd: Arc<AtomicIsize>,
     app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
 }
 
@@ -139,15 +199,61 @@ impl CameraEngine {
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
         let (preview_tx, preview_rx) = watch::channel::<Vec<u8>>(Vec::new());
+        let preview_tx = Arc::new(preview_tx);
+        let loop_preview_tx = Arc::clone(&preview_tx);
         let recording_flag = Arc::new(AtomicBool::new(false));
         let loop_flag = Arc::clone(&recording_flag);
+        let active_recording = Arc::new(Mutex::new(None));
+        let loop_active = Arc::clone(&active_recording);
+        let camera_gen = Arc::new(AtomicU64::new(0));
+        let loop_gen = Arc::clone(&camera_gen);
+        let main_hwnd = Arc::new(AtomicIsize::new(0));
+        let loop_hwnd = Arc::clone(&main_hwnd);
         let app_handle = Arc::new(Mutex::new(None));
         let loop_app = Arc::clone(&app_handle);
 
         thread::Builder::new()
             .name("packing-cam-capture".to_string())
             .spawn(move || {
-                platform::run_capture_loop(cmd_rx, preview_tx, loop_flag, loop_app);
+                let panic_flag = Arc::clone(&loop_flag);
+                let panic_active = Arc::clone(&loop_active);
+                let panic_preview = Arc::clone(&preview_tx);
+                let panic_app = Arc::clone(&loop_app);
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    platform::run_capture_loop(
+                        cmd_rx,
+                        loop_preview_tx,
+                        loop_flag,
+                        loop_active,
+                        loop_gen,
+                        loop_hwnd,
+                        loop_app,
+                    );
+                }));
+                if let Err(payload) = res {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic".to_string()
+                    };
+                    tracing::error!("capture thread panicked: {msg}");
+                    panic_flag.store(false, Ordering::Release);
+                    if let Ok(mut guard) = panic_active.lock() {
+                        *guard = None;
+                    }
+                    let _ = panic_preview.send(Vec::new());
+                    if let Ok(guard) = panic_app.lock() {
+                        if let Some(ref handle) = *guard {
+                            let _ = handle.emit(
+                                "camera-disconnected",
+                                "ระบบประมวลผลกล้องหยุดทำงานกะทันหัน กรุณากด เชื่อมต่อกล้องใหม่ หรือรีสตาร์ทโปรแกรม"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
             })
             .expect("failed to spawn camera capture thread");
 
@@ -155,6 +261,9 @@ impl CameraEngine {
             tx: Mutex::new(cmd_tx),
             preview_rx,
             recording_flag,
+            active_recording,
+            camera_gen,
+            main_hwnd,
             app_handle,
         }
     }
@@ -163,6 +272,17 @@ impl CameraEngine {
         if let Ok(mut guard) = self.app_handle.lock() {
             *guard = Some(handle);
         }
+    }
+
+    pub fn attach_main_hwnd(&self, hwnd: isize) {
+        self.main_hwnd.store(hwnd, Ordering::Release);
+    }
+
+    pub fn active_recording(&self) -> Option<ActiveRecordingInfo> {
+        self.active_recording
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Stops the capture thread. If a clip was being recorded it is finalized first and
@@ -192,27 +312,32 @@ impl CameraEngine {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::ListCameras { reply: reply_tx })?;
         reply_rx
-            .recv()
-            .map_err(|_| "ไม่สามารถรับรายชื่อกล้องได้".to_string())?
+            .recv_timeout(CAMERA_CMD_TIMEOUT)
+            .map_err(|_| "ไม่สามารถรับรายชื่อกล้องได้ (หมดเวลา)".to_string())?
     }
 
     pub fn start_camera(&self, config: CameraConfig) -> Result<ActualCameraFormat, String> {
+        let gen = self.camera_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::StartCamera {
             config,
+            gen,
             reply: reply_tx,
         })?;
         reply_rx
-            .recv()
-            .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้".to_string())?
+            .recv_timeout(CAMERA_CMD_TIMEOUT)
+            .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้ (หมดเวลา)".to_string())?
     }
 
-    pub fn stop_camera(&self) -> Result<(), String> {
+    pub fn stop_camera(&self, expected_gen: Option<u64>) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.send(EngineCommand::StopCamera { reply: reply_tx })?;
+        self.send(EngineCommand::StopCamera {
+            expected_gen,
+            reply: reply_tx,
+        })?;
         reply_rx
-            .recv()
-            .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้".to_string())?
+            .recv_timeout(CAMERA_CMD_TIMEOUT)
+            .map_err(|_| "ไม่สามารถรับการตอบกลับจากกล้องได้ (หมดเวลา)".to_string())?
     }
 
     pub fn start_recording(&self, meta: RecordingMeta) -> Result<(), String> {
@@ -222,16 +347,20 @@ impl CameraEngine {
             reply: reply_tx,
         })?;
         reply_rx
-            .recv()
-            .map_err(|_| "ไม่สามารถรับการตอบกลับจากการอัดวิดีโอได้".to_string())?
+            .recv_timeout(CAMERA_CMD_TIMEOUT)
+            .map_err(|_| "ไม่สามารถรับการตอบกลับจากการอัดวิดีโอได้ (หมดเวลา)".to_string())?
     }
 
     pub fn stop_recording(&self) -> Result<CompletedRecording, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::StopRecording { reply: reply_tx })?;
-        reply_rx
-            .recv()
-            .map_err(|_| "ไม่สามารถจบคลิปได้".to_string())?
+        reply_rx.recv_timeout(STOP_RECORDING_TIMEOUT).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => {
+                "กล้องหรือตัวเข้ารหัสไม่ตอบสนองระหว่างจบคลิป (หมดเวลา 60 วินาที) — กรุณาปิดและเปิดโปรแกรมใหม่ ไฟล์ที่บันทึกได้จะถูกกู้คืนอัตโนมัติ"
+                    .to_string()
+            }
+            mpsc::RecvTimeoutError::Disconnected => "ไม่สามารถจบคลิปได้".to_string(),
+        })?
     }
 
     fn send(&self, cmd: EngineCommand) -> Result<(), String> {
@@ -262,9 +391,8 @@ mod platform {
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
-    use tauri::Emitter;
     use windows::core::{GUID, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, RPC_E_CHANGED_MODE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -277,15 +405,16 @@ mod platform {
         MFEnumDeviceSources, MFShutdown, MFStartup, MFVideoFormat_H264, MFVideoFormat_RGB32,
         MFVideoInterlace_Progressive, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MPEG4SINK_MOOV_BEFORE_MDAT,
-        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFMediaType_Video, MFSTARTUP_FULL, MF_VERSION,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_AVG_BITRATE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MFMediaType_Video, MFSTARTUP_FULL, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
     };
+    use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -476,7 +605,7 @@ mod platform {
     struct ActiveCamera {
         source: ActiveSource,
         format: ActualCameraFormat,
-        explicit_top_down_stride: bool,
+        input_stride: i32,
     }
 
     struct ActiveRecording {
@@ -513,6 +642,32 @@ mod platform {
         if let Some(handle) = app_handle_clone(app_handle) {
             let _ = handle.emit(event, payload);
         }
+    }
+
+    fn set_shutdown_block(
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        main_hwnd: &Arc<AtomicIsize>,
+        reason: Option<&str>,
+    ) {
+        let hwnd_val = main_hwnd.load(Ordering::Acquire);
+        if hwnd_val == 0 {
+            return;
+        }
+        let Some(handle) = app_handle_clone(app_handle) else {
+            return;
+        };
+        let reason_owned = reason.map(|s| s.to_string());
+        let _ = handle.run_on_main_thread(move || {
+            let hwnd = HWND(hwnd_val as *mut c_void);
+            unsafe {
+                if let Some(text) = reason_owned {
+                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    let _ = ShutdownBlockReasonCreate(hwnd, PCWSTR(wide.as_ptr()));
+                } else {
+                    let _ = ShutdownBlockReasonDestroy(hwnd);
+                }
+            }
+        });
     }
 
     fn read_attr_string(attrs: &IMFAttributes, key: &GUID) -> Option<String> {
@@ -766,8 +921,10 @@ mod platform {
                     fps,
                     device_label: "CCTV".to_string(),
                     device_fallback: false,
+                    format_fallback: false,
+                    camera_gen: 0,
                 },
-                explicit_top_down_stride: true,
+                input_stride: width.saturating_mul(4) as i32,
             }),
             Err(_) => {
                 let err_detail = cctv
@@ -788,6 +945,62 @@ mod platform {
                 }
             }
         }
+    }
+
+    unsafe fn enumerate_usb_native_modes(reader: &IMFSourceReader) -> Vec<(u32, u32, u32)> {
+        let mut modes = Vec::new();
+        for idx in 0..128u32 {
+            let Ok(mt) = reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, idx)
+            else {
+                break;
+            };
+            let Ok(frame_size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) else {
+                continue;
+            };
+            let w = (frame_size >> 32) as u32;
+            let h = (frame_size & 0xFFFF_FFFF) as u32;
+            if !(160..=4096).contains(&w) || !(120..=2160).contains(&h) {
+                continue;
+            }
+            let fps = mt
+                .GetUINT64(&MF_MT_FRAME_RATE)
+                .ok()
+                .map(|fr| {
+                    let num = (fr >> 32) as u32;
+                    let den = ((fr & 0xFFFF_FFFF) as u32).max(1);
+                    (num / den).max(1)
+                })
+                .unwrap_or(30);
+            let tuple = (w, h, fps);
+            if !modes.contains(&tuple) {
+                modes.push(tuple);
+            }
+        }
+        modes
+    }
+
+    unsafe fn try_set_usb_rgb32(
+        reader: &IMFSourceReader,
+        target: Option<(u32, u32, u32)>,
+    ) -> Result<(), windows::core::Error> {
+        let requested_type = MFCreateMediaType()?;
+        requested_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        requested_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        if let Some((w, h, fps)) = target {
+            if w > 0 && h > 0 {
+                let packed = ((w as u64) << 32) | (h as u64);
+                let _ = requested_type.SetUINT64(&MF_MT_FRAME_SIZE, packed);
+            }
+            if fps > 0 {
+                let packed_fps = ((fps as u64) << 32) | 1u64;
+                let _ = requested_type.SetUINT64(&MF_MT_FRAME_RATE, packed_fps);
+            }
+        }
+        reader.SetCurrentMediaType(
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+            None,
+            &requested_type,
+        )
     }
 
     fn open_usb_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
@@ -841,29 +1054,35 @@ mod platform {
             let reader = MFCreateSourceReaderFromMediaSource(&source, Some(&reader_attrs))
                 .map_err(|e| format!("สร้าง SourceReader ไม่สำเร็จ: {e}"))?;
 
-            let requested_type = MFCreateMediaType().map_err(|e| e.to_string())?;
-            requested_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| e.to_string())?;
-            requested_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-                .map_err(|e| e.to_string())?;
-            if config.width > 0 && config.height > 0 {
-                let packed = ((config.width as u64) << 32) | (config.height as u64);
-                let _ = requested_type.SetUINT64(&MF_MT_FRAME_SIZE, packed);
-            }
-            if config.fps > 0 {
-                let packed_fps = ((config.fps as u64) << 32) | 1u64;
-                let _ = requested_type.SetUINT64(&MF_MT_FRAME_RATE, packed_fps);
-            }
+            let native_modes = enumerate_usb_native_modes(&reader);
+            let best_mode =
+                select_best_usb_mode(&native_modes, config.width, config.height, config.fps);
+            let mut format_fallback = best_mode.map(|(_, _, _, fb)| fb).unwrap_or(false);
+            let primary_target = best_mode
+                .map(|(w, h, fps, _)| (w, h, fps))
+                .or_else(|| {
+                    (config.width > 0 && config.height > 0)
+                        .then_some((config.width, config.height, config.fps))
+                });
 
-            reader
-                .SetCurrentMediaType(
-                    MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
-                    None,
-                    &requested_type,
-                )
-                .map_err(|e| format!("ตั้งค่ารูปแบบวิดีโอกล้องไม่สำเร็จ: {e}"))?;
+            if let Err(primary_err) = try_set_usb_rgb32(&reader, primary_target) {
+                if try_set_usb_rgb32(&reader, None).is_err() {
+                    let supported_hint = if native_modes.is_empty() {
+                        String::new()
+                    } else {
+                        let sample: Vec<String> = native_modes
+                            .iter()
+                            .take(4)
+                            .map(|(w, h, fps)| format!("{w}x{h}@{fps}fps"))
+                            .collect();
+                        format!(" (โหมดที่กล้องรองรับ เช่น {})", sample.join(", "))
+                    };
+                    return Err(format!(
+                        "ตั้งค่ารูปแบบวิดีโอกล้องไม่สำเร็จ: {primary_err}{supported_hint}"
+                    ));
+                }
+                format_fallback = true;
+            }
 
             let actual = reader
                 .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
@@ -871,19 +1090,14 @@ mod platform {
 
             let frame_size = actual
                 .GetUINT64(&MF_MT_FRAME_SIZE)
-                .unwrap_or((((config.width.max(1280)) as u64) << 32) | (config.height.max(720)) as u64);
-            let raw_width = (frame_size >> 32) as u32;
-            let raw_height = (frame_size & 0xFFFF_FFFF) as u32;
-            let width = if (160..=4096).contains(&raw_width) {
-                raw_width
-            } else {
-                1280
-            };
-            let height = if (120..=2160).contains(&raw_height) {
-                raw_height
-            } else {
-                720
-            };
+                .map_err(|e| format!("อ่านขนาดภาพจากกล้องไม่สำเร็จ: {e}"))?;
+            let width = (frame_size >> 32) as u32;
+            let height = (frame_size & 0xFFFF_FFFF) as u32;
+            if !(160..=4096).contains(&width) || !(120..=2160).contains(&height) {
+                return Err(format!(
+                    "กล้องส่งขนาดภาพไม่อยู่ในช่วงที่รองรับ ({width}×{height})"
+                ));
+            }
 
             let frame_rate = actual
                 .GetUINT64(&MF_MT_FRAME_RATE)
@@ -891,6 +1105,13 @@ mod platform {
             let num = (frame_rate >> 32) as u32;
             let den = ((frame_rate & 0xFFFF_FFFF) as u32).max(1);
             let fps = (num / den).max(1);
+
+            if config.width > 0
+                && config.height > 0
+                && (width != config.width || height != config.height || (config.fps > 0 && fps != config.fps))
+            {
+                format_fallback = true;
+            }
 
             let stride = actual
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
@@ -905,8 +1126,10 @@ mod platform {
                     fps,
                     device_label,
                     device_fallback,
+                    format_fallback,
+                    camera_gen: 0,
                 },
-                explicit_top_down_stride: false,
+                input_stride: stride,
             })
         }
     }
@@ -939,7 +1162,7 @@ mod platform {
     fn begin_sink_writer(
         meta: RecordingMeta,
         format: &ActualCameraFormat,
-        explicit_top_down_stride: bool,
+        input_stride: i32,
     ) -> Result<ActiveRecording, String> {
         if meta.final_path.exists() {
             return Err("พบไฟล์ชื่อซ้ำในปลายทาง กรุณาสแกนใหม่อีกครั้ง".to_string());
@@ -969,10 +1192,11 @@ mod platform {
 
         unsafe {
             let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 2).map_err(|e| e.to_string())?;
+            MFCreateAttributes(&mut attrs, 1).map_err(|e| e.to_string())?;
             let attrs = attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
             let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-            let _ = attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
+            // Playback uses local HTTP Range requests, so placing `moov` before `mdat`
+            // is unnecessary and would force MF to rewrite the whole file on Finalize.
 
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, Some(&attrs))
                 .map_err(|e| format!("สร้างไฟล์ MP4 ไม่สำเร็จ: {e}"))?;
@@ -1030,11 +1254,9 @@ mod platform {
             in_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| e.to_string())?;
-            if explicit_top_down_stride {
-                in_type
-                    .SetUINT32(&MF_MT_DEFAULT_STRIDE, format.width.saturating_mul(4))
-                    .map_err(|e| e.to_string())?;
-            }
+            in_type
+                .SetUINT32(&MF_MT_DEFAULT_STRIDE, input_stride as u32)
+                .map_err(|e| e.to_string())?;
 
             writer
                 .SetInputMediaType(stream_index, &in_type, None)
@@ -1380,6 +1602,8 @@ mod platform {
     fn auto_stop_recording(
         recording: &mut Option<ActiveRecording>,
         recording_flag: &AtomicBool,
+        active_recording: &Arc<Mutex<Option<ActiveRecordingInfo>>>,
+        main_hwnd: &Arc<AtomicIsize>,
         app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
         reason: &'static str,
     ) {
@@ -1387,7 +1611,11 @@ mod platform {
             return;
         };
         recording_flag.store(false, Ordering::Release);
+        if let Ok(mut guard) = active_recording.lock() {
+            *guard = None;
+        }
         let result = finish_sink_writer(rec);
+        set_shutdown_block(app_handle, main_hwnd, None);
         match app_handle_clone(app_handle) {
             Some(handle) => crate::commands::handle_auto_stopped(&handle, reason, result),
             None => tracing::warn!(
@@ -1397,26 +1625,38 @@ mod platform {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_command(
         cmd: EngineCommand,
         camera: &mut Option<ActiveCamera>,
         recording: &mut Option<ActiveRecording>,
         recording_flag: &AtomicBool,
+        active_recording: &Arc<Mutex<Option<ActiveRecordingInfo>>>,
+        camera_gen: &AtomicU64,
+        main_hwnd: &Arc<AtomicIsize>,
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        preview_tx: &watch::Sender<Vec<u8>>,
     ) -> LoopControl {
         match cmd {
             EngineCommand::ListCameras { reply } => {
                 let _ = reply.send(list_cameras_on_thread());
             }
-            EngineCommand::StartCamera { config, reply } => {
+            EngineCommand::StartCamera { config, gen, reply } => {
                 if recording.is_some() {
                     let _ = reply.send(Err(
                         "กรุณาจบคลิปก่อนเปลี่ยนกล้องหรือความละเอียด".to_string(),
                     ));
                     return LoopControl::Continue;
                 }
+                if gen < camera_gen.load(Ordering::Acquire) {
+                    let _ = reply.send(Err("คำสั่งเปิดกล้องถูกยกเลิกโดยคำสั่งใหม่กว่า".to_string()));
+                    return LoopControl::Continue;
+                }
                 *camera = None;
+                let _ = preview_tx.send(Vec::new());
                 match open_camera(&config) {
-                    Ok(cam) => {
+                    Ok(mut cam) => {
+                        cam.format.camera_gen = gen;
                         let fmt = cam.format.clone();
                         *camera = Some(cam);
                         let _ = reply.send(Ok(fmt));
@@ -1426,12 +1666,22 @@ mod platform {
                     }
                 }
             }
-            EngineCommand::StopCamera { reply } => {
+            EngineCommand::StopCamera {
+                expected_gen,
+                reply,
+            } => {
                 if recording.is_some() {
                     let _ = reply.send(Err("กรุณาจบคลิปก่อนปิดกล้อง".to_string()));
                     return LoopControl::Continue;
                 }
+                if let Some(exp) = expected_gen {
+                    if exp != camera_gen.load(Ordering::Acquire) {
+                        let _ = reply.send(Ok(()));
+                        return LoopControl::Continue;
+                    }
+                }
                 *camera = None;
+                let _ = preview_tx.send(Vec::new());
                 let _ = reply.send(Ok(()));
             }
             EngineCommand::StartRecording { meta, reply } => {
@@ -1443,10 +1693,26 @@ mod platform {
                     let _ = reply.send(Err("กล้องยังไม่พร้อม".to_string()));
                     return LoopControl::Continue;
                 };
-                match begin_sink_writer(meta, &cam.format, cam.explicit_top_down_stride) {
+                match begin_sink_writer(meta, &cam.format, cam.input_stride) {
                     Ok(rec) => {
+                        let info = ActiveRecordingInfo {
+                            order: rec.meta.order.clone(),
+                            started_at_ms: rec.started_wall.timestamp_millis(),
+                            width: rec.format.width,
+                            height: rec.format.height,
+                            fps: rec.format.fps,
+                            device_label: rec.format.device_label.clone(),
+                        };
                         *recording = Some(rec);
                         recording_flag.store(true, Ordering::Release);
+                        if let Ok(mut guard) = active_recording.lock() {
+                            *guard = Some(info);
+                        }
+                        set_shutdown_block(
+                            app_handle,
+                            main_hwnd,
+                            Some("กำลังบันทึกวิดีโอการแพ็กสินค้า"),
+                        );
                         let _ = reply.send(Ok(()));
                     }
                     Err(err) => {
@@ -1460,12 +1726,22 @@ mod platform {
                     return LoopControl::Continue;
                 };
                 recording_flag.store(false, Ordering::Release);
-                let _ = reply.send(finish_sink_writer(rec));
+                if let Ok(mut guard) = active_recording.lock() {
+                    *guard = None;
+                }
+                let res = finish_sink_writer(rec);
+                set_shutdown_block(app_handle, main_hwnd, None);
+                let _ = reply.send(res);
             }
             EngineCommand::Shutdown { reply } => {
                 let completed = recording.take().map(finish_sink_writer);
                 recording_flag.store(false, Ordering::Release);
+                if let Ok(mut guard) = active_recording.lock() {
+                    *guard = None;
+                }
+                set_shutdown_block(app_handle, main_hwnd, None);
                 *camera = None;
+                let _ = preview_tx.send(Vec::new());
                 let _ = reply.send(completed);
                 return LoopControl::Exit;
             }
@@ -1475,8 +1751,11 @@ mod platform {
 
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
-        preview_tx: watch::Sender<Vec<u8>>,
+        preview_tx: Arc<watch::Sender<Vec<u8>>>,
         recording_flag: Arc<AtomicBool>,
+        active_recording: Arc<Mutex<Option<ActiveRecordingInfo>>>,
+        camera_gen: Arc<AtomicU64>,
+        main_hwnd: Arc<AtomicIsize>,
         app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     ) {
         let _guard = match ComGuard::init() {
@@ -1494,8 +1773,17 @@ mod platform {
 
         'outer: loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
-                if handle_command(cmd, &mut camera, &mut recording, &recording_flag)
-                    == LoopControl::Exit
+                if handle_command(
+                    cmd,
+                    &mut camera,
+                    &mut recording,
+                    &recording_flag,
+                    &active_recording,
+                    &camera_gen,
+                    &main_hwnd,
+                    &app_handle,
+                    &preview_tx,
+                ) == LoopControl::Exit
                 {
                     break 'outer;
                 }
@@ -1504,8 +1792,17 @@ mod platform {
             if camera.is_none() {
                 match cmd_rx.recv() {
                     Ok(cmd) => {
-                        if handle_command(cmd, &mut camera, &mut recording, &recording_flag)
-                            == LoopControl::Exit
+                        if handle_command(
+                            cmd,
+                            &mut camera,
+                            &mut recording,
+                            &recording_flag,
+                            &active_recording,
+                            &camera_gen,
+                            &main_hwnd,
+                            &app_handle,
+                            &preview_tx,
+                        ) == LoopControl::Exit
                         {
                             break 'outer;
                         }
@@ -1691,6 +1988,7 @@ mod platform {
 
             if let Some(msg) = disconnected_msg {
                 camera = None;
+                let _ = preview_tx.send(Vec::new());
                 usb_failing_since = None;
                 emit_event(&app_handle, "camera-disconnected", msg);
                 // Keep what was captured so far instead of leaving an open clip with no
@@ -1698,6 +1996,8 @@ mod platform {
                 auto_stop_recording(
                     &mut recording,
                     &recording_flag,
+                    &active_recording,
+                    &main_hwnd,
                     &app_handle,
                     "camera_disconnected",
                 );
@@ -1705,7 +2005,14 @@ mod platform {
             }
 
             if let Some(reason) = recording.as_mut().and_then(recording_limit_reason) {
-                auto_stop_recording(&mut recording, &recording_flag, &app_handle, reason);
+                auto_stop_recording(
+                    &mut recording,
+                    &recording_flag,
+                    &active_recording,
+                    &main_hwnd,
+                    &app_handle,
+                    reason,
+                );
             }
         }
 
@@ -1717,6 +2024,10 @@ mod platform {
             }
         }
         recording_flag.store(false, Ordering::Release);
+        if let Ok(mut guard) = active_recording.lock() {
+            *guard = None;
+        }
+        set_shutdown_block(&app_handle, &main_hwnd, None);
     }
 }
 
@@ -1726,8 +2037,11 @@ mod platform {
 
     pub fn run_capture_loop(
         cmd_rx: Receiver<EngineCommand>,
-        _preview_tx: watch::Sender<Vec<u8>>,
+        _preview_tx: Arc<watch::Sender<Vec<u8>>>,
         _recording_flag: Arc<AtomicBool>,
+        _active_recording: Arc<Mutex<Option<ActiveRecordingInfo>>>,
+        _camera_gen: Arc<AtomicU64>,
+        _main_hwnd: Arc<AtomicIsize>,
         _app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     ) {
         while let Ok(cmd) = cmd_rx.recv() {
@@ -1742,7 +2056,7 @@ mod platform {
                         "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
                     ));
                 }
-                EngineCommand::StopCamera { reply } => {
+                EngineCommand::StopCamera { reply, .. } => {
                     let _ = reply.send(Ok(()));
                 }
                 EngineCommand::StartRecording { reply, .. } => {
@@ -1778,5 +2092,23 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn select_best_usb_mode_picks_exact_then_closest_fallback() {
+        let modes = vec![(640, 480, 30), (1280, 720, 30), (1920, 1080, 30)];
+        assert_eq!(
+            select_best_usb_mode(&modes, 1920, 1080, 30),
+            Some((1920, 1080, 30, false))
+        );
+        assert_eq!(
+            select_best_usb_mode(&modes, 1920, 1080, 60),
+            Some((1920, 1080, 30, true))
+        );
+        assert_eq!(
+            select_best_usb_mode(&modes, 3840, 2160, 30),
+            Some((1920, 1080, 30, true))
+        );
+        assert_eq!(select_best_usb_mode(&[], 1920, 1080, 30), None);
     }
 }

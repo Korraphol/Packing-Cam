@@ -2,8 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { syncWorkWebview } from '../lib/api.js'
 import { isTauriRuntime } from '../lib/tauri.js'
 import { isAllowedWorkHost, normalizeUrl } from '../lib/workUrl.js'
+import Icon from './Icon.jsx'
+import InfoBar from './InfoBar.jsx'
 
-export default function BrowserPanel({ url = '', allowedHosts = [], hidden = false }) {
+// The work site is a separate native (unprivileged) webview that Rust lays over the
+// `.browser-frame` element; this component only reports where that element is.
+export default function BrowserPanel({
+  url = '',
+  allowedHosts = [],
+  hidden = false,
+  onOpenSettings = null,
+}) {
   const frameRef = useRef(null)
   const rafRef = useRef(0)
   const [windowError, setWindowError] = useState('')
@@ -98,47 +107,85 @@ export default function BrowserPanel({ url = '', allowedHosts = [], hidden = fal
     }
   }, [syncBounds])
 
+  // Hide the native webview if this panel ever unmounts, otherwise it would keep
+  // floating over whatever view replaces it.
+  useEffect(
+    () => () => {
+      if (!isTauriRuntime()) return
+      void syncWorkWebview({
+        url: '',
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        visible: false,
+        action: null,
+      }).catch(() => {})
+    },
+    [],
+  )
+
+  const configured = Boolean(frameUrl && hostAllowed)
+
   return (
-    <section className="card browser-panel">
-      <div className="browser-bar">
+    <section className="browser-panel">
+      <div className="pane-toolbar browser-bar">
+        <Icon name="globe" size={16} className="browser-bar-icon" />
         <div className="browser-url" title={frameUrl || 'ยังไม่ได้ตั้งค่าลิงก์เว็บงาน'}>
-          {frameUrl || 'ยังไม่ได้ตั้งค่าลิงก์เว็บงาน — เปิดแท็บ "ตั้งค่า" ด้านขวาเพื่อใส่ URL'}
+          {frameUrl || 'ยังไม่ได้ตั้งค่าลิงก์เว็บงาน'}
         </div>
-        {frameUrl && hostAllowed && (
-          <div className="browser-actions">
+        {configured && (
+          <div className="toolbar-group">
             <button
               type="button"
-              className="secondary small"
+              className="btn btn-subtle btn-sm"
+              title="โหลดหน้าเว็บงานใหม่"
               onClick={() => void syncBounds('reload')}
             >
+              <Icon name="refresh" size={15} />
               รีโหลด
             </button>
             <button
               type="button"
-              className="secondary small"
+              className="btn btn-subtle btn-sm"
+              title="กลับไปหน้าแรกของเว็บงาน"
               onClick={() => void syncBounds('home')}
             >
+              <Icon name="home" size={15} />
               หน้าแรก
             </button>
           </div>
         )}
       </div>
 
-      {windowError && <p className="result result-error">{windowError}</p>}
+      {windowError && (
+        <div className="browser-error">
+          <InfoBar tone="error" onDismiss={() => setWindowError('')}>
+            {windowError}
+          </InfoBar>
+        </div>
+      )}
 
       <div ref={frameRef} className="browser-frame">
-        {(!frameUrl || !hostAllowed) && (
-          <div className="browser-empty">
-            <p className="browser-empty-title">พื้นที่เว็บงานภายในโปรแกรม (HTTPS-only)</p>
+        {!configured && (
+          <div className="empty-state">
+            <div className="empty-state-icon">
+              <Icon name="globe" size={28} strokeWidth={1.4} />
+            </div>
+            <p className="empty-state-title">พื้นที่เว็บงานภายในโปรแกรม</p>
             {frameUrl ? (
-              <p className="result result-error">
-                URL ปัจจุบันไม่อยู่ใน allowlist ({allowedHosts.join(', ')})
+              <p className="empty-state-text text-danger">
+                URL ปัจจุบันไม่อยู่ในรายการโดเมนที่อนุญาต ({allowedHosts.join(', ')})
               </p>
             ) : (
-              <p className="muted">
-                ไปที่แท็บ <strong>ตั้งค่า</strong> → <strong>ลิงก์เว็บงาน</strong> เพื่อบันทึก URL
-                ที่ใช้งานประจำ (ต้องเป็น https:// ตาม allowlist)
+              <p className="empty-state-text">
+                บันทึก URL ของระบบงานที่ใช้ประจำ (https:// ตาม allowlist) เพื่อเปิดใช้งานควบคู่กับกล้อง
               </p>
+            )}
+            {onOpenSettings && (
+              <button type="button" className="btn btn-accent" onClick={onOpenSettings}>
+                ตั้งค่าลิงก์เว็บงาน
+              </button>
             )}
           </div>
         )}

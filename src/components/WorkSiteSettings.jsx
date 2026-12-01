@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import { isAllowedWorkHost, normalizeUrl } from '../lib/workUrl.js'
+import { FormMessage, SettingRow } from './SettingsLayout.jsx'
 
 export default function WorkSiteSettings({ url, allowedHosts = [], onSave }) {
   const [input, setInput] = useState(url || '')
-  const [message, setMessage] = useState('')
-  const [isError, setIsError] = useState(false)
+  const [message, setMessage] = useState(null)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -20,13 +20,17 @@ export default function WorkSiteSettings({ url, allowedHosts = [], onSave }) {
     }
     const normalized = normalizeUrl(raw)
     if (!normalized) {
-      setIsError(true)
-      setMessage('URL ไม่ถูกต้อง (ต้องเป็น https:// และห้ามใช้ userinfo หรือ IP/localhost)')
+      setMessage({
+        tone: 'error',
+        text: 'URL ไม่ถูกต้อง (ต้องเป็น https:// และห้ามใช้ userinfo หรือ IP/localhost)',
+      })
       return
     }
     if (allowedHosts.length && !isAllowedWorkHost(normalized, allowedHosts)) {
-      setIsError(true)
-      setMessage(`โดเมนไม่อยู่ในรายการที่อนุญาต (${allowedHosts.join(', ')})`)
+      setMessage({
+        tone: 'error',
+        text: `โดเมนไม่อยู่ในรายการที่อนุญาต (${allowedHosts.join(', ')})`,
+      })
       return
     }
     await handlePersist(normalized)
@@ -34,68 +38,59 @@ export default function WorkSiteSettings({ url, allowedHosts = [], onSave }) {
 
   async function handlePersist(nextUrl) {
     setSaving(true)
-    setMessage('')
-    setIsError(false)
+    setMessage(null)
     try {
       const saved = await onSave(nextUrl)
       setInput(saved || '')
-      setMessage(
-        saved ? 'บันทึกลิงก์ลง config.json แล้ว' : 'ล้างลิงก์เว็บงานแล้ว',
-      )
+      setMessage({
+        tone: 'success',
+        text: saved ? 'บันทึกลิงก์เว็บงานแล้ว' : 'ล้างลิงก์เว็บงานแล้ว',
+      })
     } catch (err) {
-      setIsError(true)
-      setMessage(err.message)
+      setMessage({ tone: 'error', text: err.message })
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <section className="work-site-settings">
-      <div className="work-site-head">
-        <h3>ลิงก์เว็บงาน</h3>
-        {url && <span className="work-site-saved">บันทึกไว้แล้ว</span>}
-      </div>
-
-      <form className="work-site-form" onSubmit={submit}>
-        <label>
-          URL ของระบบงาน (HTTPS ตาม Allowlist)
-          <input
-            value={input}
+    <SettingRow
+      title="URL ของระบบงาน"
+      description={`เปิดแสดงคู่กับกล้องในหน้าสถานี · เฉพาะ https:// ในโดเมนที่อนุญาต: ${
+        allowedHosts.length ? allowedHosts.join(', ') : 'cloudapp.eflowsys.com'
+      }`}
+      htmlFor="work-url-input"
+      stacked
+    >
+      <form className="inline-form" onSubmit={submit}>
+        <input
+          id="work-url-input"
+          className="input input-grow"
+          value={input}
+          disabled={saving}
+          onChange={(event) => {
+            setInput(event.target.value)
+            setMessage(null)
+          }}
+          placeholder="https://cloudapp.eflowsys.com"
+          autoComplete="off"
+          spellCheck="false"
+        />
+        <button className="btn btn-accent" type="submit" disabled={saving}>
+          บันทึก
+        </button>
+        {url && (
+          <button
+            className="btn"
+            type="button"
             disabled={saving}
-            onChange={(event) => {
-              setInput(event.target.value)
-              setMessage('')
-              setIsError(false)
-            }}
-            placeholder="https://cloudapp.eflowsys.com"
-            autoComplete="off"
-            spellCheck="false"
-          />
-        </label>
-        <div className="work-site-actions">
-          <button className="primary small" type="submit" disabled={saving}>
-            บันทึก
+            onClick={() => void handlePersist('')}
+          >
+            ล้าง
           </button>
-          {url && (
-            <button
-              className="secondary small"
-              type="button"
-              disabled={saving}
-              onClick={() => handlePersist('')}
-            >
-              ล้าง
-            </button>
-          )}
-        </div>
+        )}
       </form>
-
-      <p className="work-site-hint">
-        โดเมนที่อนุญาต: <code>{allowedHosts.length ? allowedHosts.join(', ') : 'cloudapp.eflowsys.com'}</code>
-      </p>
-      {message && (
-        <p className={isError ? 'result result-error' : 'work-site-ok'}>{message}</p>
-      )}
-    </section>
+      <FormMessage message={message} />
+    </SettingRow>
   )
 }

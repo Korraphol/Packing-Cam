@@ -1,12 +1,15 @@
 use crate::config::{
     build_video_rel_path, disk_free_bytes, ensure_dir_writable, logs_dir, rename_with_retry,
     resolve_safe_video_path, validate_cctv_url, validate_video_dir, validate_work_url, AppConfig,
+    MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT, MAX_RETENTION_DAYS,
 };
-use crate::db::{record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoRecord};
+use crate::db::{
+    record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoQuery, VideoRecord,
+};
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::{
-    compute_file_sha256, ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine,
-    CompletedRecording, RecordingMeta,
+    compute_file_sha256, ActiveRecordingInfo, ActualCameraFormat, CameraConfig, CameraDevice,
+    CameraEngine, CompletedRecording, RecordingMeta,
 };
 use crate::retention::count_recovered_files;
 use crate::uninstall::{detect_uninstall_target, spawn_uninstaller};
@@ -23,13 +26,14 @@ use tauri::{
 const MIN_FREE_DISK_BYTES: u64 = 500 * 1024 * 1024;
 
 pub struct AppState {
-    pub config: Mutex<AppConfig>,
+    pub config: Arc<Mutex<AppConfig>>,
     pub video_dir: Arc<RwLock<PathBuf>>,
     pub db: Arc<Database>,
     pub engine: Arc<CameraEngine>,
     pub media_base_url: String,
     pub media_token: String,
     pub last_work_webview_url: Mutex<String>,
+    pub work_webview_lock: tokio::sync::Mutex<()>,
     /// Detected once at startup; scanning the registry on every call is slow.
     pub uninstall_method: &'static str,
 }
@@ -49,8 +53,10 @@ pub struct RuntimeInfo {
     pub camera_source: String,
     pub cctv_url: String,
     pub max_recording_minutes: u32,
+    pub auto_cleanup_min_free_gb: u32,
     pub recovered_files: usize,
     pub log_dir: String,
+    pub active_recording: Option<ActiveRecordingInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -153,25 +159,32 @@ impl AppState {
         let safe_path = resolve_safe_video_path(&base_dir, &clean)?;
         Ok((rec, safe_path))
     }
+}
 
-    fn runtime_info(&self) -> Result<RuntimeInfo, String> {
-        let cfg = self.config_snapshot()?;
-        Ok(RuntimeInfo {
-            mode: "tauri-windows-mf",
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
-            uninstall_method: self.uninstall_method,
-            preview_url: format!("{}/media/{}/preview.mjpeg", self.media_base_url, self.media_token),
-            video_dir: cfg.video_dir.to_string_lossy().to_string(),
-            retention_days: cfg.retention_days,
-            disk_free_bytes: disk_free_bytes(&cfg.video_dir),
-            recovered_files: count_recovered_files(&cfg.video_dir),
-            work_url: cfg.work_url,
-            allowed_work_hosts: cfg.allowed_work_hosts,
-            camera_source: cfg.camera_source,
-            cctv_url: cfg.cctv_url,
-            max_recording_minutes: cfg.max_recording_minutes,
-            log_dir: logs_dir().to_string_lossy().to_string(),
-        })
+fn build_runtime_info(
+    cfg: AppConfig,
+    uninstall_method: &'static str,
+    media_base_url: &str,
+    media_token: &str,
+    active_recording: Option<ActiveRecordingInfo>,
+) -> RuntimeInfo {
+    RuntimeInfo {
+        mode: "tauri-windows-mf",
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        uninstall_method,
+        preview_url: format!("{media_base_url}/media/{media_token}/preview.mjpeg"),
+        video_dir: cfg.video_dir.to_string_lossy().to_string(),
+        retention_days: cfg.retention_days,
+        disk_free_bytes: disk_free_bytes(&cfg.video_dir),
+        recovered_files: count_recovered_files(&cfg.video_dir),
+        work_url: cfg.work_url,
+        allowed_work_hosts: cfg.allowed_work_hosts,
+        camera_source: cfg.camera_source,
+        cctv_url: cfg.cctv_url,
+        max_recording_minutes: cfg.max_recording_minutes,
+        auto_cleanup_min_free_gb: cfg.auto_cleanup_min_free_gb,
+        log_dir: logs_dir().to_string_lossy().to_string(),
+        active_recording,
     }
 }
 
@@ -254,19 +267,35 @@ pub fn handle_auto_stopped(
 }
 
 /// Imports legacy sidecars and untracked clips for `dir` without blocking the caller.
-pub fn spawn_background_import(db: Arc<Database>, dir: PathBuf) {
+pub fn spawn_background_import(
+    db: Arc<Database>,
+    dir: PathBuf,
+    app: Option<tauri::AppHandle>,
+) {
     let spawned = std::thread::Builder::new()
         .name("packing-cam-import".to_string())
         .spawn(move || {
+            let mut imported_total = 0usize;
             match db.import_legacy_sidecars(&dir) {
-                Ok(n) if n > 0 => tracing::info!("imported {n} legacy sidecar clip(s)"),
+                Ok(n) if n > 0 => {
+                    tracing::info!("imported {n} legacy sidecar clip(s)");
+                    imported_total += n;
+                }
                 Ok(_) => {}
                 Err(err) => tracing::warn!("legacy import failed: {err}"),
             }
             match db.reconcile_untracked_videos(&dir) {
-                Ok(n) if n > 0 => tracing::warn!("reconciled {n} clip(s) missing from the database"),
+                Ok(n) if n > 0 => {
+                    tracing::warn!("reconciled {n} clip(s) missing from the database");
+                    imported_total += n;
+                }
                 Ok(_) => {}
                 Err(err) => tracing::warn!("reconcile failed: {err}"),
+            }
+            if imported_total > 0 {
+                if let Some(handle) = app {
+                    let _ = handle.emit("videos-imported", imported_total);
+                }
             }
         });
     if let Err(err) = spawned {
@@ -276,7 +305,21 @@ pub fn spawn_background_import(db: Arc<Database>, dir: PathBuf) {
 
 #[tauri::command]
 pub async fn get_runtime_info(state: State<'_, AppState>) -> Result<RuntimeInfo, String> {
-    state.runtime_info()
+    let cfg = state.config_snapshot()?;
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+    run_blocking(move || {
+        Ok(build_runtime_info(
+            cfg,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        ))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -343,12 +386,15 @@ pub async fn start_camera(
 }
 
 #[tauri::command]
-pub async fn stop_camera(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn stop_camera(
+    state: State<'_, AppState>,
+    expected_gen: Option<u64>,
+) -> Result<(), String> {
     if state.engine.is_recording() {
         return Err("กรุณาจบคลิปก่อนปิดกล้อง".to_string());
     }
     let engine = state.engine.clone();
-    run_blocking(move || engine.stop_camera()).await
+    run_blocking(move || engine.stop_camera(expected_gen)).await
 }
 
 #[tauri::command]
@@ -404,20 +450,30 @@ pub async fn stop_recording(state: State<'_, AppState>) -> Result<VideoItemDto, 
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn list_videos(
     state: State<'_, AppState>,
     order: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
+    before_created_at: Option<String>,
+    before_id: Option<i64>,
 ) -> Result<VideoListDto, String> {
     let retention_days = state.config_snapshot()?.retention_days;
-    let items = state
-        .db
-        .list_videos(
-            order.as_deref().unwrap_or(""),
-            limit.unwrap_or(50),
-            offset.unwrap_or(0),
-        )?
+    let db = state.db.clone();
+    let query = VideoQuery {
+        search: order.unwrap_or_default(),
+        date_from,
+        date_to,
+        limit: limit.unwrap_or(50),
+        offset: offset.unwrap_or(0),
+        before_created_at,
+        before_id,
+    };
+    let records = run_blocking(move || db.query_videos(&query)).await?;
+    let items = records
         .into_iter()
         .map(|rec| state.map_record(rec))
         .collect();
@@ -433,7 +489,8 @@ pub async fn toggle_pin_video(
     id: i64,
     pinned: bool,
 ) -> Result<(), String> {
-    state.db.set_pinned(id, pinned)
+    let db = state.db.clone();
+    run_blocking(move || db.set_pinned(id, pinned)).await
 }
 
 #[cfg(target_os = "windows")]
@@ -561,6 +618,7 @@ pub fn validate_export_destination(source_path: &Path, dest: &Path) -> Result<()
 
 #[tauri::command]
 pub async fn export_video_as(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     file: String,
 ) -> Result<Option<String>, String> {
@@ -586,12 +644,16 @@ pub async fn export_video_as(
         }
     }
 
+    let parent_win = app.get_window("main");
     let picked = tokio::task::spawn_blocking(move || {
-        rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("ส่งออกไฟล์วิดีโอ")
             .set_file_name(&default_name)
-            .add_filter("MP4 Video", &["mp4"])
-            .save_file()
+            .add_filter("MP4 Video", &["mp4"]);
+        if let Some(ref win) = parent_win {
+            dialog = dialog.set_parent(win);
+        }
+        dialog.save_file()
     })
     .await
     .map_err(|e| format!("เปิดหน้าต่างบันทึกไฟล์ไม่สำเร็จ: {e}"))?;
@@ -668,11 +730,18 @@ pub async fn verify_audit_log(state: State<'_, AppState>) -> Result<AuditStatus,
 }
 
 #[tauri::command]
-pub async fn pick_video_dir(state: State<'_, AppState>) -> Result<Option<String>, String> {
+pub async fn pick_video_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let current_dir = state.current_video_dir()?;
+    let parent_win = app.get_window("main");
 
     let picked = tokio::task::spawn_blocking(move || {
         let mut dialog = rfd::FileDialog::new().set_title("เลือกโฟลเดอร์เก็บไฟล์วิดีโอ");
+        if let Some(ref win) = parent_win {
+            dialog = dialog.set_parent(win);
+        }
         if current_dir.exists() {
             dialog = dialog.set_directory(&current_dir);
         }
@@ -751,50 +820,83 @@ pub async fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn set_video_dir(state: State<'_, AppState>, path: String) -> Result<RuntimeInfo, String> {
+pub async fn set_video_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RuntimeInfo, String> {
     if state.engine.is_recording() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนโฟลเดอร์เก็บวิดีโอ".to_string());
     }
     let requested = PathBuf::from(path.trim());
-    let next_dir = run_blocking(move || {
+    let config_arc = state.config.clone();
+    let video_dir_arc = state.video_dir.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    let (next_dir, info) = run_blocking(move || {
         let dir = validate_video_dir(&requested)?;
         ensure_dir_writable(&dir)?;
-        Ok(dir)
+        let snapshot = {
+            let mut cfg = config_arc
+                .lock()
+                .map_err(|_| "config lock poisoned".to_string())?;
+            cfg.video_dir = dir.clone();
+            cfg.save()?;
+            cfg.clone()
+        };
+        if let Ok(mut guard) = video_dir_arc.write() {
+            *guard = dir.clone();
+        }
+        let info = build_runtime_info(
+            snapshot,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        );
+        Ok((dir, info))
     })
     .await?;
 
-    {
-        let mut cfg = state
-            .config
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        cfg.video_dir = next_dir.clone();
-        cfg.save()?;
-    }
-    if let Ok(mut guard) = state.video_dir.write() {
-        *guard = next_dir.clone();
-    }
-    spawn_background_import(state.db.clone(), next_dir);
-    state.runtime_info()
+    spawn_background_import(state.db.clone(), next_dir, Some(app));
+    Ok(info)
 }
 
 #[tauri::command]
 pub async fn set_work_url(state: State<'_, AppState>, url: String) -> Result<RuntimeInfo, String> {
-    let trimmed = url.trim();
-    {
-        let mut cfg = state
-            .config
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        if trimmed.is_empty() {
-            cfg.work_url = String::new();
-        } else {
-            let parsed = validate_work_url(trimmed, &cfg.allowed_work_hosts)?;
-            cfg.work_url = parsed.to_string();
-        }
-        cfg.save()?;
-    }
-    state.runtime_info()
+    let trimmed = url.trim().to_string();
+    let config_arc = state.config.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    run_blocking(move || {
+        let snapshot = {
+            let mut cfg = config_arc
+                .lock()
+                .map_err(|_| "config lock poisoned".to_string())?;
+            if trimmed.is_empty() {
+                cfg.work_url = String::new();
+            } else {
+                let parsed = validate_work_url(&trimmed, &cfg.allowed_work_hosts)?;
+                cfg.work_url = parsed.to_string();
+            }
+            cfg.save()?;
+            cfg.clone()
+        };
+        Ok(build_runtime_info(
+            snapshot,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        ))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -813,24 +915,90 @@ pub async fn set_camera_source(
     };
 
     let trimmed_url = cctv_url.trim();
-    let clean_url = if clean_source == "cctv" {
+    let clean_url = if clean_source == "cctv" || !trimmed_url.is_empty() {
         validate_cctv_url(trimmed_url)?.to_string()
-    } else if trimmed_url.is_empty() {
-        String::new()
     } else {
-        validate_cctv_url(trimmed_url)?.to_string()
+        String::new()
     };
 
-    {
-        let mut cfg = state
-            .config
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        cfg.camera_source = clean_source;
-        cfg.cctv_url = clean_url;
-        cfg.save()?;
+    let config_arc = state.config.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    run_blocking(move || {
+        let snapshot = {
+            let mut cfg = config_arc
+                .lock()
+                .map_err(|_| "config lock poisoned".to_string())?;
+            cfg.camera_source = clean_source;
+            cfg.cctv_url = clean_url;
+            cfg.save()?;
+            cfg.clone()
+        };
+        Ok(build_runtime_info(
+            snapshot,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_recording_policy(
+    state: State<'_, AppState>,
+    retention_days: u32,
+    max_recording_minutes: u32,
+    auto_cleanup_min_free_gb: Option<u32>,
+) -> Result<RuntimeInfo, String> {
+    if state.engine.is_recording() {
+        return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนนโยบายการบันทึก".to_string());
     }
-    state.runtime_info()
+    if retention_days > MAX_RETENTION_DAYS {
+        return Err(format!("ระยะเวลาเก็บคลิปต้องอยู่ระหว่าง 0–{MAX_RETENTION_DAYS} วัน"));
+    }
+    if max_recording_minutes > MAX_RECORDING_MINUTES_LIMIT {
+        return Err(format!(
+            "ความยาวคลิปสูงสุดต้องอยู่ระหว่าง 0–{MAX_RECORDING_MINUTES_LIMIT} นาที"
+        ));
+    }
+    let min_free_gb = auto_cleanup_min_free_gb.unwrap_or(0);
+    if min_free_gb > MAX_AUTO_CLEANUP_MIN_FREE_GB {
+        return Err(format!(
+            "เกณฑ์พื้นที่ว่างขั้นต่ำต้องอยู่ระหว่าง 0–{MAX_AUTO_CLEANUP_MIN_FREE_GB} GB"
+        ));
+    }
+
+    let config_arc = state.config.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    run_blocking(move || {
+        let snapshot = {
+            let mut cfg = config_arc
+                .lock()
+                .map_err(|_| "config lock poisoned".to_string())?;
+            cfg.retention_days = retention_days;
+            cfg.max_recording_minutes = max_recording_minutes;
+            cfg.auto_cleanup_min_free_gb = min_free_gb;
+            cfg.save()?;
+            cfg.clone()
+        };
+        Ok(build_runtime_info(
+            snapshot,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        ))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -846,6 +1014,7 @@ pub async fn sync_work_webview(
     visible: bool,
     action: Option<String>,
 ) -> Result<(), String> {
+    let _webview_guard = state.work_webview_lock.lock().await;
     let trimmed = url.trim();
     if trimmed.is_empty() {
         if let Some(wv) = app.get_webview("work-site") {
@@ -947,7 +1116,7 @@ pub async fn launch_uninstaller(
     }
 
     let stop_engine = state.engine.clone();
-    let _ = run_blocking(move || stop_engine.stop_camera()).await;
+    let _ = run_blocking(move || stop_engine.stop_camera(None)).await;
 
     let should_exit = run_blocking(move || {
         let target = detect_uninstall_target();

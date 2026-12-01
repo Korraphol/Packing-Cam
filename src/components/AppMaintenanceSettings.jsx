@@ -1,7 +1,10 @@
 import { useState } from 'react'
 import { verifyAuditLog } from '../lib/api.js'
 import { describeUninstallMethod } from '../lib/maintenance.js'
-import { describeAuditStatus, formatMaxRecording } from '../lib/recordingStatus.js'
+import { describeAuditStatus } from '../lib/recordingStatus.js'
+import Icon from './Icon.jsx'
+import InfoBar from './InfoBar.jsx'
+import { FormMessage, SettingRow, SettingsGroup } from './SettingsLayout.jsx'
 
 export default function AppMaintenanceSettings({
   appVersion,
@@ -9,15 +12,14 @@ export default function AppMaintenanceSettings({
   recording,
   saving,
   onLaunchUninstall,
-  maxRecordingMinutes,
   recoveredFiles = 0,
   videoDir = '',
   logDir = '',
+  onOpenLicense,
 }) {
   const [confirmUninstall, setConfirmUninstall] = useState(false)
   const [uninstalling, setUninstalling] = useState(false)
-  const [uninstallStatus, setUninstallStatus] = useState('')
-  const [uninstallError, setUninstallError] = useState('')
+  const [uninstallMessage, setUninstallMessage] = useState(null)
   const [auditChecking, setAuditChecking] = useState(false)
   const [auditResult, setAuditResult] = useState(null)
 
@@ -28,7 +30,7 @@ export default function AppMaintenanceSettings({
     try {
       setAuditResult(describeAuditStatus(await verifyAuditLog()))
     } catch (err) {
-      setAuditResult({ ok: false, text: err.message })
+      setAuditResult({ ok: false, tone: 'error', text: err.message })
     } finally {
       setAuditChecking(false)
     }
@@ -36,124 +38,131 @@ export default function AppMaintenanceSettings({
 
   async function handleConfirmUninstall() {
     setUninstalling(true)
-    setUninstallError('')
-    setUninstallStatus('')
+    setUninstallMessage(null)
     try {
       const msg = await onLaunchUninstall()
-      setUninstallStatus(msg || 'กำลังเปิดตัวถอนการติดตั้ง...')
+      setUninstallMessage({ tone: 'success', text: msg || 'กำลังเปิดตัวถอนการติดตั้ง...' })
       setConfirmUninstall(false)
     } catch (err) {
-      setUninstallError(err.message)
+      setUninstallMessage({ tone: 'error', text: err.message })
     } finally {
       setUninstalling(false)
     }
   }
 
-  return (
-    <section className="maintenance-settings">
-      <div className="work-site-head">
-        <h3>การอัปเกรดและถอนการติดตั้ง</h3>
-        <span className="version-pill">{appVersion ? `v${appVersion}` : '—'}</span>
-      </div>
+  const recoveredDir = videoDir ? `${videoDir}\\recovered` : 'recovered'
 
-      <div className="maintenance-block">
-        <div className="maintenance-row">
-          <div>
-            <p className="maintenance-title">ความถูกต้องของข้อมูลคลิป</p>
-            <p className="work-site-hint">
-              ทุกคลิปถูกลงนามในฐานข้อมูล และการบันทึก/ปักหมุด/ส่งออก/ลบ ถูกเก็บใน audit log
-              {formatMaxRecording(maxRecordingMinutes)
-                ? ` · ${formatMaxRecording(maxRecordingMinutes)}`
-                : ''}
-            </p>
-          </div>
+  return (
+    <>
+      <SettingsGroup
+        id="integrity"
+        icon="shield"
+        title="ความถูกต้องของข้อมูล"
+        description="ทุกคลิปถูกลงนามในฐานข้อมูล และการบันทึก/ปักหมุด/ส่งออก/ลบ ถูกเก็บใน audit log"
+      >
+        <SettingRow
+          title="ตรวจสอบ audit log"
+          description="ตรวจว่าประวัติการทำงานต่อเนื่องครบ และไม่ถูกแก้ไขนอกโปรแกรม"
+        >
           <button
             type="button"
-            className="secondary small"
+            className="btn"
             disabled={auditChecking}
             onClick={() => void handleVerifyAudit()}
           >
+            <Icon name="shield" size={15} />
             {auditChecking ? 'กำลังตรวจ...' : 'ตรวจ audit log'}
           </button>
-        </div>
-        {auditResult && (
-          <p className={auditResult.ok ? 'sha-status-ok' : 'sha-status-bad'}>{auditResult.text}</p>
-        )}
-        {recoveredFiles > 0 && (
-          <p className="result result-error">
-            พบไฟล์คลิปที่กู้คืนจากการบันทึกที่ไม่สมบูรณ์ {recoveredFiles} ไฟล์ในโฟลเดอร์{' '}
-            <code>{videoDir ? `${videoDir}\\recovered` : 'recovered'}</code> — ตรวจสอบและสำรองไว้ก่อนครบระยะเก็บรักษา
-          </p>
+        </SettingRow>
+        {(auditResult || recoveredFiles > 0) && (
+          <div className="setting-row-messages">
+            {auditResult && <InfoBar tone={auditResult.tone}>{auditResult.text}</InfoBar>}
+            {recoveredFiles > 0 && (
+              <InfoBar tone="warning" title={`พบไฟล์คลิปที่กู้คืน ${recoveredFiles} ไฟล์`}>
+                จากการบันทึกที่ไม่สมบูรณ์ ในโฟลเดอร์ <code className="selectable">{recoveredDir}</code>{' '}
+                — ตรวจสอบและสำรองไว้ก่อนครบระยะเก็บรักษา
+              </InfoBar>
+            )}
+          </div>
         )}
         {logDir && (
-          <p className="work-site-hint">
-            ไฟล์ log สำหรับตรวจปัญหา: <code>{logDir}</code>
-          </p>
+          <SettingRow title="ไฟล์ log สำหรับตรวจปัญหา" stacked>
+            <code className="path-text selectable">{logDir}</code>
+          </SettingRow>
         )}
-      </div>
+      </SettingsGroup>
 
-      <div className="maintenance-block">
-        <p className="maintenance-title">การอัปเดตเวอร์ชัน (ติดตั้งทับ)</p>
-        <p className="work-site-hint">
-          ดาวน์โหลดตัวติดตั้งเวอร์ชันใหม่ (.exe หรือ .msi) จาก GitHub Releases แล้วรันติดตั้งทับได้เลย
-          ค่าตั้งค่า ไฟล์วิดีโอ (.mp4) และฐานข้อมูลประวัติคลิปจะยังคงอยู่ครบ
-        </p>
-      </div>
-
-      <div className="maintenance-block">
-        <div className="maintenance-row">
-          <div>
-            <p className="maintenance-title">ถอนการติดตั้งโปรแกรม (Uninstall)</p>
-            <p className="work-site-hint">
-              วิธี: {describeUninstallMethod(uninstallMethod)} · ไฟล์วิดีโอ (.mp4) และฐานข้อมูลประวัติคลิปจะไม่ถูกลบ
-            </p>
-          </div>
+      <SettingsGroup
+        id="about"
+        icon="info"
+        title="เกี่ยวกับโปรแกรม"
+        aside={<span className="tag">{appVersion ? `v${appVersion}` : '—'}</span>}
+      >
+        <SettingRow
+          title="Packing Cam · Desktop Edition"
+          description="© 2026 Korraphol Dararattanasilp · All rights reserved"
+        >
+          <button type="button" className="btn" onClick={onOpenLicense}>
+            <Icon name="document" size={15} />
+            ข้อตกลงการใช้งาน
+          </button>
+        </SettingRow>
+        <SettingRow
+          title="อัปเดตเวอร์ชัน"
+          description="ดาวน์โหลดตัวติดตั้งเวอร์ชันใหม่ (.exe หรือ .msi) จาก GitHub Releases แล้วติดตั้งทับได้เลย — ค่าตั้งค่า ไฟล์วิดีโอ และฐานข้อมูลประวัติคลิปยังอยู่ครบ"
+        />
+        <SettingRow
+          title="ถอนการติดตั้ง"
+          description={`วิธี: ${describeUninstallMethod(uninstallMethod)} · ไฟล์วิดีโอ (.mp4) และฐานข้อมูลประวัติคลิปจะไม่ถูกลบ`}
+        >
           {!confirmUninstall && (
             <button
               type="button"
-              className="danger small"
+              className="btn btn-danger-outline"
               disabled={busy}
               onClick={() => {
-                setUninstallError('')
-                setUninstallStatus('')
+                setUninstallMessage(null)
                 setConfirmUninstall(true)
               }}
             >
-              ถอนการติดตั้ง
+              ถอนการติดตั้ง...
             </button>
           )}
-        </div>
-
-        {confirmUninstall && (
-          <div className="uninstall-confirm">
-            <p>
-              ยืนยันการเปิดตัวถอนการติดตั้ง Packing Cam? โปรแกรมจะปิดตัวเองเพื่อถอนการติดตั้ง
-              (ไฟล์วิดีโอและฐานข้อมูลจะยังคงอยู่)
-            </p>
-            <div className="work-site-actions">
-              <button
-                type="button"
-                className="danger small"
-                disabled={busy}
-                onClick={() => void handleConfirmUninstall()}
+        </SettingRow>
+        {(confirmUninstall || uninstallMessage) && (
+          <div className="setting-row-messages">
+            {confirmUninstall && (
+              <InfoBar
+                tone="error"
+                title="ยืนยันการถอนการติดตั้ง Packing Cam?"
+                action={
+                  <div className="toolbar-group">
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      disabled={busy}
+                      onClick={() => void handleConfirmUninstall()}
+                    >
+                      {uninstalling ? 'กำลังเปิด...' : 'ยืนยัน'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={uninstalling}
+                      onClick={() => setConfirmUninstall(false)}
+                    >
+                      ยกเลิก
+                    </button>
+                  </div>
+                }
               >
-                {uninstalling ? 'กำลังเปิด...' : 'ยืนยันถอนการติดตั้ง'}
-              </button>
-              <button
-                type="button"
-                className="secondary small"
-                disabled={uninstalling}
-                onClick={() => setConfirmUninstall(false)}
-              >
-                ยกเลิก
-              </button>
-            </div>
+                โปรแกรมจะปิดตัวเองเพื่อถอนการติดตั้ง (ไฟล์วิดีโอและฐานข้อมูลยังคงอยู่)
+              </InfoBar>
+            )}
+            <FormMessage message={uninstallMessage} />
           </div>
         )}
-
-        {uninstallStatus && <p className="work-site-ok">{uninstallStatus}</p>}
-        {uninstallError && <p className="result result-error">{uninstallError}</p>}
-      </div>
-    </section>
+      </SettingsGroup>
+    </>
   )
 }

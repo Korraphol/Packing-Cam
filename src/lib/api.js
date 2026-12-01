@@ -1,7 +1,31 @@
 import { tauriInvoke } from './tauri.js'
 
-export function listVideos(order = '', limit = 50, offset = 0) {
-  return tauriInvoke('list_videos', { order, limit, offset })
+export function listVideos(
+  paramsOrOrder = '',
+  limit = 50,
+  offset = 0,
+) {
+  if (paramsOrOrder && typeof paramsOrOrder === 'object') {
+    const {
+      order = '',
+      dateFrom = null,
+      dateTo = null,
+      limit: objLimit = 50,
+      offset: objOffset = 0,
+      beforeCreatedAt = null,
+      beforeId = null,
+    } = paramsOrOrder
+    return tauriInvoke('list_videos', {
+      order,
+      dateFrom: dateFrom || null,
+      dateTo: dateTo || null,
+      limit: objLimit,
+      offset: objOffset,
+      beforeCreatedAt: beforeCreatedAt || null,
+      beforeId: typeof beforeId === 'number' ? beforeId : null,
+    })
+  }
+  return tauriInvoke('list_videos', { order: paramsOrOrder, limit, offset })
 }
 
 export function getRuntimeInfo() {
@@ -16,8 +40,8 @@ export function startNativeCamera(config) {
   return tauriInvoke('start_camera', config)
 }
 
-export function stopNativeCamera() {
-  return tauriInvoke('stop_camera')
+export function stopNativeCamera(expectedGen = null) {
+  return tauriInvoke('stop_camera', { expectedGen })
 }
 
 export function startNativeRecording(meta) {
@@ -66,6 +90,18 @@ export function setWorkUrl(url) {
 
 export function setCameraSource(sourceType, cctvUrl) {
   return tauriInvoke('set_camera_source', { sourceType, cctvUrl })
+}
+
+export function setRecordingPolicy(
+  retentionDays,
+  maxRecordingMinutes,
+  autoCleanupMinFreeGb = 0,
+) {
+  return tauriInvoke('set_recording_policy', {
+    retentionDays,
+    maxRecordingMinutes,
+    autoCleanupMinFreeGb,
+  })
 }
 
 export function syncWorkWebview(params) {

@@ -291,6 +291,9 @@ pub fn sanitize_rel_video_path(raw: &str) -> Option<PathBuf> {
 }
 
 pub fn parse_range(range_header: &str, size: u64) -> Option<(u64, u64)> {
+    if size == 0 {
+        return None;
+    }
     let trimmed = range_header.trim();
     let spec = trimmed.strip_prefix("bytes=")?;
     let (raw_start, raw_end) = spec.split_once('-')?;
@@ -306,12 +309,15 @@ pub fn parse_range(range_header: &str, size: u64) -> Option<(u64, u64)> {
         return Some((start, size - 1));
     }
     let start: u64 = raw_start.parse().ok()?;
+    if start >= size {
+        return None;
+    }
     let end: u64 = if raw_end.is_empty() {
         size - 1
     } else {
-        raw_end.parse().ok()?
+        raw_end.parse::<u64>().ok()?.min(size - 1)
     };
-    if start > end || end >= size {
+    if start > end {
         return None;
     }
     Some((start, end))
@@ -337,6 +343,9 @@ mod tests {
         assert_eq!(parse_range("bytes=0-3", 16), Some((0, 3)));
         assert_eq!(parse_range("bytes=10-", 16), Some((10, 15)));
         assert_eq!(parse_range("bytes=-4", 16), Some((12, 15)));
+        assert_eq!(parse_range("bytes=0-999", 16), Some((0, 15)));
+        assert_eq!(parse_range("bytes=16-20", 16), None);
+        assert_eq!(parse_range("bytes=0-0", 0), None);
         assert_eq!(parse_range("bytes=99-", 16), None);
         assert_eq!(parse_range("bytes=5-2", 16), None);
     }

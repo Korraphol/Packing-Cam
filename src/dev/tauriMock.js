@@ -1,0 +1,376 @@
+// Dev-only simulated backend for previewing the UI in a normal browser.
+// Loaded by main.jsx only when `import.meta.env.DEV` and the URL has `?mock`, so it is
+// never part of the production bundle. Shapes follow src-tauri/src/commands.rs DTOs.
+
+import { version as APP_VERSION } from '../../package.json'
+
+const GB = 1024 * 1024 * 1024
+const OPERATORS = ['สมชาย ใจดี', 'Nok', 'EMP-0142', 'วิภาวรรณ']
+const STATIONS = ['PACK-01', 'PACK-02']
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function fakeHash(seed) {
+  let out = ''
+  let x = Math.imul(seed, 2654435761) >>> 0
+  for (let i = 0; i < 64; i += 1) {
+    x = (Math.imul(x, 1103515245) + 12345) >>> 0
+    out += ((x >>> 16) % 16).toString(16)
+  }
+  return out
+}
+
+function pad(n) {
+  return String(n).padStart(2, '0')
+}
+
+function makeVideo(id, createdAt, overrides = {}) {
+  const durationMs = overrides.duration_ms ?? 25_000 + ((id * 7919) % 240_000)
+  const order = overrides.order ?? `SO-2611${pad(id % 97)}${String(1000 + id).slice(-4)}`
+  const d = new Date(createdAt)
+  const file = `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}/${order}_${pad(
+    d.getHours(),
+  )}${pad(d.getMinutes())}${pad(d.getSeconds())}_${fakeHash(id).slice(0, 8)}.mp4`
+  return {
+    id,
+    order,
+    operator: overrides.operator ?? OPERATORS[id % OPERATORS.length],
+    station: overrides.station ?? STATIONS[id % STATIONS.length],
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    duration_ms: durationMs,
+    bytes: Math.round((5_000_000 / 8) * (durationMs / 1000)),
+    file,
+    url: '',
+    created_at: new Date(createdAt).toISOString(),
+    ended_at: new Date(createdAt + durationMs).toISOString(),
+    pinned: overrides.pinned ?? id % 11 === 0,
+    sha256: fakeHash(id + 17),
+  }
+}
+
+function seedVideos(count) {
+  const items = []
+  let t = Date.now() - 20 * 60_000
+  for (let id = count; id >= 1; id -= 1) {
+    items.push(makeVideo(id, t))
+    t -= 6 * 60_000 + ((id * 104729) % (50 * 60_000))
+  }
+  return items
+}
+
+function makePreviewDataUrl() {
+  const canvas = document.createElement('canvas')
+  canvas.width = 960
+  canvas.height = 540
+  const ctx = canvas.getContext('2d')
+  const grad = ctx.createLinearGradient(0, 0, 960, 540)
+  grad.addColorStop(0, '#3b3f45')
+  grad.addColorStop(1, '#1d2024')
+  ctx.fillStyle = grad
+  ctx.fillRect(0, 0, 960, 540)
+  ctx.fillStyle = '#8a6a43'
+  ctx.fillRect(330, 170, 300, 220)
+  ctx.fillStyle = '#a5845a'
+  ctx.fillRect(330, 170, 300, 46)
+  ctx.fillStyle = '#e9e2d4'
+  ctx.fillRect(420, 280, 120, 60)
+  ctx.fillStyle = '#222'
+  for (let x = 428; x < 532; x += 6) ctx.fillRect(x, 288, x % 4 ? 2 : 4, 40)
+  ctx.fillStyle = 'rgba(255,255,255,0.35)'
+  ctx.font = '600 22px sans-serif'
+  ctx.fillText('MOCK CAMERA — dev preview', 340, 470)
+  return canvas.toDataURL('image/jpeg', 0.85)
+}
+
+export function installTauriMock() {
+  if (window.__TAURI_INTERNALS__) return
+
+  const callbacks = new Map()
+  let nextCallbackId = 1
+  const listeners = new Map()
+  let nextEventId = 1
+  const failNext = new Map()
+
+  const state = {
+    videoDir: 'D:\\PackingCam\\videos',
+    workUrl: '',
+    cameraSource: 'usb',
+    cctvUrl: '',
+    retentionDays: 30,
+    maxRecordingMinutes: 60,
+    autoCleanupMinFreeGb: 0,
+    diskFreeBytes: 186.4 * GB,
+    recoveredFiles: 0,
+    camera: null,
+    cameraGen: 0,
+    recording: null,
+    videos: seedVideos(47),
+    nextId: 1000,
+    theme: null,
+    calls: [],
+  }
+  const previewUrl = makePreviewDataUrl()
+  const cameras = [
+    { id: 'usb-c920', label: 'HD Pro Webcam C920' },
+    { id: 'usb-generic', label: 'USB2.0 Camera' },
+  ]
+
+  function runtimeInfo() {
+    return {
+      mode: 'desktop',
+      appVersion: APP_VERSION,
+      uninstallMethod: 'nsis',
+      previewUrl,
+      videoDir: state.videoDir,
+      retentionDays: state.retentionDays,
+      diskFreeBytes: state.diskFreeBytes,
+      workUrl: state.workUrl,
+      allowedWorkHosts: ['cloudapp.eflowsys.com'],
+      cameraSource: state.cameraSource,
+      cctvUrl: state.cctvUrl,
+      maxRecordingMinutes: state.maxRecordingMinutes,
+      autoCleanupMinFreeGb: state.autoCleanupMinFreeGb,
+      recoveredFiles: state.recoveredFiles,
+      logDir: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\logs',
+      activeRecording: state.recording
+        ? {
+            order: state.recording.order,
+            startedAtMs: state.recording.startedAtMs,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            deviceLabel: cameras[0].label,
+          }
+        : null,
+    }
+  }
+
+  function emit(event, payload) {
+    for (const callbackId of (listeners.get(event) ?? new Map()).values()) {
+      callbacks.get(callbackId)?.({ event, id: 0, payload })
+    }
+  }
+
+  function listVideos(args) {
+    const query = String(args.order ?? '').trim().toLowerCase()
+    let items = [...state.videos].sort(
+      (a, b) => b.created_at.localeCompare(a.created_at) || b.id - a.id,
+    )
+    if (query) {
+      items = items.filter((v) =>
+        [v.order, v.operator, v.station].some((field) => field.toLowerCase().includes(query)),
+      )
+    }
+    const dayKey = (iso) => {
+      const d = new Date(iso)
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    }
+    if (args.dateFrom) items = items.filter((v) => dayKey(v.created_at) >= args.dateFrom)
+    if (args.dateTo) items = items.filter((v) => dayKey(v.created_at) <= args.dateTo)
+    if (args.beforeCreatedAt) {
+      items = items.filter(
+        (v) =>
+          v.created_at < args.beforeCreatedAt ||
+          (v.created_at === args.beforeCreatedAt && v.id < (args.beforeId ?? Infinity)),
+      )
+    }
+    const limit = Number(args.limit) || 50
+    return { items: items.slice(0, limit), retention_days: state.retentionDays }
+  }
+
+  const handlers = {
+    get_runtime_info: () => runtimeInfo(),
+    list_cameras: async () => {
+      await sleep(120)
+      return cameras
+    },
+    start_camera: async (args) => {
+      await sleep(450)
+      state.cameraGen += 1
+      if (args.sourceType === 'cctv') {
+        state.camera = { source: 'cctv' }
+        return {
+          width: args.width,
+          height: args.height,
+          fps: args.fps,
+          deviceLabel: 'CCTV',
+          deviceFallback: false,
+          formatFallback: false,
+          cameraGen: state.cameraGen,
+        }
+      }
+      const found = cameras.find((c) => c.id === args.deviceId)
+      const device = found ?? cameras[0]
+      const fallback = args.width > 1920
+      state.camera = { source: 'usb', device }
+      return {
+        width: fallback ? 1920 : args.width,
+        height: fallback ? 1080 : args.height,
+        fps: fallback ? 30 : args.fps,
+        deviceLabel: device.label,
+        deviceFallback: Boolean(args.deviceId) && !found,
+        formatFallback: fallback,
+        cameraGen: state.cameraGen,
+      }
+    },
+    stop_camera: () => {
+      state.camera = null
+      return null
+    },
+    start_recording: async (args) => {
+      await sleep(250)
+      if (state.recording) throw new Error('กำลังอัดคลิปอยู่แล้ว')
+      if (!state.camera) throw new Error('กล้องยังไม่พร้อม')
+      state.recording = {
+        order: args.order,
+        operator: args.operator,
+        station: args.station,
+        startedAtMs: Date.now(),
+      }
+      return null
+    },
+    stop_recording: async () => {
+      if (!state.recording) throw new Error('ไม่มีคลิปที่กำลังอัด')
+      const rec = state.recording
+      await sleep(900)
+      state.recording = null
+      state.nextId += 1
+      const video = makeVideo(state.nextId, rec.startedAtMs, {
+        order: rec.order,
+        operator: rec.operator,
+        station: rec.station,
+        duration_ms: Date.now() - rec.startedAtMs,
+        pinned: false,
+      })
+      state.videos.push(video)
+      state.diskFreeBytes -= video.bytes
+      return video
+    },
+    list_videos: (args) => listVideos(args),
+    toggle_pin_video: (args) => {
+      const video = state.videos.find((v) => v.id === args.id)
+      if (!video) throw new Error('ไม่พบคลิป')
+      video.pinned = Boolean(args.pinned)
+      return null
+    },
+    open_video_in_explorer: () => null,
+    export_video_as: async (args) => {
+      await sleep(300)
+      return `C:\\Users\\packer\\Desktop\\${String(args.file).split('/').pop()}`
+    },
+    verify_video_integrity: async (args) => {
+      await sleep(600)
+      const video = state.videos.find((v) => v.file === args.file)
+      return {
+        valid: true,
+        expected: video?.sha256 ?? '',
+        actual: video?.sha256 ?? '',
+        recordSignature: video && video.id < 5 ? 'unsigned' : 'valid',
+      }
+    },
+    verify_audit_log: async () => {
+      await sleep(500)
+      return { entries: state.videos.length * 2 + 3, valid: true, firstInvalidId: null, unverifiableEntries: 0 }
+    },
+    pick_video_dir: () => 'E:\\PackingCam\\videos',
+    open_video_dir: () => null,
+    set_video_dir: (args) => {
+      const path = String(args.path ?? '').trim()
+      if (!/^[a-zA-Z]:\\/.test(path)) throw new Error('โฟลเดอร์ต้องเป็น path แบบเต็ม เช่น D:\\PackingCam\\videos')
+      state.videoDir = path
+      return runtimeInfo()
+    },
+    set_work_url: (args) => {
+      state.workUrl = String(args.url ?? '')
+      return runtimeInfo()
+    },
+    set_camera_source: (args) => {
+      if (state.recording) throw new Error('กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนแหล่งสัญญาณกล้อง')
+      const url = String(args.cctvUrl ?? '').trim()
+      if ((args.sourceType === 'cctv' || url) && !/^(rtsps?|https?):\/\/[^/\s]+/i.test(url)) {
+        throw new Error('URL กล้อง CCTV ไม่ถูกต้อง')
+      }
+      state.cameraSource = args.sourceType === 'cctv' ? 'cctv' : 'usb'
+      state.cctvUrl = url
+      return runtimeInfo()
+    },
+    set_recording_policy: (args) => {
+      state.retentionDays = args.retentionDays
+      state.maxRecordingMinutes = args.maxRecordingMinutes
+      state.autoCleanupMinFreeGb = args.autoCleanupMinFreeGb
+      return runtimeInfo()
+    },
+    sync_work_webview: () => null,
+    launch_uninstaller: () => 'กำลังเปิดตัวถอนการติดตั้ง... (mock)',
+    'plugin:event|listen': (args) => {
+      const eventId = nextEventId
+      nextEventId += 1
+      if (!listeners.has(args.event)) listeners.set(args.event, new Map())
+      listeners.get(args.event).set(eventId, args.handler)
+      return eventId
+    },
+    'plugin:event|unlisten': (args) => {
+      listeners.get(args.event)?.delete(args.eventId)
+      return null
+    },
+    'plugin:window|set_theme': (args) => {
+      state.theme = args.value ?? null
+      return null
+    },
+  }
+
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(event, eventId) {
+      listeners.get(event)?.delete(eventId)
+    },
+  }
+
+  window.__TAURI_INTERNALS__ = {
+    metadata: {
+      currentWindow: { label: 'main' },
+      currentWebview: { windowLabel: 'main', label: 'main' },
+    },
+    transformCallback(callback, once = false) {
+      const id = nextCallbackId
+      nextCallbackId += 1
+      callbacks.set(id, (payload) => {
+        if (once) callbacks.delete(id)
+        return callback?.(payload)
+      })
+      return id
+    },
+    unregisterCallback(id) {
+      callbacks.delete(id)
+    },
+    convertFileSrc(path) {
+      return path
+    },
+    async invoke(cmd, args = {}) {
+      state.calls.push({ cmd, args, at: Date.now() })
+      const forced = failNext.get(cmd)
+      if (forced) {
+        failNext.delete(cmd)
+        await sleep(50)
+        throw forced
+      }
+      const handler = handlers[cmd]
+      if (!handler) throw new Error(`mock: unknown command ${cmd}`)
+      return handler(args)
+    },
+  }
+
+  // Console helpers for manual testing, e.g.
+  //   __packingCamMock.emit('camera-disconnected', 'สายกล้องหลุด')
+  //   __packingCamMock.failNext('stop_recording', 'ดิสก์เต็ม')
+  window.__packingCamMock = {
+    state,
+    emit,
+    failNext(cmd, message) {
+      failNext.set(cmd, message)
+    },
+  }
+}

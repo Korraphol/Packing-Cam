@@ -86,6 +86,28 @@
 - [x] S34 อัปเดต `docs/01`, `docs/02`, `docs/03`, `docs/05`, `README.md`, ข้อความ path ใน NSIS, `THIRD_PARTY_NOTICES.md` + notice FFmpeg LGPL, `.gitignore` สำหรับ media/DB/config (G16) — mirror FFmpeg zip ⏸ **ยกเว้น (CCTV)**
 - [ ] ทดสอบบน Windows 10/11 จริงสำหรับงานรอบ 5: ดึงสาย USB ระหว่างอัด, ปิดเครื่อง/Sign out ระหว่างอัด, ถึงเวลาสูงสุด/ดิสก์ใกล้เต็ม, rename ขณะ AV ล็อกไฟล์, DPAPI key + `verify_audit_log`, และหน้าต่างไม่ค้างตอนจบคลิปยาว
 
+## Bug & Code Review — รีวิวรอบ 6 (2026-12-01) — [`docs/11-code-review.md`](docs/11-code-review.md)
+
+- [x] S35 แก้สถานะการอัดของหน้าจอไม่ตรงกับ backend: กันสแกนซ้อนตอนเริ่มอัด (`src/lib/scanMachine.js`), เพิ่ม `activeRecording` ใน `get_runtime_info` แล้ว sync ตอน mount และเมื่อ start/stop ล้มเหลว, ปุ่ม "จบคลิป" เรียก `stopRecordingNow()` โดยตรง, ปิดการ reload (F5/Ctrl+R/Cmd+R/context menu) ของ WebView หลัก (B1)
+- [x] S36 ฟอร์มสแกนรับ Enter เสมอ (ไม่ใช้ `disabled` ของปุ่ม "สแกน" กั้น), ล้างช่องและแจ้งผู้ใช้เมื่อการสแกนไม่ถูกนำไปใช้, คิวการสแกนขณะบันทึกไฟล์, กันรหัสเดียวกันซ้ำในช่วง 1.5 วินาที (B2)
+- [ ] S37 ถอด `MF_MPEG4SINK_MOOV_BEFORE_MDAT` และเพิ่ม `ShutdownBlockReasonCreate`/`Destroy` ขณะอัดแล้ว — ยังเหลือ: วัดเวลา Finalize บน Windows จริงและประเมิน fragmented MP4 (B3)
+- [x] S38 Single-instance guard (`Local\PackingCam_SingleInstance_v1` บน Windows) + `TransactionBehavior::Immediate` สำหรับทุกเส้นทางที่เขียน `audit_log` (B4)
+- [x] S39 กล้อง USB: เลือกรูปแบบภาพจาก `GetNativeMediaType` + fallback พร้อมแจ้ง `formatFallback`, ปฏิเสธแทนการแทนค่าขนาดภาพเงียบ ๆ, ส่ง `input_stride` ของ reader ให้ `IMFSinkWriter` (B5)
+- [x] S40 แสดงประมาณการชั่วโมงที่อัดได้จากพื้นที่ว่าง, เพิ่มตัวเลือกลบคลิปเก่าสุดที่ไม่ได้ปักหมุดเมื่อพื้นที่ต่ำกว่าเกณฑ์ (opt-in `autoCleanupMinFreeGb`), และฟอร์มตั้งค่า `set_recording_policy` ใน UI (B6)
+- [x] S41 CI/release: mirror FFmpeg zip (`deps-ffmpeg-8.1.3` asset) พร้อม fallback, เปลี่ยน audit เป็น `cargo audit` CLI, เพิ่ม `.github/workflows/ci.yml` รัน test + clippy บน `windows-latest` ทุก push/PR (B7)
+- [x] S42 ปุ่ม "เชื่อมต่อกล้องใหม่" บน `CameraPreview` + auto-reconnect หลัง `camera-disconnected`, `recv_timeout` สำหรับ `stop_recording` (60s) และคำสั่งกล้อง (20s) (B8)
+- [x] S43 NSIS hooks: ข้าม `POSTUNINSTALL` ส่วนลบ `video-dir.txt`/ถามลบตั้งค่าเมื่อเป็น silent/`$PassiveMode`/`$UpdateMode` และถามโฟลเดอร์วิดีโอเฉพาะการติดตั้งครั้งแรก (B9)
+- [x] S44 งาน Low: ป้าย "กำลังบันทึกไฟล์" + ตัวจับเวลา, คิวคำสั่งกล้อง + `cameraGen` + ล้าง preview, `config.json` เสีย log + สำรอง `.bad` + `#[serde(default)]`, แยก blocked prefixes ตาม OS, panic hook + `RotatingLogWriter` ระหว่างรัน, ตรวจ `audit_log` pin ก่อนลบ, clamp Range, cursor paging + กรองวันที่/ผู้บันทึก/สถานี + ข้อความ retention แบบไดนามิก, งานเก็บกวาด (ลบโฟลเดอร์ `YYYY/MM/DD` ว่าง, `rfd::set_parent`, `work_webview_lock`, ลบ `open_work_window.toml`, แก้ลิงก์ `README.md`) (B10–B18)
+- [ ] S44b เติมข้อความลิขสิทธิ์จริงใน `LICENSE` และ `src-tauri/LICENSE.rtf` ก่อนแจกจ่ายสาธารณะ (ยังเป็น placeholder ว่างตามที่เจ้าของโปรเจกต์ตั้งใจไว้สำหรับปรับภายหลัง)
+- [x] S45 แยก state machine การสแกน/อัดจาก `App.jsx` ไป `src/lib/scanMachine.js` พร้อม unit test ครอบคลุมฉาก A–G ใน `src/lib/scanMachine.test.js` (B19)
+
+## UI รอบ 7 — Desktop UI + ธีมมืด/สว่าง (2026-12-01)
+
+- [x] S46 ออกแบบ UI ใหม่ทั้งหมดให้เป็นโปรแกรมเดสก์ท็อป: nav rail (สถานี / คลิป / ตั้งค่า), status bar, หน้าคลิปแบบตาราง + แผงเล่น/รายละเอียด (ลูกศร ↑ ↓), หน้าตั้งค่าแบ่งหมวดพร้อมเมนูข้าง, แถบ "กำลังบันทึก" + ปุ่มจบคลิปในทุกหน้า, คีย์ลัด `Ctrl+1/2/3`, controls แบบ Fluent (`src/components/*`, `src/styles.css`)
+- [x] S47 ธีมสว่าง / มืด / ตามระบบ (`src/lib/theme.js`, `src/hooks/useTheme.js`) จำค่าใน `localStorage` และปรับ title bar ของ Windows ตามธีม (`core:window:allow-set-theme`)
+- [x] S48 แก้บัคที่พบระหว่างทดสอบ UI: ภาพ preview ถูก crop (`object-fit: cover` ในกรอบ 4:3), ข้อความ formatFallback แสดง "NaN fps", สลับกลับกล้อง USB ไม่ได้เมื่อช่อง URL CCTV มีค่าไม่ถูกต้อง, ช่องนโยบายว่าง = `0` ผ่าน validation (ปิดการลบอัตโนมัติเงียบ ๆ), การ refresh runtime ทับค่าที่กำลังพิมพ์ในหน้าตั้งค่า, รหัสจากเครื่องสแกนหายเมื่อโฟกัสอยู่ที่ปุ่ม, MJPEG preview ไม่คืน slot เมื่อ unmount + retry เมื่อโหลดภาพไม่ได้, ซ่อนปุ่มเชื่อมต่อใหม่เมื่อยังไม่มี URL CCTV
+- [ ] S49 ทดสอบ UI ใหม่บน Windows 10/11 จริง: title bar เปลี่ยนตามธีม, `work-site` webview วางตรงพื้นที่ทุกขนาดหน้าต่าง + DPI 125–150%, preview ไม่ค้าง/ไม่โดน 429 หลังสลับหน้าไปมา, ฟอนต์ไทย (Segoe UI + Leelawadee UI), เครื่องสแกน USB จริงหลังกดปุ่มต่าง ๆ
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย

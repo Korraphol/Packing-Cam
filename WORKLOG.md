@@ -603,3 +603,52 @@
 - ผลรันจริงหลังแก้ (macOS, Rust 1.100.0): `npm run build` — passed · `npm test` — 11 passed · `cargo test --locked` — 44 passed · `cargo clippy --locked --all-targets -- -D warnings` — passed · `cargo xwin clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed; ลบ `node_modules/`, `dist/`, `src-tauri/target/`, `~/Library/Caches/cargo-xwin`, `~/.cargo/registry` แล้ว
 - re-tag `v1.0.12` และ push เพื่อรัน workflow `Build Windows 64-bit Installer` ใหม่ (ยังไม่มี GitHub Release ของ v1.0.12 ถูกสร้าง)
 - ข้อสังเกต: ขั้นตอน audit นี้จะล้มทุกครั้งที่มี warning ใหม่ที่ไม่อยู่ใน ignore list (crate ถูก yank / advisory ประเภท unmaintained) แม้ไม่มีช่องโหว่ เพราะ job ไม่มีสิทธิ์ `checks: write`
+
+## [2026-12-01] Cursor Agent | Bug & Code Review รอบ 6 (v1.0.12 @ `aa2b6a3`) — รายงานเสร็จ, ยังไม่ได้แก้โค้ด
+
+- อ่าน `RULES.md` → `AGENTS.md` → `TODO.md` แล้วตรวจโค้ดทุกไฟล์ใน `src-tauri/src/`, `src/`, `.github/workflows/build-windows.yml`, `src-tauri/nsis/hooks.nsh`, `tauri.conf.json`, capability และ `docs/01`–`docs/03`, `docs/10`
+- เขียนรายงาน [`docs/11-code-review.md`](docs/11-code-review.md): ข้อค้นพบ `B1–B19` (High 2, Medium 6, Low 11) พร้อมไฟล์/บรรทัด, สถานะหลักฐานรายข้อ และแผนแก้ไข; เพิ่มงาน `S35–S45` ใน `TODO.md` (ยังไม่ติ๊ก); เพิ่มลิงก์รายงานใน `README.md` 1 บรรทัด — **ไม่ได้แก้ source code, ไม่ได้ commit**
+- ข้อค้นพบหลัก: `B1` สถานะการอัดของหน้าจอไม่ตรงกับ backend (สแกนซ้อนตอนเริ่มอัด / reload ระหว่างอัด) → จบคลิปและปิดโปรแกรมไม่ได้; `B2` รหัสสแกนถูกกลืนเมื่อปุ่ม "สแกน" ถูก `disabled` แล้วต่อกับการสแกนครั้งถัดไป → อัดด้วยเลขออเดอร์ผิด; `B7` FFmpeg zip ที่ CI ใช้เป็น autobuild รายวันของ BtbN คาดว่าถูกลบราว 13 ธ.ค. 2026
+- หลักฐานผลรันจริงบน macOS (Rust 1.100.0, Node 26.13.1):
+  - `npm ci --ignore-scripts` — สำเร็จ · `npm test` — 11 passed · `npm audit --audit-level=high` — 0 vulnerabilities · `npm run build` — passed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 44 passed, 0 failed · `cargo clippy --locked --all-targets -- -D warnings` — passed (build ฝั่ง macOS ไม่คอมไพล์โค้ดเฉพาะ Windows)
+  - รัน bundle จาก `npm run build` ใน Google Chrome headless ส่งปุ่มแบบ trusted ผ่าน CDP กับ `__TAURI_INTERNALS__` จำลองที่เลียนแบบ `handle_command`: ฉาก A (สแกน 2 ครั้งใน 400 ms) → กด "จบคลิป"/สแกนซ้ำแล้วส่งแต่ `start_recording`, ไม่มี `stop_recording`; ฉาก B (reload ระหว่างอัด) → หน้าจอ "พร้อมสแกน" ขณะ backend ยังอัด; ฉาก C (สแกนระหว่างบันทึกไฟล์ 2 วินาที) → `start_recording` ด้วย order `ORD-2ORD-2`
+  - ตรวจ template NSIS ที่ฝังใน `@tauri-apps/cli` 2.13.0 ด้วย `strings` (ลำดับ `PageLeaveReinstall` / `Section Uninstall`) และอ่านนโยบายเก็บไฟล์จาก README ของ `BtbN/FFmpeg-Builds` (URL ที่ pin ยังตอบ 200)
+- **ไม่ได้รัน:** `cargo xwin clippy --target x86_64-pc-windows-msvc`, การทดสอบบน Windows 10/11 / กล้อง USB / เครื่องสแกนจริง, ตัวติดตั้ง NSIS จริง — ข้อค้นพบ `B3`, `B5`, `B8`, `B9` และส่วน reload ของ `B1` ยังต้องยืนยันบน Windows; backend ในฉาก A–C เป็นตัวจำลอง ระยะเวลาเป็นค่าที่ตั้งเพื่อทดสอบ
+- ลองทดสอบ Enter ด้วย browser automation ของ IDE ก่อน แต่ปุ่มที่ส่งเป็น synthetic (ฟอร์มควบคุมก็ไม่ submit) จึงไม่นับเป็นหลักฐาน และเปลี่ยนไปใช้ Chrome headless แทน
+- เก็บกวาด: หยุด `vite` dev/preview ที่เปิดไว้ทดสอบ (port 5179/5180), ลบ `node_modules/`, `dist/`, `src-tauri/target/` (รวม `CARGO_HOME` ชั่วคราว, โปรไฟล์ Chrome ชั่วคราว และสคริปต์ทดสอบชั่วคราว) และ `cargo clean` แล้ว
+
+## 2026-12-01 — แก้ไขตามรายงานรีวิวรอบที่ 6 (`docs/11-code-review.md`, B1–B19 / S35–S45)
+- **Frontend (`src/lib/scanMachine.js`, `src/lib/scanMachine.test.js`, `src/App.jsx`, `src/components/CameraPreview.jsx`, `src/lib/api.js`, `src/lib/recordingStatus.js`)**:
+  - แก้ `B1`, `B2`, `B10`, `B19`: แยก state machine การสแกน/อัดไป `src/lib/scanMachine.js` (`idle`/`starting`/`recording`/`stopping`), sync `activeRecording` จาก `get_runtime_info` หลัง reload, ปุ่ม "จบคลิป" เรียก `stopRecordingNow()` โดยตรง, ปิด `F5`/`Ctrl+R`/`Cmd+R`/context menu ใน release build, เอา `disabled` ออกจากปุ่ม "สแกน" เพื่อให้ Enter ทำงานเสมอ + คิวสแกนระหว่างบันทึกไฟล์ + กันยิงซ้ำภายใน 1.5 วินาที, และแสดงป้าย "กำลังบันทึกไฟล์" พร้อมหยุดตัวจับเวลา
+  - แก้ `B8`, `B11`, `B6`, `B17`: ปุ่ม "เชื่อมต่อกล้องใหม่" + auto-reconnect, คิวคำสั่งกล้อง + `cameraGen` + ล้างเฟรม preview เมื่อกล้องปิด, แสดงชั่วโมงอัดที่เหลือ + ฟอร์มตั้งค่านโยบาย (`set_recording_policy`), ค้นหาประวัติจากออเดอร์/ผู้บันทึก/สถานี + กรองวันที่ + cursor pagination (`beforeCreatedAt`, `beforeId`) + รีเฟรชเมื่อได้รับ `videos-imported`
+- **Rust Backend (`config.rs`, `logging.rs`, `db.rs`, `retention.rs`, `media_server.rs`, `recorder.rs`, `commands.rs`, `lib.rs`, `build.rs`, `capabilities/default.json`)**:
+  - แก้ `B3` (ส่วนโค้ด): ถอด `MF_MPEG4SINK_MOOV_BEFORE_MDAT` และเพิ่ม `ShutdownBlockReasonCreate`/`Destroy` ขณะอัด (การวัดเวลา Finalize จริงและประเมิน fMP4 รอทดสอบบน Windows)
+  - แก้ `B4`, `B5`, `B8`, `B12–B16`, `B18`: single-instance mutex (`Local\PackingCam_SingleInstance_v1`), `TransactionBehavior::Immediate` ทุกเส้นทาง `audit_log`, เลือกโหมดกล้อง USB จาก `GetNativeMediaType` + fallback + ส่ง `input_stride` ให้ `IMFSinkWriter`, `recv_timeout` สำหรับคำสั่งกล้อง/จบคลิป, `#[serde(default)]` + สำรอง `config.json.bad`, แยก blocked prefixes ตาม OS, panic hook + `RotatingLogWriter`, ตรวจ `audit_log` pin ก่อนลบ, clamp Range ตาม RFC 9110, ลบโฟลเดอร์ `YYYY/MM/DD` ว่าง, `rfd::set_parent`, `work_webview_lock`, และลบ `open_work_window.toml`
+- **NSIS & CI/Release (`.github/workflows/build-windows.yml`, `.github/workflows/ci.yml`, `src-tauri/nsis/hooks.nsh`)**:
+  - แก้ `B7`, `B9`: mirror ไฟล์ FFmpeg zip ที่ pin ไว้ขึ้น GitHub Release `deps-ffmpeg-8.1.3` (มี fallback ไปยัง BtbN), เปลี่ยน `rustsec/audit-check` เป็น `cargo audit` CLI, เพิ่ม `.github/workflows/ci.yml` สำหรับ push/PR บน `windows-latest`, และปรับ `hooks.nsh` ให้ข้ามการลบ `video-dir.txt`/ถามลบตั้งค่าเมื่อเป็น `$PassiveMode`/`$UpdateMode`/silent
+- **เอกสาร (`docs/03-api.md`, `README.md`, `TODO.md`)**: อัปเดตสัญญา IPC/events, แก้ลิงก์/โครงสร้างใน `README.md` และอัปเดตสถานะ `S35–S45` (เพิ่ม `S44b` เตือนเติมข้อความ `LICENSE`/`LICENSE.rtf` ก่อนแจกจ่ายสาธารณะ)
+
+## [2026-12-01] Claude Code | UI รอบ 7 — ออกแบบหน้าจอใหม่แบบโปรแกรมเดสก์ท็อป + ธีมมืด/สว่าง + แก้บัคที่พบระหว่างทดสอบ — ผ่าน (ยังไม่ได้ทดสอบบน Windows จริง)
+
+- **UI ใหม่ทั้งหมด (`S46`)**: เลิกใช้ header ใหญ่/การ์ดลอยแบบเว็บ เปลี่ยนเป็น nav rail ด้านซ้าย (สถานี / คลิป / ตั้งค่า) + status bar ด้านล่าง; หน้า **สถานี** = เว็บงาน + แผงกล้อง (preview 16:9 แบบ `contain`, ป้าย REC/ตัวจับเวลาที่มุมขวาไม่ทับ overlay ที่ฝังในภาพ, การ์ดสถานะสแกน, ปุ่มจบคลิป, คลิปล่าสุด); หน้า **คลิป** = ตาราง + ตัวกรอง + แผงเล่น/รายละเอียด (ลูกศร ↑ ↓, ส่งออก/ตรวจ SHA-256/ปักหมุด/Explorer); หน้า **ตั้งค่า** = หมวดแบบ Windows Settings พร้อมเมนูข้าง; แถบ "กำลังบันทึก" + ปุ่มจบคลิปเมื่ออยู่หน้าอื่น; คีย์ลัด `Ctrl+1/2/3`; controls แบบ Fluent, ไม่ให้เลือกข้อความของ chrome, ฟอนต์ Segoe UI + Leelawadee UI
+  - ไฟล์ใหม่: `src/components/{NavRail,StatusBar,CapturePanel,HistoryView,VideoDetail,SettingsView,SettingsLayout,InfoBar,Icon}.jsx`, `src/lib/format.js`; เขียนใหม่: `App.jsx`, `styles.css`, `BrowserPanel.jsx`, `CameraPreview.jsx`, `LicenseModal.jsx`, `WorkSiteSettings.jsx`, `AppMaintenanceSettings.jsx`; `recordingStatus.js` เพิ่ม `tone` ให้ผลตรวจลายเซ็น/audit
+- **ธีม (`S47`)**: `src/lib/theme.js` + `src/hooks/useTheme.js` — สว่าง/มืด/ตามระบบ เก็บใน `localStorage` (`packing-cam.theme`), ใช้ก่อน render แรกใน `main.jsx`, CSS tokens ใน `styles.css`, และ `getCurrentWindow().setTheme()` ให้ title bar ของ Windows ตามธีม → เพิ่ม `core:window:allow-set-theme` ใน `src-tauri/capabilities/default.json` (สิทธิ์ core เพิ่ม 1 รายการ, ไม่เพิ่ม command ของแอป)
+- **บัคที่พบและแก้ (`S48`)**:
+  - preview กล้องถูก crop: กรอบ 4:3 + `object-fit: cover` ทำให้ภาพ 16:9 ขาดด้านข้าง ~25% → 16:9 + `contain`
+  - ข้อความ formatFallback ใช้ `actual.frameRate` (backend ส่ง `fps`) → แสดง "NaN fps"
+  - สลับกลับไปกล้อง USB ไม่ได้ถ้าช่อง URL CCTV มีค่าที่ยังพิมพ์ไม่เสร็จ (ส่ง input ดิบให้ `set_camera_source` ซึ่ง validate URL ที่ไม่ว่าง) → ส่ง URL ที่บันทึกไว้แล้วแทน
+  - ฟอร์มนโยบาย: ช่องว่าง → `Number('') = 0` ผ่าน validation → ปิดการลบอัตโนมัติ/ไม่จำกัดเวลาโดยไม่ตั้งใจ → ปฏิเสธค่าว่าง
+  - `refreshRuntimeInfo` (หลังจบคลิป/`videos-imported`) เขียนทับค่าที่กำลังพิมพ์ในช่องโฟลเดอร์/นโยบาย/URL CCTV → sync เฉพาะเมื่อยังไม่ได้แก้
+  - รหัสจากเครื่องสแกนหายเมื่อโฟกัสอยู่ที่ปุ่ม/ไม่มีโฟกัส (เช่นหลังกด "จบคลิป") → คืนโฟกัสช่องสแกนหลังสแกน/จบคลิป และส่งปุ่มตัวอักษรเข้าช่องสแกนเมื่อโฟกัสไม่อยู่ในช่องพิมพ์ (เฉพาะหน้าสถานี, ไม่ใช่ Raw Input ที่ยกเว้นไว้ใน S30)
+  - preview MJPEG: ถอด `src` เมื่อ `<img>` ถูกถอดจาก DOM จริงเพื่อคืน slot (`MAX_MJPEG_STREAMS = 4`) และ retry เมื่อโหลดภาพไม่ได้ (เช่น 429)
+  - ซ่อนปุ่ม "เชื่อมต่อกล้องใหม่" เมื่อเลือก CCTV แต่ยังไม่มี URL; `formatElapsed` แสดง `h:mm:ss` เมื่อเกิน 1 ชม.
+  - พบระหว่างทดสอบโค้ดใหม่และแก้แล้ว: ลบ `src` ใน cleanup ทำให้ภาพแตกใต้ StrictMode, modal license ดึงโฟกัสทุก 0.5 วินาทีระหว่างอัด (onClose เปลี่ยนทุก render), เมนูหมวดตั้งค่าไฮไลต์ผิดหมวดเมื่อคลิกหมวดท้าย ๆ
+- **เครื่องมือทดสอบ**: `src/dev/tauriMock.js` (backend จำลอง โหลดเฉพาะ `import.meta.env.DEV` + `?mock`; ตรวจแล้วไม่อยู่ใน production bundle) + `src/lib/theme.test.js`, `src/lib/format.test.js`
+- **เอกสาร**: `README.md` (ฟีเจอร์หน้าจอ/ธีม, วิธีเปิด `?mock`, โครงสร้าง), `docs/02-architecture.md` (layout/ธีม/การซ่อน `work-site`), `docs/03-api.md` (สิทธิ์ `core:window:allow-set-theme`), `TODO.md` (`S46–S49`)
+- หลักฐานผลรันจริง (macOS, Node + Rust 1.100.0):
+  - `npm test` — 31 passed, 0 failed (เดิม 18)
+  - `npm run build` — passed; `grep 'packingCamMock\|MOCK CAMERA' dist/assets/*.js` = 0
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 51 passed, 0 failed (คอมไพล์ `packing-cam` ใหม่พร้อม capability ที่แก้)
+  - ทดสอบใน browser ของแอป (`npm run dev` + `?mock`) ที่ 1360×860 และ 960×640 ทั้งธีมสว่าง/มืด/ตามระบบ: สแกนเริ่ม/จบคลิปด้วย Enter, สแกนซ้ำเพื่อจบ, พิมพ์ตอนไม่มีโฟกัส → เข้าช่องสแกน, จบคลิปจากแถบในหน้าคลิป, `Ctrl+1/2/3`, ลูกศรเลือกคลิป, ตรวจ SHA-256/ปักหมุด, ค้นหา "Nok", สลับ CCTV↔USB ขณะช่อง URL ไม่ถูกต้อง (`set_camera_source` ได้ `cctvUrl: ""`), validation นโยบาย, จำลอง `camera-disconnected` + `recording-auto-stopped` → แจ้งเตือน + auto-reconnect ใน ~5 วินาที, ตำแหน่ง `sync_work_webview` = x 72 / y 44 / 548×570 และ `visible: false` เมื่ออยู่หน้าอื่น, `set_theme` ถูกเรียกด้วย `light`/`null`, ไม่มี console error
+- **ไม่ได้รัน:** Windows 10/11 จริง (title bar, WebView2, DPI, กล้อง/สแกนเนอร์จริง → `S49`), `cargo clippy`/`cargo xwin clippy` (ไม่ได้แก้โค้ด Rust นอกจาก capability JSON), `npm audit` (ไม่ได้เปลี่ยน dependency); **ไม่ได้ commit**

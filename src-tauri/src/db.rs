@@ -6,7 +6,8 @@ use chrono::{
     DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
     Utc,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -92,6 +93,55 @@ pub struct AuditStatus {
     pub first_invalid_id: Option<i64>,
     /// Entries signed with a rotated key: their chain link is checked but not their MAC.
     pub unverifiable_entries: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VideoQuery {
+    pub search: String,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+    pub before_created_at: Option<String>,
+    pub before_id: Option<i64>,
+}
+
+fn parse_date_bound_utc(raw: &str, exclusive_end: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let target_date = if exclusive_end {
+            date.succ_opt()?
+        } else {
+            date
+        };
+        let naive = target_date.and_hms_opt(0, 0, 0)?;
+        let utc = Local
+            .from_local_datetime(&naive)
+            .earliest()?
+            .with_timezone(&Utc);
+        return Some(utc.to_rfc3339());
+    }
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
+        return Some(parsed.with_timezone(&Utc).to_rfc3339());
+    }
+    None
+}
+
+fn is_pinned_in_audit_tx(conn: &Connection, video_id: i64) -> Result<bool, String> {
+    let latest: Option<String> = conn
+        .query_row(
+            "SELECT action FROM audit_log
+             WHERE video_id = ?1 AND action IN ('pin', 'unpin')
+             ORDER BY id DESC LIMIT 1",
+            params![video_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(latest.as_deref() == Some("pin"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,7 +528,9 @@ impl Database {
     /// record, signs it, and appends a `record` audit entry in one transaction.
     pub fn insert_video(&self, video: &NewVideo) -> Result<VideoRecord, String> {
         let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mac = self.signer.sign(&new_video_message(video));
         tx.execute(
             "INSERT INTO videos (order_code, operator, station, width, height, fps, duration_ms, bytes, rel_path, base_dir, created_at, pinned, sha256, ended_at, record_mac)
@@ -539,7 +591,9 @@ impl Database {
     /// row was added.
     fn insert_if_absent(&self, video: &NewVideo, action: &str, detail: &str) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let mac = self.signer.sign(&new_video_message(video));
         let changed = tx
             .execute(
@@ -589,40 +643,88 @@ impl Database {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<VideoRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let trimmed = query.trim().to_lowercase();
-        let capped = limit.clamp(1, 200) as i64;
-        let capped_offset = offset.min(100_000) as i64;
+        self.query_videos(&VideoQuery {
+            search: query.to_string(),
+            limit,
+            offset,
+            ..VideoQuery::default()
+        })
+    }
 
-        let mut records = Vec::new();
-        if trimmed.is_empty() {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {VIDEO_COLUMNS} FROM videos ORDER BY created_at DESC LIMIT ?1 OFFSET ?2"
-                ))
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![capped, capped_offset], map_video_row)
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                records.push(row.map_err(|e| e.to_string())?);
-            }
-        } else {
+    pub fn query_videos(&self, q: &VideoQuery) -> Result<Vec<VideoRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let trimmed = q.search.trim().to_lowercase();
+        let capped = q.limit.clamp(1, 200) as i64;
+        let capped_offset = q.offset.min(100_000) as i64;
+
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<SqlValue> = Vec::new();
+
+        if !trimmed.is_empty() {
             let like = format!("%{}%", escape_like_pattern(&trimmed));
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {VIDEO_COLUMNS} FROM videos
-                     WHERE LOWER(order_code) LIKE ?1 ESCAPE '\\'
-                     ORDER BY created_at DESC
-                     LIMIT ?2 OFFSET ?3"
-                ))
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![like, capped, capped_offset], map_video_row)
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                records.push(row.map_err(|e| e.to_string())?);
+            clauses.push(
+                "(LOWER(order_code) LIKE ? ESCAPE '\\' OR LOWER(operator) LIKE ? ESCAPE '\\' OR LOWER(station) LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            args.push(SqlValue::Text(like.clone()));
+            args.push(SqlValue::Text(like.clone()));
+            args.push(SqlValue::Text(like));
+        }
+        if let Some(ref raw_from) = q.date_from {
+            if let Some(utc_from) = parse_date_bound_utc(raw_from, false) {
+                clauses.push("created_at >= ?".to_string());
+                args.push(SqlValue::Text(utc_from));
             }
+        }
+        if let Some(ref raw_to) = q.date_to {
+            if let Some(utc_to) = parse_date_bound_utc(raw_to, true) {
+                clauses.push("created_at < ?".to_string());
+                args.push(SqlValue::Text(utc_to));
+            }
+        }
+
+        let use_cursor = q
+            .before_created_at
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+            && q.before_id.is_some();
+
+        if use_cursor {
+            let ts = q.before_created_at.as_deref().unwrap().trim().to_string();
+            let id = q.before_id.unwrap();
+            clauses.push("(created_at < ? OR (created_at = ? AND id < ?))".to_string());
+            args.push(SqlValue::Text(ts.clone()));
+            args.push(SqlValue::Text(ts));
+            args.push(SqlValue::Integer(id));
+        }
+
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+
+        let sql = if use_cursor {
+            args.push(SqlValue::Integer(capped));
+            format!(
+                "SELECT {VIDEO_COLUMNS} FROM videos {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
+            )
+        } else {
+            args.push(SqlValue::Integer(capped));
+            args.push(SqlValue::Integer(capped_offset));
+            format!(
+                "SELECT {VIDEO_COLUMNS} FROM videos {where_sql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+            )
+        };
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_from_iter(args), map_video_row)
+            .map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row.map_err(|e| e.to_string())?);
         }
         Ok(records)
     }
@@ -639,7 +741,9 @@ impl Database {
 
     pub fn set_pinned(&self, id: i64, pinned: bool) -> Result<(), String> {
         let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
         let rel_path: Option<String> = tx
             .query_row(
                 "SELECT rel_path FROM videos WHERE id = ?1",
@@ -668,6 +772,18 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn force_unpin_for_test(&self, id: i64) {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE videos SET pinned = 0 WHERE id = ?1", params![id])
+            .unwrap();
+    }
+
+    pub fn is_effectively_pinned_in_audit(&self, video_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        is_pinned_in_audit_tx(&conn, video_id)
+    }
+
     pub fn list_expired_unpinned(&self, cutoff_iso: &str) -> Result<Vec<ExpiredVideo>, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
@@ -685,10 +801,51 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
-    /// Removes a clip row after its file is gone. Pinned rows are never removed.
+    pub fn list_oldest_unpinned(&self, limit: usize) -> Result<Vec<ExpiredVideo>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let capped = limit.clamp(1, 200) as i64;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, base_dir, rel_path FROM videos
+                 WHERE pinned = 0
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![capped], |row| {
+                Ok(ExpiredVideo {
+                    id: row.get(0)?,
+                    base_dir: row.get(1)?,
+                    rel_path: row.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn distinct_base_dirs(&self) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT base_dir FROM videos WHERE base_dir != ''")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Removes a clip row after its file is gone. Pinned rows (including those pinned in
+    /// the audit log even if the row was altered outside the app) are never removed.
     pub fn delete_video_row(&self, id: i64, action: &str, detail: &str) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if is_pinned_in_audit_tx(&tx, id)? {
+            tracing::warn!("refusing to delete video id={id}: audit log marks it as pinned");
+            return Ok(false);
+        }
         let rel_path: Option<String> = tx
             .query_row(
                 "SELECT rel_path FROM videos WHERE id = ?1 AND pinned = 0",
@@ -715,8 +872,12 @@ impl Database {
         rel_path: &str,
         detail: &str,
     ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        append_audit(&conn, &self.signer, action, video_id, rel_path, detail)
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        append_audit(&tx, &self.signer, action, video_id, rel_path, detail)?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn record_signature(&self, record: &VideoRecord) -> RecordSignature {
@@ -1257,5 +1418,134 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("db-wal"));
         let _ = fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn query_videos_supports_operator_station_dates_and_cursor_paging() {
+        let db = Database::open_in_memory().unwrap();
+        let mut first = sample(
+            "ORD-1",
+            "2026/01/01/1.mp4",
+            "D:\\V",
+            "2026-01-01T10:00:00Z",
+            "a1",
+        );
+        first.operator = "Somchai".to_string();
+        first.station = "PACK-09".to_string();
+        let r1 = db.insert_video(&first).unwrap();
+
+        let r2 = db
+            .insert_video(&sample(
+                "ORD-2",
+                "2026/01/02/2.mp4",
+                "D:\\V",
+                "2026-01-02T10:00:00Z",
+                "a2",
+            ))
+            .unwrap();
+        let r3 = db
+            .insert_video(&sample(
+                "ORD-3",
+                "2026/01/03/3.mp4",
+                "D:\\V",
+                "2026-01-03T10:00:00Z",
+                "a3",
+            ))
+            .unwrap();
+
+        let by_op = db
+            .query_videos(&VideoQuery {
+                search: "somchai".to_string(),
+                limit: 10,
+                ..VideoQuery::default()
+            })
+            .unwrap();
+        assert_eq!(by_op.len(), 1);
+        assert_eq!(by_op[0].id, r1.id);
+
+        let by_station = db
+            .query_videos(&VideoQuery {
+                search: "pack-09".to_string(),
+                limit: 10,
+                ..VideoQuery::default()
+            })
+            .unwrap();
+        assert_eq!(by_station.len(), 1);
+        assert_eq!(by_station[0].id, r1.id);
+
+        let page1 = db
+            .query_videos(&VideoQuery {
+                limit: 1,
+                ..VideoQuery::default()
+            })
+            .unwrap();
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, r3.id);
+
+        // Insert a newer row mid-paging: cursor pagination must not repeat r3.
+        let _r4 = db
+            .insert_video(&sample(
+                "ORD-4",
+                "2026/01/04/4.mp4",
+                "D:\\V",
+                "2026-01-04T10:00:00Z",
+                "a4",
+            ))
+            .unwrap();
+        let page2 = db
+            .query_videos(&VideoQuery {
+                limit: 2,
+                before_created_at: Some(page1[0].created_at.clone()),
+                before_id: Some(page1[0].id),
+                ..VideoQuery::default()
+            })
+            .unwrap();
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0].id, r2.id);
+        assert_eq!(page2[1].id, r1.id);
+
+        let dated = db
+            .query_videos(&VideoQuery {
+                date_from: Some("2026-01-02T00:00:00Z".to_string()),
+                date_to: Some("2026-01-03T00:00:00Z".to_string()),
+                limit: 10,
+                ..VideoQuery::default()
+            })
+            .unwrap();
+        assert_eq!(dated.len(), 1);
+        assert_eq!(dated[0].id, r2.id);
+    }
+
+    #[test]
+    fn delete_video_row_blocks_tampered_unpin_via_audit_log() {
+        let db = Database::open_in_memory().unwrap();
+        let rec = db
+            .insert_video(&sample(
+                "ORD-TAMPER",
+                "2026/01/01/t.mp4",
+                "D:\\V",
+                "2026-01-01T00:00:00Z",
+                "abc",
+            ))
+            .unwrap();
+        db.set_pinned(rec.id, true).unwrap();
+        // Simulate external SQLite tampering flipping pinned back to 0.
+        db.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE videos SET pinned = 0 WHERE id = ?1", params![rec.id])
+            .unwrap();
+
+        assert!(db.is_effectively_pinned_in_audit(rec.id).unwrap());
+        assert!(!db
+            .delete_video_row(rec.id, "retention_delete", "test")
+            .unwrap());
+
+        db.set_pinned(rec.id, false).unwrap();
+        assert!(!db.is_effectively_pinned_in_audit(rec.id).unwrap());
+        assert!(db
+            .delete_video_row(rec.id, "retention_delete", "test")
+            .unwrap());
+        assert!(db.verify_audit_chain().unwrap().valid);
     }
 }

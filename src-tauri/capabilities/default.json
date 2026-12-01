@@ -6,6 +6,7 @@
   "webviews": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-theme",
     "allow-get-runtime-info",
     "allow-list-cameras",
     "allow-start-camera",
@@ -23,6 +24,7 @@
     "allow-set-video-dir",
     "allow-set-work-url",
     "allow-set-camera-source",
+    "allow-set-recording-policy",
     "allow-sync-work-webview",
     "allow-launch-uninstaller"
   ]

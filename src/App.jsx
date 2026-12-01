@@ -1,41 +1,42 @@
 import { listen } from '@tauri-apps/api/event'
 import { useEffect, useRef, useState } from 'react'
-import AppMaintenanceSettings from './components/AppMaintenanceSettings.jsx'
 import BrowserPanel from './components/BrowserPanel.jsx'
-import CameraPreview from './components/CameraPreview.jsx'
+import CapturePanel from './components/CapturePanel.jsx'
+import HistoryView from './components/HistoryView.jsx'
+import Icon from './components/Icon.jsx'
+import InfoBar from './components/InfoBar.jsx'
 import LicenseModal from './components/LicenseModal.jsx'
-import WorkSiteSettings from './components/WorkSiteSettings.jsx'
+import NavRail from './components/NavRail.jsx'
+import SettingsView from './components/SettingsView.jsx'
+import StatusBar from './components/StatusBar.jsx'
+import { useTheme } from './hooks/useTheme.js'
 import {
-  exportVideoAs,
   getRuntimeInfo,
-  launchUninstaller,
   listNativeCameras,
   listVideos,
-  openNativeVideoDir,
-  openVideoInExplorer,
-  pickNativeVideoDir,
-  setCameraSource as persistCameraSource,
-  setVideoDir,
   setWorkUrl as persistWorkUrl,
   startNativeCamera,
   startNativeRecording,
   stopNativeCamera,
   stopNativeRecording,
   togglePinVideo,
-  verifyVideoIntegrity,
 } from './lib/api.js'
-import { validateCctvUrl } from './lib/cctvUrl.js'
+import { formatElapsed, formatFreeSpace, formatVideoFormat } from './lib/format.js'
+import { describeAutoStopReason, formatMaxRecording } from './lib/recordingStatus.js'
 import {
-  describeAutoStopReason,
-  describeRecordSignature,
-  formatMaxRecording,
-} from './lib/recordingStatus.js'
+  createScanController,
+  getCameraStatusText,
+  getScanBannerState,
+} from './lib/scanMachine.js'
 import { isTauriRuntime } from './lib/tauri.js'
+import { toggledThemePreference } from './lib/theme.js'
 import { EFLOW_HOST, clearWorkUrl, loadWorkUrl } from './lib/workUrl.js'
 
 const SETTINGS_STORAGE_KEY = 'packing-cam.settings'
 const HISTORY_PAGE_SIZE = 30
+const RECENT_LIMIT = 8
 const LOW_DISK_WARNING_BYTES = 2 * 1024 * 1024 * 1024
+const VIEW_SHORTCUTS = { 1: 'station', 2: 'history', 3: 'settings' }
 
 const RESOLUTIONS = [
   { id: '720p', label: '720p', width: 1280, height: 720 },
@@ -84,89 +85,156 @@ function saveSettings(settings) {
   }
 }
 
-function formatElapsed(ms) {
-  const total = Math.max(0, Math.floor(ms / 1000))
-  const minutes = String(Math.floor(total / 60)).padStart(2, '0')
-  const seconds = String(total % 60).padStart(2, '0')
-  return `${minutes}:${seconds}`
-}
-
-function formatDate(value) {
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return '-'
-  return date.toLocaleString('th-TH', { dateStyle: 'short', timeStyle: 'short' })
-}
-
-function formatFreeSpace(bytes) {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return ''
-  const gb = bytes / (1024 * 1024 * 1024)
-  return `${gb.toFixed(1)} GB`
+function isTextEntryElement(el) {
+  if (!el || el === document.body) return false
+  if (el.isContentEditable) return true
+  const tag = el.tagName
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (tag !== 'INPUT') return false
+  const type = (el.getAttribute('type') || 'text').toLowerCase()
+  return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file'].includes(type)
 }
 
 export default function App() {
-  const recordingRef = useRef(false)
-  const activeOrderRef = useRef('')
-  const startedAtRef = useRef(0)
-  const processingRef = useRef(false)
-  const handleScanRef = useRef(null)
-  const searchRef = useRef('')
-
+  const theme = useTheme()
+  const [initialSettings] = useState(() => loadSettings())
+  const [view, setView] = useState('station')
+  const [settingsFocus, setSettingsFocus] = useState('')
   const [runtimeInfo, setRuntimeInfo] = useState(null)
   const [runtimeLoaded, setRuntimeLoaded] = useState(false)
   const [cameraSource, setCameraSourceState] = useState('usb')
   const [cctvUrl, setCctvUrl] = useState('')
-  const [cctvUrlInput, setCctvUrlInput] = useState('')
-  const [cameraSourceMessage, setCameraSourceMessage] = useState('')
-  const [cameraSourceError, setCameraSourceError] = useState(false)
-  const [videoDirInput, setVideoDirInput] = useState('')
-  const [videoDirMessage, setVideoDirMessage] = useState('')
-  const [videoDirError, setVideoDirError] = useState(false)
   const [licenseOpen, setLicenseOpen] = useState(false)
-  const [initialSettings] = useState(() => loadSettings())
-  const [ready, setReady] = useState(false)
-  const [error, setError] = useState('')
-  const [scanNotice, setScanNotice] = useState('')
-  const [recording, setRecording] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [activeOrder, setActiveOrder] = useState('')
   const [elapsed, setElapsed] = useState(0)
-  const [lastVideo, setLastVideo] = useState(null)
-  const [verifyResult, setVerifyResult] = useState(null)
-  const [verifying, setVerifying] = useState(false)
-  const [exportMessage, setExportMessage] = useState('')
   const [devices, setDevices] = useState([])
   const [deviceId, setDeviceId] = useState(initialSettings.deviceId)
   const [restartToken, setRestartToken] = useState(0)
+  const [cameraDisconnected, setCameraDisconnected] = useState(false)
+  const [reconnecting, setReconnecting] = useState(false)
   const [manualCode, setManualCode] = useState('')
   const [operator, setOperator] = useState(initialSettings.operator)
   const [station, setStation] = useState(initialSettings.station)
   const [resolutionId, setResolutionId] = useState(initialSettings.resolutionId)
   const [fps, setFps] = useState(initialSettings.fps)
-  const [activeTab, setActiveTab] = useState('capture')
   const [workUrl, setWorkUrl] = useState('')
   const [actualVideo, setActualVideo] = useState(null)
   const [search, setSearch] = useState('')
+  const [dateFrom, setDateFrom] = useState('')
+  const [dateTo, setDateTo] = useState('')
   const [history, setHistory] = useState([])
   const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
+  const [recent, setRecent] = useState([])
+  const [selectedVideo, setSelectedVideo] = useState(null)
+
+  const operatorRef = useRef(operator)
+  const stationRef = useRef(station)
+  const searchRef = useRef(search)
+  const dateFromRef = useRef(dateFrom)
+  const dateToRef = useRef(dateTo)
+  const viewRef = useRef(view)
+  const licenseOpenRef = useRef(licenseOpen)
+  const scanInputRef = useRef(null)
+  const cameraQueueRef = useRef(Promise.resolve())
+  const reconnectAttemptsRef = useRef(0)
+
+  const controllerRef = useRef(null)
+  const [scanState, setScanState] = useState(() => ({
+    phase: 'idle',
+    activeOrder: '',
+    startedAt: 0,
+    queuedOrder: '',
+    ready: false,
+    error: '',
+    notice: '',
+    lastVideo: null,
+  }))
+
+  if (!controllerRef.current) {
+    controllerRef.current = createScanController({
+      startRecording: (order) =>
+        startNativeRecording({
+          order,
+          operator: operatorRef.current,
+          station: stationRef.current,
+        }),
+      stopRecording: () => stopNativeRecording(),
+      getRuntimeInfo: () => getRuntimeInfo(),
+      onStateChange: (next) => setScanState(next),
+      onClipSaved: async () => {
+        await Promise.all([refreshAllLists(), refreshRuntimeInfo()])
+      },
+    })
+  }
+  const controller = controllerRef.current
+
+  const ready = scanState.ready
+  const recording = scanState.phase === 'recording'
+  const starting = scanState.phase === 'starting'
+  const saving = scanState.phase === 'stopping'
+  const busyRecording = recording || starting || saving
+  const activeOrder = scanState.activeOrder
+  const error = scanState.error
+  const scanNotice = scanState.notice
+  const lastVideo = scanState.lastVideo
+
+  const setReady = (next) => controller.setReady(next)
+  const setError = (msg) => controller.setError(msg)
+  const setScanNotice = (msg) => controller.setNotice(msg)
 
   useEffect(() => {
     saveSettings({ deviceId, operator, station, resolutionId, fps })
+    operatorRef.current = operator
+    stationRef.current = station
   }, [deviceId, operator, station, resolutionId, fps])
 
   useEffect(() => {
     searchRef.current = search
-  }, [search])
+    dateFromRef.current = dateFrom
+    dateToRef.current = dateTo
+  }, [search, dateFrom, dateTo])
+
+  useEffect(() => {
+    viewRef.current = view
+    licenseOpenRef.current = licenseOpen
+  }, [view, licenseOpen])
+
+  function focusScanInput() {
+    // Barcode scanners type into whatever has focus; keep the scan field focused.
+    requestAnimationFrame(() => {
+      if (viewRef.current === 'station' && !licenseOpenRef.current) {
+        scanInputRef.current?.focus()
+      }
+    })
+  }
+
+  function navigate(nextView, focusSection = '') {
+    setSettingsFocus(nextView === 'settings' ? focusSection : '')
+    setView(nextView)
+  }
+
+  useEffect(() => {
+    if (view === 'station') focusScanInput()
+  }, [view])
 
   async function refreshRuntimeInfo() {
     try {
       const info = await getRuntimeInfo()
       setRuntimeInfo(info)
-      setVideoDirInput(info.videoDir || '')
       setCameraSourceState(info.cameraSource === 'cctv' ? 'cctv' : 'usb')
       setCctvUrl(info.cctvUrl || '')
-      setCctvUrlInput(info.cctvUrl || '')
+      controller.syncFromRuntimeInfo(info)
+      if (info.activeRecording) {
+        setActualVideo((prev) =>
+          prev ?? {
+            width: info.activeRecording.width,
+            height: info.activeRecording.height,
+            frameRate: info.activeRecording.fps,
+            label: info.activeRecording.deviceLabel || '',
+          },
+        )
+      }
       if (info.workUrl) {
         setWorkUrl(info.workUrl)
         clearWorkUrl()
@@ -199,6 +267,64 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    const handleBeforeUnload = (event) => {
+      if (controller.getState().phase !== 'idle') {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+    }
+
+    const handleKeyDown = (event) => {
+      const key = event.key
+      const mod = event.ctrlKey || event.metaKey
+
+      if (
+        !import.meta.env.DEV &&
+        (key === 'F5' || (mod && (key === 'r' || key === 'R')))
+      ) {
+        event.preventDefault()
+        return
+      }
+
+      if (mod && !event.altKey && !event.shiftKey && VIEW_SHORTCUTS[key]) {
+        event.preventDefault()
+        if (!licenseOpenRef.current) navigate(VIEW_SHORTCUTS[key])
+        return
+      }
+
+      // A scan that arrives while focus is on a button (e.g. right after clicking
+      // "จบคลิป") would otherwise be lost: send printable keys to the scan field.
+      if (
+        viewRef.current === 'station' &&
+        !licenseOpenRef.current &&
+        !mod &&
+        !event.altKey &&
+        key.length === 1 &&
+        !isTextEntryElement(document.activeElement)
+      ) {
+        scanInputRef.current?.focus()
+      }
+    }
+
+    const handleContextMenu = (event) => {
+      if (!isTextEntryElement(event.target) && !event.target?.closest?.('.selectable')) {
+        event.preventDefault()
+      }
+    }
+
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    window.addEventListener('keydown', handleKeyDown)
+    if (!import.meta.env.DEV) {
+      window.addEventListener('contextmenu', handleContextMenu)
+    }
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload)
+      window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('contextmenu', handleContextMenu)
+    }
+  }, [controller])
+
+  useEffect(() => {
     if (!isTauriRuntime()) return undefined
     const unlisteners = []
     let cancelled = false
@@ -217,15 +343,17 @@ export default function App() {
 
     subscribe('recording-close-blocked', () => {
       setError('กรุณาจบคลิปที่กำลังอัดอยู่ก่อนปิดโปรแกรม เพื่อป้องกันไฟล์เสียหาย')
-      setActiveTab('capture')
+      setLicenseOpen(false)
+      navigate('station')
     })
 
     subscribe('camera-disconnected', (event) => {
       setReady(false)
+      setCameraDisconnected(true)
       setError(
         typeof event.payload === 'string' && event.payload
           ? event.payload
-          : 'สัญญาณกล้องขาดการเชื่อมต่อ กรุณาตรวจสอบกล้องแล้วกดลองใหม่',
+          : 'สัญญาณกล้องขาดการเชื่อมต่อ กรุณาตรวจสอบกล้องแล้วกด เชื่อมต่อกล้องใหม่',
       )
     })
 
@@ -233,23 +361,13 @@ export default function App() {
     subscribe('recording-auto-stopped', (event) => {
       const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
       const reasonText = describeAutoStopReason(payload.reason)
-      recordingRef.current = false
-      activeOrderRef.current = ''
-      processingRef.current = false
-      setRecording(false)
-      setSaving(false)
-      setActiveOrder('')
-      setActiveTab('capture')
-      if (payload.video) {
-        selectVideo(payload.video)
-        setScanNotice(`${reasonText} — บันทึกคลิป ${payload.video.order} แล้ว`)
-      } else {
-        setScanNotice('')
-      }
-      if (payload.error) {
-        setError(`${reasonText}: ${payload.error}`)
-      }
-      void refreshHistory(searchRef.current, 0, false)
+      controller.handleAutoStopped({
+        reasonText,
+        video: payload.video ?? null,
+        error: payload.error ?? '',
+      })
+      navigate('station')
+      void refreshAllLists()
       void refreshRuntimeInfo()
     })
 
@@ -257,6 +375,11 @@ export default function App() {
       if (typeof event.payload === 'string' && event.payload) {
         setError(event.payload)
       }
+    })
+
+    subscribe('videos-imported', () => {
+      void refreshAllLists()
+      void refreshRuntimeInfo()
     })
 
     return () => {
@@ -267,9 +390,16 @@ export default function App() {
 
   useEffect(() => {
     if (!runtimeLoaded) return undefined
+    if (controller.getState().phase === 'recording') {
+      // Reloaded while backend is still recording: keep active camera & recording intact.
+      return undefined
+    }
     let cancelled = false
 
-    async function start() {
+    const task = cameraQueueRef.current.then(async () => {
+      if (cancelled || controller.getState().phase === 'recording') return
+      let startedGen = null
+      setReconnecting(true)
       setReady(false)
       setError('')
 
@@ -278,7 +408,7 @@ export default function App() {
 
         if (cameraSource === 'cctv') {
           if (!cctvUrl) {
-            setError('กรุณาใส่ URL ของกล้อง CCTV ในแท็บ ตั้งค่า แล้วกดบันทึกและเชื่อมต่อ')
+            setError('ยังไม่ได้ตั้งค่า URL ของกล้อง CCTV — ไปที่ ตั้งค่า → กล้อง แล้วกด บันทึกและเชื่อมต่อ')
             return
           }
           const actual = await startNativeCamera({
@@ -289,8 +419,9 @@ export default function App() {
             sourceType: 'cctv',
             cctvUrl,
           })
+          startedGen = actual.cameraGen ?? null
           if (cancelled) {
-            void stopNativeCamera().catch(() => {})
+            void stopNativeCamera(startedGen).catch(() => {})
             return
           }
           setActualVideo({
@@ -298,6 +429,8 @@ export default function App() {
             height: actual.height,
             frameRate: actual.fps,
           })
+          setCameraDisconnected(false)
+          reconnectAttemptsRef.current = 0
           setReady(true)
           return
         }
@@ -314,8 +447,9 @@ export default function App() {
           sourceType: 'usb',
           cctvUrl: '',
         })
+        startedGen = actual.cameraGen ?? null
         if (cancelled) {
-          void stopNativeCamera().catch(() => {})
+          void stopNativeCamera(startedGen).catch(() => {})
           return
         }
         setActualVideo({
@@ -326,44 +460,87 @@ export default function App() {
         })
         if (actual.deviceFallback) {
           setScanNotice(
-            `ไม่พบกล้องที่เลือกไว้ จึงใช้ "${actual.deviceLabel || 'กล้องตัวแรก'}" แทน — กรุณาตรวจสอบมุมกล้องหรือเลือกกล้องใหม่ในแท็บ ตั้งค่า`,
+            `ไม่พบกล้องที่เลือกไว้ จึงใช้ "${actual.deviceLabel || 'กล้องตัวแรก'}" แทน — กรุณาตรวจสอบมุมกล้องหรือเลือกกล้องใหม่ใน ตั้งค่า → กล้อง`,
+          )
+        } else if (actual.formatFallback) {
+          setScanNotice(
+            `กล้องไม่รองรับความละเอียด/FPS ที่เลือก จึงปรับเป็น ${actual.width}×${actual.height} ${Math.round(actual.fps)} fps อัตโนมัติ`,
           )
         }
+        setCameraDisconnected(false)
+        reconnectAttemptsRef.current = 0
         setReady(true)
       } catch (err) {
         if (!cancelled) {
           setError(`เปิดกล้องไม่ได้: ${err.message}`)
         }
+      } finally {
+        setReconnecting(false)
       }
-    }
+    })
 
-    start()
+    cameraQueueRef.current = task.catch(() => {})
     return () => {
       cancelled = true
-      void stopNativeCamera().catch(() => {})
+      if (controller.getState().phase === 'idle') {
+        cameraQueueRef.current = cameraQueueRef.current
+          .then(() => stopNativeCamera(null).catch(() => {}))
+          .catch(() => {})
+      }
     }
   }, [runtimeLoaded, cameraSource, cctvUrl, deviceId, restartToken, resolutionId, fps])
 
   useEffect(() => {
+    if (!cameraDisconnected || busyRecording || ready) return undefined
+    if (reconnectAttemptsRef.current >= 6) return undefined
+    const timer = setTimeout(() => {
+      reconnectAttemptsRef.current += 1
+      setRestartToken((v) => v + 1)
+    }, 5000)
+    return () => clearTimeout(timer)
+  }, [cameraDisconnected, busyRecording, ready, restartToken])
+
+  useEffect(() => {
     if (!recording) {
-      setElapsed(0)
-      return
+      if (scanState.phase === 'idle') {
+        setElapsed(0)
+      }
+      return undefined
     }
 
+    setElapsed(Date.now() - scanState.startedAt)
     const timer = setInterval(() => {
-      setElapsed(Date.now() - startedAtRef.current)
+      setElapsed(Date.now() - scanState.startedAt)
     }, 500)
 
     return () => clearInterval(timer)
-  }, [recording])
+  }, [recording, scanState.phase, scanState.startedAt])
 
-  async function refreshHistory(query = '', offset = 0, append = false) {
+  async function refreshHistory(
+    query = '',
+    from = '',
+    to = '',
+    cursor = null,
+    append = false,
+  ) {
     setHistoryLoading(true)
     setHistoryError('')
     try {
-      const data = await listVideos(query, HISTORY_PAGE_SIZE, offset)
+      const data = await listVideos({
+        order: query,
+        dateFrom: from || null,
+        dateTo: to || null,
+        limit: HISTORY_PAGE_SIZE,
+        offset: 0,
+        beforeCreatedAt: append && cursor ? cursor.created_at : null,
+        beforeId: append && cursor ? cursor.id : null,
+      })
       const items = data.items ?? []
-      setHistory((prev) => (append ? [...prev, ...items] : items))
+      setHistory((prev) => {
+        if (!append) return items
+        const seen = new Set(prev.map((item) => item.id))
+        return [...prev, ...items.filter((item) => !seen.has(item.id))]
+      })
       setHistoryHasMore(items.length === HISTORY_PAGE_SIZE)
     } catch (err) {
       setHistoryError(err.message)
@@ -372,86 +549,41 @@ export default function App() {
     }
   }
 
+  async function refreshRecent() {
+    try {
+      const data = await listVideos({ order: '', limit: RECENT_LIMIT, offset: 0 })
+      setRecent(data.items ?? [])
+    } catch {
+      // The history view reports list errors; the recent list just keeps its last state.
+    }
+  }
+
+  function refreshAllLists() {
+    return Promise.all([
+      refreshHistory(searchRef.current, dateFromRef.current, dateToRef.current, null, false),
+      refreshRecent(),
+    ])
+  }
+
   useEffect(() => {
-    void refreshHistory('', 0, false)
+    void refreshAllLists()
   }, [])
 
-  function selectVideo(video) {
-    setLastVideo(video)
-    setVerifyResult(null)
-    setExportMessage('')
+  async function handleTogglePin(video) {
+    const nextPinned = !video.pinned
+    await togglePinVideo(video.id, nextPinned)
+    const patch = (item) => (item.id === video.id ? { ...item, pinned: nextPinned } : item)
+    setHistory((prev) => prev.map(patch))
+    setRecent((prev) => prev.map(patch))
+    setSelectedVideo((prev) => (prev && prev.id === video.id ? { ...prev, pinned: nextPinned } : prev))
+    const last = controller.getState().lastVideo
+    if (last && last.id === video.id) controller.setLastVideo({ ...last, pinned: nextPinned })
   }
 
-  async function handleScan(rawValue) {
-    const code = String(rawValue ?? '').trim()
-    if (!code || processingRef.current) return
-
-    if (recordingRef.current) {
-      setScanNotice('')
-      processingRef.current = true
-      setSaving(true)
-
-      try {
-        const data = await stopNativeRecording()
-        selectVideo(data)
-        await refreshHistory(search, 0, false)
-        await refreshRuntimeInfo()
-      } catch (err) {
-        setError(err.message)
-      } finally {
-        recordingRef.current = false
-        setRecording(false)
-        setSaving(false)
-        setActiveOrder('')
-        activeOrderRef.current = ''
-        processingRef.current = false
-      }
-      return
-    }
-
-    if (!ready) {
-      setError('กล้องยังไม่พร้อม — รอสักครู่แล้วลองใหม่')
-      return
-    }
-
-    try {
-      await startNativeRecording({
-        order: code,
-        operator,
-        station,
-      })
-      activeOrderRef.current = code
-      startedAtRef.current = Date.now()
-      recordingRef.current = true
-      setActiveOrder(code)
-      setRecording(true)
-      setSaving(false)
-      setScanNotice('')
-      setError('')
-    } catch (err) {
-      activeOrderRef.current = ''
-      recordingRef.current = false
-      setError(`เริ่มบันทึกไม่สำเร็จ: ${err.message}`)
-    }
+  function openVideo(video) {
+    setSelectedVideo(video)
+    navigate('history')
   }
-
-  handleScanRef.current = handleScan
-
-  const statusText = !ready
-    ? 'กำลังรอกล้อง'
-    : recording
-      ? `กำลังบันทึก ${activeOrder}`
-      : saving
-        ? 'กำลังบันทึกไฟล์...'
-        : 'กล้องพร้อม'
-
-  const allowedWorkHosts = runtimeInfo?.allowedWorkHosts?.length
-    ? runtimeInfo.allowedWorkHosts
-    : [EFLOW_HOST]
-
-  const isLowDisk =
-    typeof runtimeInfo?.diskFreeBytes === 'number' &&
-    runtimeInfo.diskFreeBytes < LOW_DISK_WARNING_BYTES
 
   async function handleSaveWorkUrl(value) {
     const next = await persistWorkUrl(value)
@@ -462,675 +594,250 @@ export default function App() {
     return saved
   }
 
+  function stopRecording() {
+    void controller.stopRecordingNow().finally(() => focusScanInput())
+  }
+
+  function submitScan() {
+    const code = manualCode.trim()
+    setManualCode('')
+    if (code) void controller.submitScan(code)
+    focusScanInput()
+  }
+
+  const elapsedText = formatElapsed(elapsed)
+  const banner = getScanBannerState({
+    phase: scanState.phase,
+    activeOrder,
+    queuedOrder: scanState.queuedOrder,
+  })
+
+  const cameraState = recording
+    ? 'recording'
+    : starting || saving
+      ? 'busy'
+      : ready
+        ? 'ready'
+        : error
+          ? 'error'
+          : 'waiting'
+  let statusText = getCameraStatusText({ ready, phase: scanState.phase, activeOrder })
+  if (cameraState === 'error') statusText = 'กล้องไม่พร้อม'
+  if (recording) statusText = `${statusText} · ${elapsedText}`
+
+  const allowedWorkHosts = runtimeInfo?.allowedWorkHosts?.length
+    ? runtimeInfo.allowedWorkHosts
+    : [EFLOW_HOST]
+
+  const isLowDisk =
+    typeof runtimeInfo?.diskFreeBytes === 'number' &&
+    runtimeInfo.diskFreeBytes < LOW_DISK_WARNING_BYTES
+
+  const previewProps = {
+    previewUrl: runtimeInfo?.previewUrl || '',
+    ready,
+    error,
+    // Reconnecting a CCTV source without a saved URL would only fail again.
+    onReconnect: !busyRecording && !(cameraSource === 'cctv' && !cctvUrl)
+      ? () => {
+          reconnectAttemptsRef.current = 0
+          setRestartToken((v) => v + 1)
+        }
+      : null,
+    reconnecting,
+    formatLabel: formatVideoFormat(actualVideo),
+  }
+
+  const cameraSettings = {
+    cameraSource,
+    cctvUrl,
+    devices,
+    deviceId,
+    onDeviceChange: setDeviceId,
+    resolutionId,
+    onResolutionChange: setResolutionId,
+    fps,
+    onFpsChange: setFps,
+    resolutions: RESOLUTIONS,
+    fpsOptions: FPS_OPTIONS,
+    actualVideo,
+    onRestartCamera: () => {
+      reconnectAttemptsRef.current = 0
+      setRestartToken((value) => value + 1)
+    },
+    onSourceApplied: ({ source, url, restart = false }) => {
+      setCameraSourceState(source)
+      if (source === 'cctv') setCctvUrl(url ?? '')
+      if (restart) setRestartToken((value) => value + 1)
+    },
+  }
+
   return (
-    <main className="app">
-      <header className="header">
-        <div>
-          <p className="eyebrow">PACKING STATION · DESKTOP</p>
-          <h1>Packing Cam</h1>
-          <p className="muted">สแกนบาร์โค้ด/QR เพื่อเริ่มและจบคลิปแพ็ก</p>
-        </div>
-      </header>
+    <div className="app-shell">
+      <NavRail
+        view={view}
+        onNavigate={(next) => navigate(next)}
+        recording={busyRecording}
+        resolvedTheme={theme.resolved}
+        onToggleTheme={() => theme.setPreference(toggledThemePreference(theme.resolved))}
+      />
 
-      <section className="layout">
-        <div className="main-column">
-          <BrowserPanel url={workUrl} allowedHosts={allowedWorkHosts} hidden={licenseOpen} />
-        </div>
-
-        <div className="side-column">
-          <div className="card camera-card">
-            <div className="tabbar">
-              <button
-                type="button"
-                className={activeTab === 'capture' ? 'tab active' : 'tab'}
-                onClick={() => setActiveTab('capture')}
-              >
-                กล้อง
-              </button>
-              <button
-                type="button"
-                className={activeTab === 'settings' ? 'tab active' : 'tab'}
-                onClick={() => setActiveTab('settings')}
-              >
-                ตั้งค่า
-              </button>
-            </div>
-
-            <div className="camera-status-row">
-              <span className="camera-status-label">สถานะกล้อง</span>
-              <span className={`status ${ready ? 'status-ok' : ''}`}>{statusText}</span>
-            </div>
-
-            {isLowDisk && (
-              <p className="disk-warning">
-                พื้นที่ดิสก์คงเหลือต่ำ ({formatFreeSpace(runtimeInfo.diskFreeBytes)}) —
-                กรุณาเคลียร์พื้นที่ก่อนอัดคลิปเพิ่ม
-              </p>
-            )}
-
-            <CameraPreview previewUrl={runtimeInfo?.previewUrl || ''} ready={ready} error={error} />
-
-            {activeTab === 'settings' && (
-              <div className="settings-pane">
-                {recording && (
-                  <div className="settings-recording-banner">
-                    <span>
-                      กำลังบันทึก {activeOrder} ({formatElapsed(elapsed)})
-                    </span>
-                    <button
-                      type="button"
-                      className="danger small"
-                      disabled={saving}
-                      onClick={() => handleScanRef.current?.(activeOrder)}
-                    >
-                      จบคลิป
-                    </button>
-                  </div>
-                )}
-
-                <WorkSiteSettings
-                  url={workUrl}
-                  allowedHosts={allowedWorkHosts}
-                  onSave={handleSaveWorkUrl}
-                />
-
-                <section className="camera-source-settings">
-                  <div className="work-site-head">
-                    <h3>แหล่งสัญญาณกล้อง</h3>
-                    <span className="work-site-saved">
-                      {cameraSource === 'cctv' ? 'CCTV URL' : 'USB / เว็บแคม'}
-                    </span>
-                  </div>
-                  <div className="camera-source-toggle">
-                    <button
-                      type="button"
-                      className={cameraSource === 'usb' ? 'tab active' : 'tab'}
-                      disabled={recording || saving}
-                      onClick={async () => {
-                        setCameraSourceMessage('')
-                        setCameraSourceError(false)
-                        try {
-                          const next = await persistCameraSource('usb', cctvUrlInput)
-                          setRuntimeInfo(next)
-                          setCameraSourceState('usb')
-                          setCameraSourceMessage('เปลี่ยนเป็นกล้อง USB / เว็บแคมแล้ว')
-                        } catch (err) {
-                          setCameraSourceError(true)
-                          setCameraSourceMessage(err.message)
-                        }
-                      }}
-                    >
-                      กล้อง USB / เว็บแคม
-                    </button>
-                    <button
-                      type="button"
-                      className={cameraSource === 'cctv' ? 'tab active' : 'tab'}
-                      disabled={recording || saving}
-                      onClick={async () => {
-                        setCameraSourceMessage('')
-                        setCameraSourceError(false)
-                        const normalized = validateCctvUrl(cctvUrlInput)
-                        if (!normalized) {
-                          setCameraSourceState('cctv')
-                          setCctvUrl('')
-                          return
-                        }
-                        try {
-                          const next = await persistCameraSource('cctv', normalized)
-                          setRuntimeInfo(next)
-                          setCameraSourceState('cctv')
-                          setCctvUrl(next.cctvUrl || normalized)
-                          setCctvUrlInput(next.cctvUrl || normalized)
-                          setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
-                        } catch (err) {
-                          setCameraSourceError(true)
-                          setCameraSourceMessage(err.message)
-                        }
-                      }}
-                    >
-                      กล้อง CCTV (URL)
-                    </button>
-                  </div>
-
-                  {cameraSource === 'cctv' && (
-                    <form
-                      className="work-site-form"
-                      onSubmit={async (event) => {
-                        event.preventDefault()
-                        setCameraSourceMessage('')
-                        setCameraSourceError(false)
-                        const normalized = validateCctvUrl(cctvUrlInput)
-                        if (!normalized) {
-                          setCameraSourceError(true)
-                          setCameraSourceMessage(
-                            'URL ไม่ถูกต้อง (รองรับ rtsp://, rtsps://, http://, https:// และห้ามใช้ localhost)',
-                          )
-                          return
-                        }
-                        try {
-                          const next = await persistCameraSource('cctv', normalized)
-                          setRuntimeInfo(next)
-                          setCameraSourceState('cctv')
-                          setCctvUrl(next.cctvUrl || normalized)
-                          setCctvUrlInput(next.cctvUrl || normalized)
-                          setRestartToken((v) => v + 1)
-                          setCameraSourceMessage('บันทึกและเชื่อมต่อกล้อง CCTV แล้ว')
-                        } catch (err) {
-                          setCameraSourceError(true)
-                          setCameraSourceMessage(err.message)
-                        }
-                      }}
-                    >
-                      <label>
-                        URL กล้อง CCTV (RTSP / HTTP)
-                        <input
-                          value={cctvUrlInput}
-                          disabled={recording || saving}
-                          onChange={(event) => {
-                            setCctvUrlInput(event.target.value)
-                            setCameraSourceMessage('')
-                            setCameraSourceError(false)
-                          }}
-                          placeholder="rtsp://192.168.1.100:554/stream1"
-                          autoComplete="off"
-                          spellCheck="false"
-                        />
-                      </label>
-                      <div className="work-site-actions">
-                        <button
-                          className="primary small"
-                          type="submit"
-                          disabled={recording || saving || !cctvUrlInput.trim()}
-                        >
-                          บันทึกและเชื่อมต่อ
-                        </button>
-                        <button
-                          className="secondary small"
-                          type="button"
-                          disabled={recording || saving || !cctvUrl}
-                          onClick={() => setRestartToken((value) => value + 1)}
-                        >
-                          เชื่อมต่อใหม่
-                        </button>
-                      </div>
-                    </form>
-                  )}
-
-                  {cameraSourceMessage && (
-                    <p className={cameraSourceError ? 'result result-error' : 'work-site-ok'}>
-                      {cameraSourceMessage}
-                    </p>
-                  )}
-                </section>
-
-                {cameraSource === 'usb' && (
-                  <div className="camera-toolbar">
-                    <label>
-                      กล้อง
-                      <select
-                        value={deviceId}
-                        disabled={recording || saving}
-                        onChange={(event) => setDeviceId(event.target.value)}
-                      >
-                        <option value="">อัตโนมัติ</option>
-                        {devices.map((device, index) => (
-                          <option key={device.deviceId || index} value={device.deviceId}>
-                            {device.label || `กล้อง ${index + 1}`}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <button
-                      className="secondary small"
-                      disabled={recording || saving}
-                      onClick={() => setRestartToken((value) => value + 1)}
-                    >
-                      ลองใหม่
-                    </button>
-                  </div>
-                )}
-
-                <div className="capture-settings">
-                  <label>
-                    ความละเอียด
-                    <select
-                      value={resolutionId}
-                      disabled={recording || saving}
-                      onChange={(event) => setResolutionId(event.target.value)}
-                    >
-                      {RESOLUTIONS.map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.label} ({item.width}×{item.height})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    FPS
-                    <select
-                      value={fps}
-                      disabled={recording || saving}
-                      onChange={(event) => setFps(Number(event.target.value))}
-                    >
-                      {FPS_OPTIONS.map((value) => (
-                        <option key={value} value={value}>
-                          {value} fps
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <span className="actual-video">
-                    {actualVideo
-                      ? `${actualVideo.label ? `${actualVideo.label} · ` : ''}${actualVideo.width}×${actualVideo.height} · ${Math.round(actualVideo.frameRate)} fps`
-                      : 'ยังไม่ทราบค่าจริง'}
-                  </span>
-                </div>
-
-                <div className="meta-fields">
-                  <label>
-                    ผู้บันทึก
-                    <input
-                      value={operator}
-                      disabled={recording || saving}
-                      onChange={(event) => setOperator(event.target.value)}
-                      placeholder="ชื่อ/รหัสพนักงาน"
-                    />
-                  </label>
-                  <label>
-                    สถานี
-                    <input
-                      value={station}
-                      disabled={recording || saving}
-                      onChange={(event) => setStation(event.target.value)}
-                      placeholder="PACK-01"
-                    />
-                  </label>
-                </div>
-
-                <section className="storage-settings">
-                  <div className="work-site-head">
-                    <h3>ที่เก็บไฟล์วิดีโอ</h3>
-                    {typeof runtimeInfo?.diskFreeBytes === 'number' && (
-                      <span className="work-site-saved">
-                        ว่าง {formatFreeSpace(runtimeInfo.diskFreeBytes)}
-                      </span>
-                    )}
-                  </div>
-                  <form
-                    className="work-site-form"
-                    onSubmit={async (event) => {
-                      event.preventDefault()
-                      setVideoDirMessage('')
-                      setVideoDirError(false)
-                      try {
-                        const next = await setVideoDir(videoDirInput)
-                        setRuntimeInfo(next)
-                        setVideoDirInput(next.videoDir || '')
-                        setVideoDirMessage('บันทึกโฟลเดอร์เก็บวิดีโอแล้ว')
-                        await refreshHistory(search, 0, false)
-                      } catch (err) {
-                        setVideoDirError(true)
-                        setVideoDirMessage(err.message)
-                      }
-                    }}
-                  >
-                    <label>
-                      โฟลเดอร์ปลายทาง
-                      <input
-                        value={videoDirInput}
-                        disabled={recording || saving}
-                        onChange={(event) => {
-                          setVideoDirInput(event.target.value)
-                          setVideoDirMessage('')
-                          setVideoDirError(false)
-                        }}
-                        placeholder="D:\PackingCam\videos"
-                      />
-                    </label>
-                    <div className="work-site-actions">
-                      <button
-                        className="secondary small"
-                        type="button"
-                        disabled={recording || saving}
-                        onClick={async () => {
-                          setVideoDirMessage('')
-                          setVideoDirError(false)
-                          try {
-                            const picked = await pickNativeVideoDir()
-                            if (!picked) return
-                            setVideoDirInput(picked)
-                            const next = await setVideoDir(picked)
-                            setRuntimeInfo(next)
-                            setVideoDirInput(next.videoDir || '')
-                            setVideoDirMessage('เปลี่ยนโฟลเดอร์เก็บวิดีโอแล้ว')
-                            await refreshHistory(search, 0, false)
-                          } catch (err) {
-                            setVideoDirError(true)
-                            setVideoDirMessage(err.message)
-                          }
-                        }}
-                      >
-                        เลือกโฟลเดอร์...
-                      </button>
-                      <button
-                        className="primary small"
-                        type="submit"
-                        disabled={recording || saving || !videoDirInput.trim()}
-                      >
-                        บันทึกโฟลเดอร์
-                      </button>
-                      <button
-                        className="secondary small"
-                        type="button"
-                        onClick={() => {
-                          void openNativeVideoDir().catch((err) => {
-                            setVideoDirError(true)
-                            setVideoDirMessage(err.message)
-                          })
-                        }}
-                      >
-                        เปิดโฟลเดอร์
-                      </button>
-                    </div>
-                  </form>
-                  {videoDirMessage && (
-                    <p className={videoDirError ? 'result result-error' : 'work-site-ok'}>
-                      {videoDirMessage}
-                    </p>
-                  )}
-                </section>
-
-                <AppMaintenanceSettings
-                  appVersion={runtimeInfo?.appVersion || ''}
-                  uninstallMethod={runtimeInfo?.uninstallMethod || 'unsupported'}
-                  recording={recording}
-                  saving={saving}
-                  onLaunchUninstall={launchUninstaller}
-                  maxRecordingMinutes={runtimeInfo?.maxRecordingMinutes}
-                  recoveredFiles={runtimeInfo?.recoveredFiles ?? 0}
-                  videoDir={runtimeInfo?.videoDir || ''}
-                  logDir={runtimeInfo?.logDir || ''}
-                />
-              </div>
-            )}
-
-            {activeTab === 'capture' && (
-              <>
-                <div className={`scan-state ${recording ? 'scan-recording' : ''}`}>
-                  <p className="scan-label">
-                    {recording ? 'กำลังบันทึก' : saving ? 'กำลังบันทึกไฟล์' : 'พร้อมสแกน'}
-                  </p>
-                  <p className="scan-order">
-                    {recording ? activeOrder : saving ? 'รอสักครู่...' : 'สแกนบาร์โค้ด/QR เพื่อเริ่ม'}
-                  </p>
-                  <p className="scan-hint">
-                    {recording
-                      ? [
-                          formatElapsed(elapsed),
-                          'สแกนอีกครั้งเพื่อจบคลิป',
-                          formatMaxRecording(runtimeInfo?.maxRecordingMinutes),
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')
-                      : 'ยิงด้วยเครื่องสแกนบาร์โค้ด USB หรือพิมพ์เลขออเดอร์'}
-                  </p>
-                </div>
-
-                <form
-                  className="scan-form"
-                  onSubmit={(event) => {
-                    event.preventDefault()
-                    const code = manualCode.trim()
-                    setManualCode('')
-                    if (code) handleScanRef.current?.(code)
-                  }}
-                >
-                  <input
-                    value={manualCode}
-                    onChange={(event) => setManualCode(event.target.value)}
-                    placeholder="ยิงบาร์โค้ด/QR หรือพิมพ์เลขออเดอร์"
-                    autoFocus
-                  />
-                  <button className="secondary" type="submit" disabled={saving || !ready}>
-                    สแกน
+      <main className="app-content">
+        {view !== 'station' && (busyRecording || error) && (
+          <div className="global-bars">
+            {busyRecording && (
+              <div className={`recording-bar${saving || starting ? ' is-busy' : ''}`} role="status">
+                <span className="rec-dot" aria-hidden="true" />
+                <span className="recording-bar-text">
+                  {saving
+                    ? `กำลังบันทึกไฟล์ ${activeOrder}...`
+                    : starting
+                      ? `กำลังเริ่มบันทึก ${activeOrder}...`
+                      : `กำลังบันทึก ${activeOrder}`}
+                </span>
+                {recording && <span className="recording-bar-timer">{elapsedText}</span>}
+                <div className="toolbar-group">
+                  <button type="button" className="btn btn-sm" onClick={() => navigate('station')}>
+                    <Icon name="camera" size={14} />
+                    ไปหน้าสถานี
                   </button>
                   {recording && (
-                    <button
-                      className="danger"
-                      type="button"
-                      disabled={saving}
-                      onClick={() => handleScanRef.current?.(activeOrder)}
-                    >
+                    <button type="button" className="btn btn-danger btn-sm" onClick={stopRecording}>
+                      <Icon name="stop" size={12} />
                       จบคลิป
                     </button>
                   )}
-                </form>
-
-                {scanNotice && <p className="scan-notice">{scanNotice}</p>}
-
-                {lastVideo && (
-                  <div className="video-preview">
-                    <video key={lastVideo.url} src={lastVideo.url} controls playsInline />
-                    <div className="video-meta">
-                      <p>
-                        คลิปล่าสุด · <strong>{lastVideo.order}</strong>
-                      </p>
-                      <p>
-                        {formatElapsed(lastVideo.duration_ms)} ·{' '}
-                        {(lastVideo.bytes / 1024 / 1024).toFixed(1)} MB
-                      </p>
-                      {(lastVideo.operator || lastVideo.station) && (
-                        <p>
-                          {lastVideo.operator || '-'} · {lastVideo.station || '-'}
-                        </p>
-                      )}
-                      {lastVideo.sha256 && (
-                        <p className="sha-line" title={`SHA-256: ${lastVideo.sha256}`}>
-                          SHA-256: <code>{lastVideo.sha256.slice(0, 16)}…</code>
-                        </p>
-                      )}
-                      {verifyResult && (
-                        <p className={verifyResult.valid ? 'sha-status-ok' : 'sha-status-bad'}>
-                          {verifyResult.valid
-                            ? '✓ ไฟล์สมบูรณ์ (SHA-256 ตรงกับที่บันทึก)'
-                            : '✕ คำเตือน: ไฟล์ถูกแก้ไขหรือไม่ตรงกับ SHA-256 เดิม'}
-                        </p>
-                      )}
-                      {verifyResult?.recordSignature && (
-                        <p
-                          className={
-                            describeRecordSignature(verifyResult.recordSignature).ok
-                              ? 'sha-status-ok'
-                              : 'sha-status-bad'
-                          }
-                        >
-                          {describeRecordSignature(verifyResult.recordSignature).text}
-                        </p>
-                      )}
-                      {exportMessage && <p className="work-site-ok">{exportMessage}</p>}
-                      <div className="video-actions">
-                        {lastVideo.file && (
-                          <button
-                            type="button"
-                            className="secondary small"
-                            onClick={async () => {
-                              setExportMessage('')
-                              setError('')
-                              try {
-                                const savedPath = await exportVideoAs(lastVideo.file)
-                                if (savedPath) {
-                                  setExportMessage(`ส่งออกคลิปไปที่ ${savedPath} แล้ว`)
-                                }
-                              } catch (err) {
-                                setError(err.message)
-                              }
-                            }}
-                          >
-                            ส่งออกคลิปเป็น...
-                          </button>
-                        )}
-                        {lastVideo.file && (
-                          <button
-                            type="button"
-                            className="secondary small"
-                            disabled={verifying}
-                            onClick={async () => {
-                              setVerifying(true)
-                              setError('')
-                              try {
-                                const res = await verifyVideoIntegrity(lastVideo.file)
-                                setVerifyResult(res)
-                              } catch (err) {
-                                setError(err.message)
-                              } finally {
-                                setVerifying(false)
-                              }
-                            }}
-                          >
-                            {verifying ? 'กำลังตรวจ...' : 'ตรวจ SHA-256'}
-                          </button>
-                        )}
-                        {typeof lastVideo.id === 'number' && (
-                          <button
-                            type="button"
-                            className="secondary small"
-                            onClick={async () => {
-                              try {
-                                const nextPinned = !lastVideo.pinned
-                                await togglePinVideo(lastVideo.id, nextPinned)
-                                setLastVideo({ ...lastVideo, pinned: nextPinned })
-                                await refreshHistory(search, 0, false)
-                              } catch (err) {
-                                setError(err.message)
-                              }
-                            }}
-                          >
-                            {lastVideo.pinned ? 'เลิกปักหมุด' : 'ปักหมุดกันลบ'}
-                          </button>
-                        )}
-                        {lastVideo.file && (
-                          <button
-                            type="button"
-                            className="secondary small"
-                            onClick={() => {
-                              void openVideoInExplorer(lastVideo.file).catch((err) =>
-                                setError(err.message),
-                              )
-                            }}
-                          >
-                            เปิดใน Explorer
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                <section className="history">
-                  <div className="history-head">
-                    <h2>คลิปย้อนหลัง</h2>
-                    <form
-                      className="history-search"
-                      onSubmit={(event) => {
-                        event.preventDefault()
-                        void refreshHistory(search, 0, false)
-                      }}
-                    >
-                      <input
-                        value={search}
-                        onChange={(event) => setSearch(event.target.value)}
-                        placeholder="ค้นหาเลขออเดอร์"
-                      />
-                      <button className="secondary small" type="submit" disabled={historyLoading}>
-                        ค้นหา
-                      </button>
-                    </form>
-                  </div>
-
-                  {historyError && <p className="result result-error">{historyError}</p>}
-                  {historyLoading && !history.length ? (
-                    <p className="muted small-note">กำลังโหลด...</p>
-                  ) : (
-                    <>
-                      <ul className="history-list">
-                        {history.map((item) => (
-                          <li key={item.file}>
-                            <button
-                              type="button"
-                              className={
-                                lastVideo?.file === item.file ? 'history-item active' : 'history-item'
-                              }
-                              onClick={() => selectVideo(item)}
-                            >
-                              <span className="history-order">
-                                {item.order}
-                                {item.pinned && <span className="pin-badge">ปักหมุด</span>}
-                              </span>
-                              <span className="history-meta">
-                                {formatDate(item.created_at)} · {formatElapsed(item.duration_ms)}
-                                {item.operator ? ` · ${item.operator}` : ''}
-                              </span>
-                            </button>
-                          </li>
-                        ))}
-                        {!history.length && <li className="muted small-note">ยังไม่มีคลิป</li>}
-                      </ul>
-                      {historyHasMore && (
-                        <div className="history-more">
-                          <button
-                            type="button"
-                            className="secondary small"
-                            disabled={historyLoading}
-                            onClick={() => void refreshHistory(search, history.length, true)}
-                          >
-                            {historyLoading ? 'กำลังโหลด...' : 'โหลดเพิ่มเติม'}
-                          </button>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </section>
-              </>
+                </div>
+              </div>
             )}
-
-            {error && <p className="result result-error">{error}</p>}
+            {error && (
+              <InfoBar tone="error" onDismiss={() => setError('')}>
+                {error}
+              </InfoBar>
+            )}
           </div>
+        )}
 
-          <aside className="card notes">
-            <h2>Flow การทำงาน</h2>
-            <ul>
-              <li>ยิงบาร์โค้ด/QR ครั้งที่ 1 → เริ่มอัด MP4 (H.264) ทันที</li>
-              <li>ยิงซ้ำหรือกดจบคลิป → เขียนไฟล์แบบ atomic + คำนวณ SHA-256</li>
-              <li>บันทึก metadata ใน SQLite และเก็บคลิปตามโฟลเดอร์ที่ตั้งไว้</li>
-              <li>ลบคลิปอัตโนมัติหลัง 30 วัน (ยกเว้นคลิปที่ปักหมุด)</li>
-            </ul>
-            <h2>หมายเหตุ</h2>
-            <ul>
-              <li>รองรับเครื่องสแกนบาร์โค้ด USB และกล้องเว็บแคม/USB บน Windows 10/11</li>
-              <li>เปลี่ยนโฟลเดอร์เก็บไฟล์วิดีโอได้ในแท็บ ตั้งค่า</li>
-              <li>เว็บงานแสดงผลภายในโปรแกรมโดยตรงแบบ HTTPS-only ตาม allowlist</li>
-            </ul>
-          </aside>
+        <div className="view station-view" hidden={view !== 'station'}>
+          <BrowserPanel
+            url={workUrl}
+            allowedHosts={allowedWorkHosts}
+            hidden={licenseOpen || view !== 'station'}
+            onOpenSettings={() => navigate('settings', 'worksite')}
+          />
+          <CapturePanel
+            preview={{
+              ...previewProps,
+              previewUrl: view === 'station' ? previewProps.previewUrl : '',
+            }}
+            phase={scanState.phase}
+            ready={ready}
+            banner={banner}
+            elapsedText={elapsedText}
+            maxRecordingText={formatMaxRecording(runtimeInfo?.maxRecordingMinutes)}
+            scanValue={manualCode}
+            onScanChange={setManualCode}
+            onScanSubmit={submitScan}
+            scanInputRef={scanInputRef}
+            onStop={stopRecording}
+            notice={scanNotice}
+            onDismissNotice={() => {
+              setScanNotice('')
+              focusScanInput()
+            }}
+            error={error}
+            onDismissError={() => {
+              setError('')
+              focusScanInput()
+            }}
+            lowDiskText={
+              isLowDisk
+                ? `พื้นที่ดิสก์เหลือน้อย (${formatFreeSpace(runtimeInfo.diskFreeBytes)}) — กรุณาเคลียร์พื้นที่ก่อนอัดคลิปเพิ่ม`
+                : ''
+            }
+            operator={operator}
+            station={station}
+            onEditOperator={() => navigate('settings', 'operator')}
+            recent={recent}
+            lastVideoFile={lastVideo?.file || ''}
+            onOpenVideo={openVideo}
+            onShowAll={() => navigate('history')}
+          />
         </div>
-      </section>
 
-      <footer className="app-footer">
-        <span>© 2026 Korraphol Dararattanasilp</span>
-        <div className="footer-actions">
-          <span>
-            {runtimeInfo?.appVersion ? `Packing Cam v${runtimeInfo.appVersion}` : 'Packing Cam'} · Desktop Edition · All rights reserved
-          </span>
-          <button
-            type="button"
-            className="footer-license-btn"
-            onClick={() => setLicenseOpen(true)}
-          >
-            ข้อตกลงการใช้งาน (License)
-          </button>
-        </div>
-      </footer>
+        {view === 'history' && (
+          <div className="view">
+            <HistoryView
+              history={history}
+              hasMore={historyHasMore}
+              loading={historyLoading}
+              error={historyError}
+              search={search}
+              onSearchChange={setSearch}
+              dateFrom={dateFrom}
+              onDateFromChange={setDateFrom}
+              dateTo={dateTo}
+              onDateToChange={setDateTo}
+              onSearch={() => void refreshHistory(search, dateFrom, dateTo, null, false)}
+              onReset={() => {
+                setSearch('')
+                setDateFrom('')
+                setDateTo('')
+                void refreshHistory('', '', '', null, false)
+              }}
+              onLoadMore={() =>
+                void refreshHistory(search, dateFrom, dateTo, history[history.length - 1] ?? null, true)
+              }
+              selected={selectedVideo}
+              onSelect={setSelectedVideo}
+              onTogglePin={handleTogglePin}
+              retentionDays={runtimeInfo?.retentionDays}
+            />
+          </div>
+        )}
+
+        {view === 'settings' && (
+          <div className="view">
+            <SettingsView
+              focusSection={settingsFocus}
+              themePreference={theme.preference}
+              onThemeChange={theme.setPreference}
+              operator={operator}
+              onOperatorChange={setOperator}
+              station={station}
+              onStationChange={setStation}
+              recording={recording}
+              saving={saving}
+              busyRecording={busyRecording}
+              camera={cameraSettings}
+              preview={previewProps}
+              runtimeInfo={runtimeInfo}
+              onRuntimeInfo={setRuntimeInfo}
+              workUrl={workUrl}
+              allowedWorkHosts={allowedWorkHosts}
+              onSaveWorkUrl={handleSaveWorkUrl}
+              onVideoDirChanged={refreshAllLists}
+              onOpenLicense={() => setLicenseOpen(true)}
+            />
+          </div>
+        )}
+      </main>
+
+      <StatusBar
+        cameraState={cameraState}
+        statusText={statusText}
+        cameraSource={cameraSource}
+        actualVideo={ready ? actualVideo : null}
+        station={station}
+        operator={operator}
+        diskFreeBytes={runtimeInfo?.diskFreeBytes}
+        resolutionId={resolutionId}
+        lowDisk={isLowDisk}
+        appVersion={runtimeInfo?.appVersion || ''}
+        onOpenLicense={() => setLicenseOpen(true)}
+      />
 
       <LicenseModal open={licenseOpen} onClose={() => setLicenseOpen(false)} />
-    </main>
+    </div>
   )
 }
