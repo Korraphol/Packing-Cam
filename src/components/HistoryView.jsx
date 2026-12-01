@@ -1,4 +1,11 @@
-import { useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import {
+  WEEKDAY_LABELS,
+  buildMonthGrid,
+  formatCompactBytes,
+  formatMonthLabel,
+  monthDateRange,
+} from '../lib/calendarBrowser.js'
 import { formatBytes, formatDateShort, formatElapsed } from '../lib/format.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
@@ -15,6 +22,8 @@ export default function HistoryView({
   onDateFromChange,
   dateTo,
   onDateToChange,
+  onSelectDateRange,
+  videoCalendar = { months: [], days: [] },
   onSearch,
   onReset,
   onLoadMore,
@@ -24,6 +33,23 @@ export default function HistoryView({
   retentionDays,
 }) {
   const rowRefs = useRef([])
+  const [calendarOpen, setCalendarOpen] = useState(true)
+  const [selectedMonth, setSelectedMonth] = useState('')
+  const months = videoCalendar?.months ?? []
+  const days = videoCalendar?.days ?? []
+
+  useEffect(() => {
+    if (!months.length) {
+      setSelectedMonth('')
+      return
+    }
+    if (!selectedMonth || !months.some((m) => m.month === selectedMonth)) {
+      setSelectedMonth(months[0].month)
+    }
+  }, [months, selectedMonth])
+
+  const activeMonth = selectedMonth || months[0]?.month || ''
+  const monthGrid = activeMonth ? buildMonthGrid(activeMonth, days) : null
   const filtersActive = Boolean(search || dateFrom || dateTo)
   const selectedIndex = selected ? history.findIndex((item) => item.file === selected.file) : -1
 
@@ -114,6 +140,102 @@ export default function HistoryView({
             </button>
           )}
         </form>
+
+        {months.length > 0 && (
+          <div className="calendar-browser">
+            <div className="calendar-bar">
+              <div className="calendar-bar-left">
+                <span className="calendar-title">ปฏิทินเดือน / วันที่</span>
+                <select
+                  className="calendar-select"
+                  aria-label="เลือกเดือนที่บันทึก"
+                  value={activeMonth}
+                  onChange={(event) => setSelectedMonth(event.target.value)}
+                >
+                  {months.map((m) => (
+                    <option key={m.month} value={m.month}>
+                      {formatMonthLabel(m.month)} · {m.count} คลิป ({formatCompactBytes(m.bytes)})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={loading || !activeMonth}
+                  onClick={() => {
+                    const range = monthDateRange(activeMonth)
+                    onSelectDateRange?.(range.from, range.to)
+                  }}
+                >
+                  ทั้งเดือน
+                </button>
+                {(dateFrom || dateTo) && (
+                  <button
+                    type="button"
+                    className="btn btn-subtle btn-sm"
+                    disabled={loading}
+                    onClick={() => onSelectDateRange?.('', '')}
+                  >
+                    แสดงทั้งหมด
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn btn-subtle btn-sm"
+                onClick={() => setCalendarOpen((v) => !v)}
+              >
+                {calendarOpen ? 'ซ่อนปฏิทิน' : 'แสดงปฏิทิน'}
+              </button>
+            </div>
+
+            {calendarOpen && monthGrid && (
+              <div className="calendar-grid" role="grid" aria-label={monthGrid.label}>
+                {WEEKDAY_LABELS.map((label) => (
+                  <div key={label} className="calendar-weekday" aria-hidden="true">
+                    {label}
+                  </div>
+                ))}
+                {Array.from({ length: monthGrid.leadingBlanks }, (_, idx) => (
+                  <div key={`blank-${idx}`} className="calendar-blank" aria-hidden="true" />
+                ))}
+                {monthGrid.cells.map((cell) => {
+                  const isSelected = dateFrom === cell.dateKey && dateTo === cell.dateKey
+                  const cls = [
+                    'calendar-day',
+                    cell.hasVideos ? 'has-videos' : '',
+                    isSelected ? 'is-selected' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' ')
+                  return (
+                    <button
+                      key={cell.dateKey}
+                      type="button"
+                      className={cls}
+                      disabled={loading || (!cell.hasVideos && !isSelected)}
+                      title={
+                        cell.hasVideos
+                          ? `${cell.dateKey}: ${cell.count} คลิป (${formatCompactBytes(cell.bytes)})`
+                          : `${cell.dateKey}: ไม่มีคลิป`
+                      }
+                      onClick={() => {
+                        if (isSelected) {
+                          onSelectDateRange?.('', '')
+                        } else {
+                          onSelectDateRange?.(cell.dateKey, cell.dateKey)
+                        }
+                      }}
+                    >
+                      <span className="calendar-day-num">{cell.day}</span>
+                      {cell.hasVideos && <span className="calendar-count">{cell.count}</span>}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {error && (
           <div className="pane-message">

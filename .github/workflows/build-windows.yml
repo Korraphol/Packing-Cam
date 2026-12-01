@@ -64,18 +64,21 @@ jobs:
 
       - name: Download and verify pinned LGPL FFmpeg runtime (for CCTV mode)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $mirrorUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/deps-ffmpeg-8.1.3/ffmpeg-n8.1.3-1004-g8524289d26-win64-lgpl-shared-8.1.zip"
+          $mirrorTag = 'deps-ffmpeg-8.1.3'
+          $mirrorAsset = 'ffmpeg-n8.1.3-1004-g8524289d26-win64-lgpl-shared-8.1.zip'
           $upstreamUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-29-12-41/ffmpeg-n8.1.3-1004-g8524289d26-win64-lgpl-shared-8.1.zip'
           $expectedSha = 'f20d214787c8032f8f5427e88363e4dec0eb9d41307f34c016a1c76ac466a8fe'
           $zipPath = Join-Path $env:RUNNER_TEMP 'ffmpeg-lgpl-shared.zip'
           $extractDir = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
           $destDir = 'src-tauri/resources/ffmpeg'
 
-          try {
-            Invoke-WebRequest -Uri $mirrorUrl -OutFile $zipPath -UseBasicParsing
-          } catch {
-            Write-Host "Mirror download unavailable, falling back to upstream BtbN archive: $_"
+          Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+          gh release download $mirrorTag --repo "$env:GITHUB_REPOSITORY" --pattern $mirrorAsset --output "$zipPath" --clobber
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zipPath)) {
+            Write-Host "Authenticated mirror download unavailable (exit $LASTEXITCODE), falling back to upstream BtbN archive."
             Invoke-WebRequest -Uri $upstreamUrl -OutFile $zipPath -UseBasicParsing
           }
           $actualSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()

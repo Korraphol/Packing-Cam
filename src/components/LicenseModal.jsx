@@ -52,7 +52,7 @@ export default function LicenseModal({ open, onClose }) {
         <div className="modal-header">
           <div>
             <h2 id="license-modal-title">ข้อตกลงการใช้งานและลิขสิทธิ์</h2>
-            <p className="modal-subtitle">© 2026 Korraphol Dararattanasilp · All rights reserved</p>
+            <p className="modal-subtitle">© 2026 Korraphol Dararattanasilp · Open Source (MIT License)</p>
           </div>
           <button
             ref={closeRef}

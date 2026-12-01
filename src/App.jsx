@@ -11,8 +11,11 @@ import SettingsView from './components/SettingsView.jsx'
 import StatusBar from './components/StatusBar.jsx'
 import { useTheme } from './hooks/useTheme.js'
 import {
+  checkForUpdate,
   getRuntimeInfo,
+  installUpdate,
   listNativeCameras,
+  listVideoDates,
   listVideos,
   setWorkUrl as persistWorkUrl,
   startNativeCamera,
@@ -126,7 +129,14 @@ export default function App() {
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
   const [recent, setRecent] = useState([])
+  const [videoCalendar, setVideoCalendar] = useState({ months: [], days: [] })
   const [selectedVideo, setSelectedVideo] = useState(null)
+  const [updateInfo, setUpdateInfo] = useState(null)
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updating, setUpdating] = useState(false)
+  const [updateProgress, setUpdateProgress] = useState(null)
+  const [updateMessage, setUpdateMessage] = useState(null)
+  const [updateCheckedManually, setUpdateCheckedManually] = useState(false)
 
   const operatorRef = useRef(operator)
   const stationRef = useRef(station)
@@ -382,6 +392,12 @@ export default function App() {
       void refreshRuntimeInfo()
     })
 
+    subscribe('update-progress', (event) => {
+      if (event.payload && typeof event.payload === 'object') {
+        setUpdateProgress(event.payload)
+      }
+    })
+
     return () => {
       cancelled = true
       unlisteners.forEach((fn) => fn())
@@ -558,10 +574,23 @@ export default function App() {
     }
   }
 
+  async function refreshCalendar() {
+    try {
+      const cal = await listVideoDates()
+      setVideoCalendar({
+        months: Array.isArray(cal?.months) ? cal.months : [],
+        days: Array.isArray(cal?.days) ? cal.days : [],
+      })
+    } catch {
+      // Non-fatal; calendar stays with its last known summary.
+    }
+  }
+
   function refreshAllLists() {
     return Promise.all([
       refreshHistory(searchRef.current, dateFromRef.current, dateToRef.current, null, false),
       refreshRecent(),
+      refreshCalendar(),
     ])
   }
 
@@ -597,6 +626,51 @@ export default function App() {
   function stopRecording() {
     void controller.stopRecordingNow().finally(() => focusScanInput())
   }
+
+  async function handleCheckForUpdate({ silent = false } = {}) {
+    if (!silent) {
+      setUpdateChecking(true)
+      setUpdateMessage(null)
+      setUpdateCheckedManually(true)
+    }
+    try {
+      const info = await checkForUpdate()
+      setUpdateInfo(info)
+    } catch (err) {
+      if (!silent) {
+        setUpdateMessage({ tone: 'error', text: err.message })
+      }
+    } finally {
+      if (!silent) {
+        setUpdateChecking(false)
+      }
+    }
+  }
+
+  async function handleInstallUpdate() {
+    setUpdating(true)
+    setUpdateMessage(null)
+    setUpdateProgress({ stage: 'checking', downloadedBytes: 0, totalBytes: null, percent: null })
+    try {
+      const msg = await installUpdate()
+      setUpdateMessage({
+        tone: 'success',
+        text: msg || 'กำลังเปิดตัวติดตั้งอัปเดตและรีสตาร์ทโปรแกรม...',
+      })
+    } catch (err) {
+      setUpdateMessage({ tone: 'error', text: err.message })
+      setUpdating(false)
+      setUpdateProgress(null)
+    }
+  }
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return undefined
+    const timer = setTimeout(() => {
+      void handleCheckForUpdate({ silent: true })
+    }, 3000)
+    return () => clearTimeout(timer)
+  }, [])
 
   function submitScan() {
     const code = manualCode.trim()
@@ -778,6 +852,12 @@ export default function App() {
               onDateFromChange={setDateFrom}
               dateTo={dateTo}
               onDateToChange={setDateTo}
+              onSelectDateRange={(from, to) => {
+                setDateFrom(from)
+                setDateTo(to)
+                void refreshHistory(search, from, to, null, false)
+              }}
+              videoCalendar={videoCalendar}
               onSearch={() => void refreshHistory(search, dateFrom, dateTo, null, false)}
               onReset={() => {
                 setSearch('')
@@ -818,6 +898,14 @@ export default function App() {
               onSaveWorkUrl={handleSaveWorkUrl}
               onVideoDirChanged={refreshAllLists}
               onOpenLicense={() => setLicenseOpen(true)}
+              updateInfo={updateInfo}
+              updateChecking={updateChecking}
+              updating={updating}
+              updateProgress={updateProgress}
+              updateMessage={updateMessage}
+              updateCheckedManually={updateCheckedManually}
+              onCheckForUpdate={() => void handleCheckForUpdate({ silent: false })}
+              onInstallUpdate={() => void handleInstallUpdate()}
             />
           </div>
         )}
@@ -834,6 +922,8 @@ export default function App() {
         resolutionId={resolutionId}
         lowDisk={isLowDisk}
         appVersion={runtimeInfo?.appVersion || ''}
+        updateInfo={updateInfo}
+        onOpenUpdates={() => navigate('settings', 'about')}
         onOpenLicense={() => setLicenseOpen(true)}
       />
 

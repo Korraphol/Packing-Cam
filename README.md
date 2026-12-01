@@ -2,7 +2,7 @@
 
 โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10/11 (64-bit)** ใช้เปิดกล้อง USB หรือกล้องเครือข่าย CCTV เพื่อบันทึกวิดีโอการแพ็กสินค้าเป็น H.264 MP4 พร้อมจัดเก็บ metadata และหลักฐานยืนยันความถูกต้องใน SQLite เพื่อตรวจสอบย้อนหลัง
 
-- **สถานะปัจจุบัน:** `v1.0.13` (Desktop-only — Tauri v2 + React 19 + Rust)
+- **สถานะปัจจุบัน:** `v1.0.14` (Desktop-only — Tauri v2 + React 19 + Rust · Open Source, MIT License)
 - **ความปลอดภัย:** ผ่านการทบทวนความปลอดภัย 5 รอบ ([รอบที่ 1](docs/06-security-review.md) · [รอบที่ 2](docs/07-security-review.md) · [รอบที่ 3](docs/08-security-review.md) · [รอบที่ 4](docs/09-security-review.md) · [รอบที่ 5](docs/10-security-review.md))
 
 ---
@@ -14,7 +14,7 @@
 - ยิงบาร์โค้ด / QR ด้วยเครื่องสแกน USB หรือพิมพ์เลขออเดอร์เพื่อเริ่มและหยุดบันทึกวิดีโอได้ทันที (รองรับคิวสแกนระหว่างบันทึกไฟล์, กันยิงซ้ำช่วงสั้น, ปุ่มเชื่อมต่อกล้องใหม่/auto-reconnect และกันเปิดโปรแกรมซ้อน)
 - ฝัง **เลขออเดอร์ + วันเวลาที่เดินตามคลิป + station/operator** ลงในภาพทุกเฟรม (มุมซ้ายบน) ข้อมูลยังอยู่ในภาพแม้ไฟล์ถูกเปลี่ยนชื่อหรือส่งต่อ
 - ปรับความละเอียดได้ตั้งแต่ `720p` ถึง `4K`, เฟรมเรต `15–60 FPS`, และตั้งค่า `retentionDays`, `maxRecordingMinutes` (ค่าเริ่มต้น `60` นาที, สูงสุด `480` นาที) และ opt-in `autoCleanupMinFreeGb` ได้ในหน้า **ตั้งค่า** พร้อมประมาณการชั่วโมงที่อัดได้
-- ค้นหาประวัติคลิปจากเลขออเดอร์/ผู้บันทึก/สถานี และกรองช่วงวันที่ได้
+- จัดเก็บไฟล์คลิปแยกตามเดือนของปีและวันที่แบบกล้องวงจรปิด (`YYYY-MM_<MonthName>/YYYY-MM-DD/*.mp4` เช่น `2026-12_December/2026-12-01/`) พร้อมปฏิทินเลือกดูตามเดือน/วันที่ ค้นหาจากเลขออเดอร์/ผู้บันทึก/สถานี และกรองช่วงวันที่ได้ในหน้าประวัติ (รองรับคลิปเก่า `YYYY/MM/DD` ด้วย)
 - หยุดบันทึกอัตโนมัติเมื่อครบเวลาสูงสุด พื้นที่ดิสก์เหลือน้อยกว่า `200 MB` หรือเมื่อกล้องหลุดการเชื่อมต่อ
 
 ### ความครบถ้วนของหลักฐานและความปลอดภัย
@@ -36,6 +36,7 @@
 
 ### การติดตั้ง อัปเกรด และถอนการติดตั้ง
 - รองรับตัวติดตั้ง **NSIS** (`.exe` แบบ Per-User / Per-Machine) และ **WiX** (`.msi`)
+- ตรวจหาและอัปเดตเวอร์ชันใหม่ได้จากภายในโปรแกรมในคลิกเดียว (ตรวจ SHA-256 กับ `SHA256SUMS.txt` แล้วติดตั้งทับอัตโนมัติโดยคงการตั้งค่า วิดีโอ และฐานข้อมูล SQLite ไว้ครบ · สำหรับ Private Repo สามารถตั้งค่า Read-only GitHub Token หรือชี้ไปยัง Public Releases Repo ในหน้า **ตั้งค่า**)
 - อัปเกรดทับเวอร์ชันเดิมได้โดยยังคงการตั้งค่า วิดีโอ และฐานข้อมูล SQLite ไว้
 - รองรับการถอนการติดตั้งจากภายในโปรแกรมแบบ 3 ส่วน (เรียก uninstaller ด้วยสิทธิ์ UAC `runas`, ลบ Start Menu shortcut, และล้าง `$INSTDIR` โดยยังคงวิดีโอและฐานข้อมูลไว้)
 
@@ -135,7 +136,8 @@ Packing-Cam/
 │       ├── overlay.rs                   # Burn-in order / time / station text on frames
 │       ├── recorder.rs                  # Windows Media Foundation & CCTV recorder
 │       ├── retention.rs                 # Retention, orphan recovery & low-disk policy
-│       └── uninstall.rs                 # In-app uninstall helper (UAC runas)
+│       ├── uninstall.rs                 # In-app uninstall helper (UAC runas)
+│       └── updater.rs                   # In-app GitHub Releases updater + SHA-256 check
 ├── LICENSE
 ├── THIRD_PARTY_NOTICES.md
 └── package.json
@@ -143,6 +145,8 @@ Packing-Cam/
 
 ---
 
-## ลิขสิทธิ์
+## License
 
-© 2026 Korraphol Dararattanasilp · ดูรายละเอียดเพิ่มเติมได้ที่ [`LICENSE`](LICENSE) และ [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+Packing Cam is free and open-source software developed by **Korraphol Dararattanasilp** and licensed under the **MIT License**.
+
+Copyright (c) 2026 Korraphol Dararattanasilp — see [`LICENSE`](LICENSE) for the full license text and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party open-source components (including FFmpeg under GNU LGPL-2.1-or-later).

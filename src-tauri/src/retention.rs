@@ -605,7 +605,7 @@ mod tests {
         .unwrap();
         fs::write(day_b.join("keep-b.mp4"), b"keep").unwrap();
 
-        // Test pruning on a single-clip folder first.
+        // Test pruning on a single-clip folder (both legacy 3-level and CCTV 2-level).
         let prune_dir = root.join("prune");
         let prune_day = prune_dir.join("2020").join("03").join("04");
         fs::create_dir_all(&prune_day).unwrap();
@@ -615,6 +615,16 @@ mod tests {
             FileRemoval::Removed
         ));
         assert!(!prune_dir.join("2020").exists());
+        assert!(prune_dir.exists());
+
+        let cctv_day = prune_dir.join("2026-12_December").join("2026-12-01");
+        fs::create_dir_all(&cctv_day).unwrap();
+        fs::write(cctv_day.join("only.mp4"), b"x").unwrap();
+        assert!(matches!(
+            remove_video_file(&prune_dir, "2026-12_December/2026-12-01/only.mp4"),
+            FileRemoval::Removed
+        ));
+        assert!(!prune_dir.join("2026-12_December").exists());
         assert!(prune_dir.exists());
 
         // Now run cleanup with videos_a as primary; videos_b orphan temp should also recover.

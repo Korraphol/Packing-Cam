@@ -28,6 +28,10 @@ export function listVideos(
   return tauriInvoke('list_videos', { order: paramsOrOrder, limit, offset })
 }
 
+export function listVideoDates() {
+  return tauriInvoke('list_video_dates')
+}
+
 export function getRuntimeInfo() {
   return tauriInvoke('get_runtime_info')
 }
@@ -110,4 +114,16 @@ export function syncWorkWebview(params) {
 
 export function launchUninstaller() {
   return tauriInvoke('launch_uninstaller')
+}
+
+export function checkForUpdate() {
+  return tauriInvoke('check_for_update')
+}
+
+export function setUpdateSettings({ repo = null, token = null, clearToken = false } = {}) {
+  return tauriInvoke('set_update_settings', { repo, token, clearToken })
+}
+
+export function installUpdate() {
+  return tauriInvoke('install_update')
 }

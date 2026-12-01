@@ -9,6 +9,7 @@ use chrono::{
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -93,6 +94,30 @@ pub struct AuditStatus {
     pub first_invalid_id: Option<i64>,
     /// Entries signed with a rotated key: their chain link is checked but not their MAC.
     pub unverifiable_entries: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoMonthSummary {
+    pub month: String,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoDaySummary {
+    pub date: String,
+    pub month: String,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCalendarDto {
+    pub months: Vec<VideoMonthSummary>,
+    pub days: Vec<VideoDaySummary>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -429,8 +454,13 @@ fn collect_clip_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<PathB
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("mp4"))
             .unwrap_or(false);
-        // Only files inside YYYY/MM/DD folders are clips written by this app.
-        if meta.is_file() && is_mp4 && depth == RECONCILE_MAX_DEPTH && path.starts_with(base) {
+        // Both the 2-level CCTV layout (YYYY-MM_Month/YYYY-MM-DD/*.mp4) and legacy
+        // 3-level layout (YYYY/MM/DD/*.mp4) are clips written by this app.
+        if meta.is_file()
+            && is_mp4
+            && (2..=RECONCILE_MAX_DEPTH).contains(&depth)
+            && path.starts_with(base)
+        {
             out.push(path);
         }
     }
@@ -727,6 +757,64 @@ impl Database {
             records.push(row.map_err(|e| e.to_string())?);
         }
         Ok(records)
+    }
+
+    pub fn video_calendar(&self) -> Result<VideoCalendarDto, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT created_at, bytes FROM videos")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut month_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let mut day_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+        for row in rows {
+            let (created_at, bytes) = row.map_err(|e| e.to_string())?;
+            let Ok(dt) = DateTime::parse_from_rfc3339(created_at.trim()) else {
+                continue;
+            };
+            let local = dt.with_timezone(&Local);
+            let month_key = local.format("%Y-%m").to_string();
+            let day_key = local.format("%Y-%m-%d").to_string();
+
+            let m = month_map.entry(month_key).or_insert((0, 0));
+            m.0 = m.0.saturating_add(1);
+            m.1 = m.1.saturating_add(bytes);
+
+            let d = day_map.entry(day_key).or_insert((0, 0));
+            d.0 = d.0.saturating_add(1);
+            d.1 = d.1.saturating_add(bytes);
+        }
+
+        let months = month_map
+            .into_iter()
+            .rev()
+            .map(|(month, (count, bytes))| VideoMonthSummary {
+                month,
+                count,
+                bytes,
+            })
+            .collect();
+        let days = day_map
+            .into_iter()
+            .rev()
+            .map(|(date, (count, bytes))| {
+                let month = date.get(0..7).unwrap_or("").to_string();
+                VideoDaySummary {
+                    date,
+                    month,
+                    count,
+                    bytes,
+                }
+            })
+            .collect();
+
+        Ok(VideoCalendarDto { months, days })
     }
 
     pub fn find_video_record(&self, rel_path: &str) -> Option<VideoRecord> {
@@ -1284,9 +1372,16 @@ mod tests {
         let root = std::env::temp_dir().join(format!("packing-cam-recon-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let day = root.join("2026").join("11").join("27");
+        let cctv_day = root.join("2026-12_December").join("2026-12-01");
         fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&cctv_day).unwrap();
         fs::create_dir_all(root.join(RECOVERED_DIR_NAME)).unwrap();
         fs::write(day.join("ORD-9-20261127-150405-007-a1b2c3d4.mp4"), b"abc").unwrap();
+        fs::write(
+            cctv_day.join("ORD-10-20261201-130000-001-b2c3d4e5.mp4"),
+            b"abc",
+        )
+        .unwrap();
         fs::write(day.join(".pcam-ORD-9.tmp.mp4"), b"tmp").unwrap();
         fs::write(root.join(RECOVERED_DIR_NAME).join("x.mp4"), b"x").unwrap();
         fs::write(root.join("top-level.mp4"), b"x").unwrap();
@@ -1297,19 +1392,23 @@ mod tests {
 
         let old = SystemTime::now() - Duration::from_secs(3600);
         let clip = day.join("ORD-9-20261127-150405-007-a1b2c3d4.mp4");
-        fs::File::options()
-            .write(true)
-            .open(&clip)
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        assert_eq!(db.reconcile_untracked_videos(&root).unwrap(), 1);
+        let clip2 = cctv_day.join("ORD-10-20261201-130000-001-b2c3d4e5.mp4");
+        for path in [&clip, &clip2] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert_eq!(db.reconcile_untracked_videos(&root).unwrap(), 2);
         assert_eq!(db.reconcile_untracked_videos(&root).unwrap(), 0);
 
         let rows = db.list_videos("", 10, 0).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].order, "ORD-9");
-        assert_eq!(rows[0].rel_path, "2026/11/27/ORD-9-20261127-150405-007-a1b2c3d4.mp4");
+        assert_eq!(rows.len(), 2);
+        let rels: Vec<&str> = rows.iter().map(|r| r.rel_path.as_str()).collect();
+        assert!(rels.contains(&"2026/11/27/ORD-9-20261127-150405-007-a1b2c3d4.mp4"));
+        assert!(rels.contains(&"2026-12_December/2026-12-01/ORD-10-20261201-130000-001-b2c3d4e5.mp4"));
         assert_eq!(
             rows[0].sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -1317,6 +1416,65 @@ mod tests {
         assert_eq!(db.record_signature(&rows[0]), RecordSignature::Valid);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_calendar_aggregates_months_and_days_newest_first() {
+        let db = Database::open_in_memory().unwrap();
+        let d1 = Local
+            .with_ymd_and_hms(2026, 11, 20, 10, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let d2 = Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let d3 = Local
+            .with_ymd_and_hms(2026, 12, 1, 14, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+
+        db.insert_video(&sample(
+            "ORD-1",
+            "2026-11_November/2026-11-20/1.mp4",
+            "D:\\V",
+            &d1,
+            "a1",
+        ))
+        .unwrap();
+        db.insert_video(&sample(
+            "ORD-2",
+            "2026-12_December/2026-12-01/2.mp4",
+            "D:\\V",
+            &d2,
+            "a2",
+        ))
+        .unwrap();
+        db.insert_video(&sample(
+            "ORD-3",
+            "2026-12_December/2026-12-01/3.mp4",
+            "D:\\V",
+            &d3,
+            "a3",
+        ))
+        .unwrap();
+
+        let cal = db.video_calendar().unwrap();
+        assert_eq!(cal.months.len(), 2);
+        assert_eq!(cal.months[0].month, "2026-12");
+        assert_eq!(cal.months[0].count, 2);
+        assert_eq!(cal.months[0].bytes, 2048);
+        assert_eq!(cal.months[1].month, "2026-11");
+        assert_eq!(cal.months[1].count, 1);
+
+        assert_eq!(cal.days.len(), 2);
+        assert_eq!(cal.days[0].date, "2026-12-01");
+        assert_eq!(cal.days[0].month, "2026-12");
+        assert_eq!(cal.days[0].count, 2);
+        assert_eq!(cal.days[1].date, "2026-11-20");
     }
 
     #[test]

@@ -270,7 +270,7 @@ pub fn uninstall_method_name() -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-mod win_shell {
+pub(crate) mod win_shell {
     use std::fs::{self, OpenOptions};
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -403,19 +403,16 @@ mod win_shell {
         file: &str,
         params: Option<&str>,
         context_label: &str,
+        cancel_message: &str,
     ) -> Result<(), String> {
         let first_verb = if prefer_runas { "runas" } else { "open" };
         match shell_execute_sync(first_verb, file, params) {
             Ok(()) => Ok(()),
-            Err(ShellExecError::Cancelled) => {
-                Err("ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)".to_string())
-            }
+            Err(ShellExecError::Cancelled) => Err(cancel_message.to_string()),
             Err(ShellExecError::NeedsElevation) if !prefer_runas => {
                 match shell_execute_sync("runas", file, params) {
                     Ok(()) => Ok(()),
-                    Err(ShellExecError::Cancelled) => {
-                        Err("ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)".to_string())
-                    }
+                    Err(ShellExecError::Cancelled) => Err(cancel_message.to_string()),
                     Err(ShellExecError::NeedsElevation) => Err(format!(
                         "{context_label}ไม่สำเร็จ: ต้องการสิทธิ์ผู้ดูแลระบบ (Administrator)"
                     )),
@@ -453,6 +450,7 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
                     clean_str,
                     None,
                     "เปิดโปรแกรมถอนการติดตั้ง",
+                    "ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
                 )?;
                 Ok(true)
             }
@@ -475,6 +473,7 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
                     &msiexec,
                     Some(&params),
                     "เปิด Windows Installer (msiexec)",
+                    "ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
                 )?;
                 Ok(true)
             }
@@ -491,6 +490,7 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
                     "ms-settings:appsfeatures",
                     None,
                     "เปิดหน้าต่าง Windows Apps & Features",
+                    "ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
                 )?;
                 Ok(false)
             }

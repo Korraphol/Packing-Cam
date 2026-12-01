@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -10,6 +10,7 @@ pub const MAX_RETENTION_DAYS: u32 = 3650;
 pub const DEFAULT_MAX_RECORDING_MINUTES: u32 = 60;
 pub const MAX_RECORDING_MINUTES_LIMIT: u32 = 480;
 pub const MAX_AUTO_CLEANUP_MIN_FREE_GB: u32 = 500;
+pub const DEFAULT_UPDATE_REPO: &str = "Korraphol/Packing-Cam";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_INSTALLER_DIR_BYTES: u64 = 4096;
 
@@ -27,6 +28,10 @@ pub fn default_camera_source() -> String {
 
 pub fn default_max_recording_minutes() -> u32 {
     DEFAULT_MAX_RECORDING_MINUTES
+}
+
+pub fn default_update_repo() -> String {
+    DEFAULT_UPDATE_REPO.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +57,9 @@ pub struct AppConfig {
     /// Opt-in: delete oldest unpinned clips when free disk space drops below this GB threshold (0 = disabled).
     #[serde(default)]
     pub auto_cleanup_min_free_gb: u32,
+    /// GitHub repository (`owner/repo`) used for in-app updates.
+    #[serde(default = "default_update_repo")]
+    pub update_repo: String,
 }
 
 fn backup_bad_config(config_path: &Path) {
@@ -81,6 +89,7 @@ impl AppConfig {
             cctv_url: String::new(),
             max_recording_minutes: DEFAULT_MAX_RECORDING_MINUTES,
             auto_cleanup_min_free_gb: 0,
+            update_repo: default_update_repo(),
         };
 
         match fs::symlink_metadata(&config_path) {
@@ -156,6 +165,8 @@ impl AppConfig {
                             } else {
                                 parsed.cctv_url = String::new();
                             }
+                            parsed.update_repo = validate_github_repo(&parsed.update_repo)
+                                .unwrap_or_else(|_| default_update_repo());
                             return parsed;
                         }
                         Err(err) => {
@@ -281,8 +292,51 @@ pub fn logs_dir() -> PathBuf {
     app_data_dir().join("logs")
 }
 
+pub fn updates_dir() -> PathBuf {
+    app_data_dir().join("updates")
+}
+
 pub fn record_key_path() -> PathBuf {
     app_data_dir().join("record-key.bin")
+}
+
+pub fn update_token_path() -> PathBuf {
+    app_data_dir().join("update-token.bin")
+}
+
+pub fn validate_github_repo(raw: &str) -> Result<String, String> {
+    const ERR_MSG: &str =
+        "รูปแบบชื่อ GitHub repository ไม่ถูกต้อง (ต้องเป็น owner/repo เช่น Korraphol/Packing-Cam)";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ERR_MSG.to_string());
+    }
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        return Err(ERR_MSG.to_string());
+    };
+    if repo.contains('/') {
+        return Err(ERR_MSG.to_string());
+    }
+    if owner.is_empty()
+        || owner.len() > 39
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(ERR_MSG.to_string());
+    }
+    if repo.is_empty()
+        || repo.len() > 100
+        || repo == "."
+        || repo == ".."
+        || repo.contains("..")
+        || !repo
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(ERR_MSG.to_string());
+    }
+    Ok(format!("{owner}/{repo}"))
 }
 
 fn is_valid_allowed_host(host: &str) -> bool {
@@ -773,12 +827,34 @@ pub fn safe_order(order: &str) -> String {
     }
 }
 
+const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
 pub fn build_video_rel_path(order: &str, now: DateTime<Local>) -> String {
-    let dir = now.format("%Y/%m/%d");
+    let year = now.year();
+    let month_idx = (now.month().clamp(1, 12) - 1) as usize;
+    let month_name = MONTH_NAMES[month_idx];
+    let month_dir = format!("{year}-{:02}_{month_name}", now.month());
+    let day_dir = now.format("%Y-%m-%d");
     let stamp = now.format("%Y%m%d-%H%M%S");
     let millis = now.timestamp_subsec_millis();
     let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
-    format!("{dir}/{}-{stamp}-{millis:03}-{suffix}.mp4", safe_order(order))
+    format!(
+        "{month_dir}/{day_dir}/{}-{stamp}-{millis:03}-{suffix}.mp4",
+        safe_order(order)
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -837,7 +913,7 @@ mod tests {
         let dt = Local.with_ymd_and_hms(2026, 11, 27, 15, 4, 5).unwrap();
         let rel1 = build_video_rel_path("ORD-999", dt);
         let rel2 = build_video_rel_path("ORD-999", dt);
-        assert!(rel1.starts_with("2026/11/27/ORD-999-20261127-150405-000-"));
+        assert!(rel1.starts_with("2026-11_November/2026-11-27/ORD-999-20261127-150405-000-"));
         assert!(rel1.ends_with(".mp4"));
         assert_ne!(rel1, rel2);
     }
@@ -1065,5 +1141,24 @@ mod tests {
 
         let (rel_win, full_win) = normalize_for_system_check("C:\\Windows\\System32");
         assert!(is_blocked_normalized_for_os(&rel_win, &full_win, true));
+    }
+
+    #[test]
+    fn validate_github_repo_accepts_owner_repo_and_rejects_invalid_values() {
+        assert_eq!(
+            validate_github_repo("  Korraphol/Packing-Cam ").unwrap(),
+            "Korraphol/Packing-Cam"
+        );
+        assert_eq!(
+            validate_github_repo("org-1/my_repo.releases").unwrap(),
+            "org-1/my_repo.releases"
+        );
+        assert!(validate_github_repo("").is_err());
+        assert!(validate_github_repo("https://github.com/a/b").is_err());
+        assert!(validate_github_repo("owner").is_err());
+        assert!(validate_github_repo("owner/repo/extra").is_err());
+        assert!(validate_github_repo("owner/..").is_err());
+        assert!(validate_github_repo("-owner/repo").is_err());
+        assert!(validate_github_repo("owner/repo name").is_err());
     }
 }

@@ -516,6 +516,14 @@ export default function SettingsView({
   onSaveWorkUrl,
   onVideoDirChanged,
   onOpenLicense,
+  updateInfo = null,
+  updateChecking = false,
+  updating = false,
+  updateProgress = null,
+  updateMessage = null,
+  updateCheckedManually = false,
+  onCheckForUpdate,
+  onInstallUpdate,
 }) {
   const scrollRef = useRef(null)
   // Section picked in the side nav: keep it highlighted while the click-scroll runs (the
@@ -665,6 +673,17 @@ export default function SettingsView({
             videoDir={runtimeInfo?.videoDir || ''}
             logDir={runtimeInfo?.logDir || ''}
             onOpenLicense={onOpenLicense}
+            updateInfo={updateInfo}
+            updateChecking={updateChecking}
+            updating={updating}
+            updateProgress={updateProgress}
+            updateMessage={updateMessage}
+            updateCheckedManually={updateCheckedManually}
+            updateRepo={runtimeInfo?.updateRepo || ''}
+            hasUpdateToken={Boolean(runtimeInfo?.hasUpdateToken)}
+            onRuntimeInfo={onRuntimeInfo}
+            onCheckForUpdate={onCheckForUpdate}
+            onInstallUpdate={onInstallUpdate}
           />
         </div>
       </div>

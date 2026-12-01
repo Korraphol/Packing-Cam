@@ -8,6 +8,7 @@ fn main() {
             "start_recording",
             "stop_recording",
             "list_videos",
+            "list_video_dates",
             "toggle_pin_video",
             "open_video_in_explorer",
             "export_video_as",
@@ -21,6 +22,9 @@ fn main() {
             "set_recording_policy",
             "sync_work_webview",
             "launch_uninstaller",
+            "check_for_update",
+            "set_update_settings",
+            "install_update",
         ]),
     );
 

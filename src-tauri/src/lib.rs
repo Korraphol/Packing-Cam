@@ -8,6 +8,7 @@ pub mod overlay;
 pub mod recorder;
 pub mod retention;
 pub mod uninstall;
+pub mod updater;
 
 use commands::AppState;
 use config::{logs_dir, record_key_path, AppConfig};
@@ -15,6 +16,7 @@ use db::Database;
 use integrity::RecordSigner;
 use recorder::CameraEngine;
 use std::fs;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::{
@@ -195,6 +197,7 @@ pub fn run() {
         last_work_webview_url: Mutex::new(String::new()),
         work_webview_lock: tokio::sync::Mutex::new(()),
         uninstall_method: uninstall::uninstall_method_name(),
+        update_in_progress: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -267,6 +270,7 @@ pub fn run() {
             commands::start_recording,
             commands::stop_recording,
             commands::list_videos,
+            commands::list_video_dates,
             commands::toggle_pin_video,
             commands::open_video_in_explorer,
             commands::export_video_as,
@@ -280,6 +284,9 @@ pub fn run() {
             commands::set_recording_policy,
             commands::sync_work_webview,
             commands::launch_uninstaller,
+            commands::check_for_update,
+            commands::set_update_settings,
+            commands::install_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

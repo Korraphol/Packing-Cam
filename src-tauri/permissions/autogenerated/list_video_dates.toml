@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-video-dates"
+description = "Enables the list_video_dates command without any pre-configured scope."
+commands.allow = ["list_video_dates"]
+
+[[permission]]
+identifier = "deny-list-video-dates"
+description = "Denies the list_video_dates command without any pre-configured scope."
+commands.deny = ["list_video_dates"]

@@ -1,10 +1,12 @@
 use crate::config::{
-    build_video_rel_path, disk_free_bytes, ensure_dir_writable, logs_dir, rename_with_retry,
-    resolve_safe_video_path, validate_cctv_url, validate_video_dir, validate_work_url, AppConfig,
+    build_video_rel_path, default_update_repo, disk_free_bytes, ensure_dir_writable, logs_dir,
+    rename_with_retry, resolve_safe_video_path, updates_dir, validate_cctv_url,
+    validate_github_repo, validate_video_dir, validate_work_url, AppConfig,
     MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT, MAX_RETENTION_DAYS,
 };
 use crate::db::{
-    record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoQuery, VideoRecord,
+    record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoCalendarDto,
+    VideoQuery, VideoRecord,
 };
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::{
@@ -13,10 +15,16 @@ use crate::recorder::{
 };
 use crate::retention::count_recovered_files;
 use crate::uninstall::{detect_uninstall_target, spawn_uninstaller};
+use crate::updater::{
+    check_latest_release, clear_update_token, download_verified_installer, has_update_token,
+    load_update_token, save_update_token, spawn_update_installer, UpdateCheckResult,
+    UpdateProgressEvent,
+};
 use chrono::Local;
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::{
     webview::{NewWindowResponse, PermissionResponse},
@@ -36,6 +44,7 @@ pub struct AppState {
     pub work_webview_lock: tokio::sync::Mutex<()>,
     /// Detected once at startup; scanning the registry on every call is slow.
     pub uninstall_method: &'static str,
+    pub update_in_progress: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +63,8 @@ pub struct RuntimeInfo {
     pub cctv_url: String,
     pub max_recording_minutes: u32,
     pub auto_cleanup_min_free_gb: u32,
+    pub update_repo: String,
+    pub has_update_token: bool,
     pub recovered_files: usize,
     pub log_dir: String,
     pub active_recording: Option<ActiveRecordingInfo>,
@@ -183,6 +194,8 @@ fn build_runtime_info(
         cctv_url: cfg.cctv_url,
         max_recording_minutes: cfg.max_recording_minutes,
         auto_cleanup_min_free_gb: cfg.auto_cleanup_min_free_gb,
+        update_repo: cfg.update_repo,
+        has_update_token: has_update_token(),
         log_dir: logs_dir().to_string_lossy().to_string(),
         active_recording,
     }
@@ -481,6 +494,12 @@ pub async fn list_videos(
         items,
         retention_days,
     })
+}
+
+#[tauri::command]
+pub async fn list_video_dates(state: State<'_, AppState>) -> Result<VideoCalendarDto, String> {
+    let db = state.db.clone();
+    run_blocking(move || db.video_calendar()).await
 }
 
 #[tauri::command]
@@ -1106,6 +1125,34 @@ pub async fn sync_work_webview(
     Ok(())
 }
 
+async fn shutdown_app_after_handoff(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    let engine = state.engine.clone();
+    let leftover = run_blocking(move || {
+        Ok(engine.shutdown_and_wait(std::time::Duration::from_millis(800)))
+    })
+    .await?;
+    if let Some(Ok(completed)) = leftover {
+        let _ = persist_completed(state, completed);
+    }
+    if let Some(wv) = app.get_webview("work-site") {
+        let _ = wv.close();
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if let Some(win) = app_handle.get_window("main") {
+            let _ = win.close();
+        }
+        app_handle.exit(0);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            std::process::exit(0);
+        });
+    });
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn launch_uninstaller(
     app: tauri::AppHandle,
@@ -1125,34 +1172,202 @@ pub async fn launch_uninstaller(
     .await?;
 
     if should_exit {
-        let engine = state.engine.clone();
-        let leftover = run_blocking(move || {
-            Ok(engine.shutdown_and_wait(std::time::Duration::from_millis(800)))
-        })
-        .await?;
-        if let Some(Ok(completed)) = leftover {
-            let _ = persist_completed(&state, completed);
-        }
-        if let Some(wv) = app.get_webview("work-site") {
-            let _ = wv.close();
-        }
-
-        let app_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            if let Some(win) = app_handle.get_window("main") {
-                let _ = win.close();
-            }
-            app_handle.exit(0);
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                std::process::exit(0);
-            });
-        });
+        shutdown_app_after_handoff(&app, &state).await?;
         Ok("กำลังเปิดตัวถอนการติดตั้งและปิดโปรแกรม Packing Cam...".to_string())
     } else {
         Ok("เปิดหน้าต่าง Apps & Features ของ Windows แล้ว กรุณาเลือก Packing Cam → Uninstall จากรายการ และปิดโปรแกรมนี้ก่อนดำเนินการ".to_string())
     }
+}
+
+struct UpdateBusyGuard(Arc<AtomicBool>);
+impl Drop for UpdateBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    let prefer_msi = state.uninstall_method == "msi";
+    let update_repo = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        cfg.update_repo.clone()
+    };
+    let token = run_blocking(|| Ok(load_update_token())).await?;
+    let release = check_latest_release(
+        &update_repo,
+        token.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        prefer_msi,
+    )
+    .await?;
+    Ok(release.info)
+}
+
+#[tauri::command]
+pub async fn set_update_settings(
+    state: State<'_, AppState>,
+    repo: Option<String>,
+    token: Option<String>,
+    clear_token: Option<bool>,
+) -> Result<RuntimeInfo, String> {
+    if state.update_in_progress.load(Ordering::Acquire) {
+        return Err("กำลังดำเนินการอัปเดตอยู่ กรุณารอสักครู่".to_string());
+    }
+
+    let next_repo = match repo {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                Some(default_update_repo())
+            } else {
+                Some(validate_github_repo(&raw)?)
+            }
+        }
+        None => None,
+    };
+
+    let config_arc = state.config.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    run_blocking(move || {
+        if clear_token == Some(true) {
+            clear_update_token()?;
+        } else if let Some(raw_token) = token {
+            if !raw_token.trim().is_empty() {
+                save_update_token(&raw_token)?;
+            }
+        }
+
+        let snapshot = {
+            let mut cfg = config_arc
+                .lock()
+                .map_err(|_| "config lock poisoned".to_string())?;
+            if let Some(clean_repo) = next_repo {
+                cfg.update_repo = clean_repo;
+                cfg.save()?;
+            }
+            cfg.clone()
+        };
+
+        Ok(build_runtime_info(
+            snapshot,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if state.engine.is_recording() {
+        return Err("กรุณาจบคลิปที่กำลังอัดก่อนอัปเดตโปรแกรม".to_string());
+    }
+    if state
+        .update_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("กำลังดำเนินการอัปเดตอยู่แล้ว กรุณารอสักครู่".to_string());
+    }
+    let _busy = UpdateBusyGuard(state.update_in_progress.clone());
+
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            stage: "checking".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            percent: None,
+        },
+    );
+
+    let prefer_msi = state.uninstall_method == "msi";
+    let update_repo = {
+        let cfg = state
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        cfg.update_repo.clone()
+    };
+    let token = run_blocking(|| Ok(load_update_token())).await?;
+
+    let release = check_latest_release(
+        &update_repo,
+        token.as_deref(),
+        env!("CARGO_PKG_VERSION"),
+        prefer_msi,
+    )
+    .await?;
+    if !release.info.update_available {
+        return Err(format!(
+            "คุณใช้งานเวอร์ชันล่าสุดอยู่แล้ว (v{})",
+            release.info.current_version
+        ));
+    }
+
+    let (installer_path, sha256) = download_verified_installer(
+        &release,
+        token.as_deref(),
+        &updates_dir(),
+        |progress| {
+            let _ = app.emit("update-progress", progress);
+        },
+    )
+    .await?;
+
+    let db = state.db.clone();
+    let ver = release.info.latest_version.clone();
+    let installer_name = release.info.installer_name.clone();
+    let _ = run_blocking(move || {
+        db.log_event(
+            "app_update",
+            None,
+            &installer_name,
+            &format!("to=v{ver} sha256={sha256}"),
+        )
+    })
+    .await;
+
+    if state.engine.is_recording() {
+        return Err("กรุณาจบคลิปที่กำลังอัดก่อนติดตั้งอัปเดต".to_string());
+    }
+
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            stage: "installing".to_string(),
+            downloaded_bytes: release.info.installer_size,
+            total_bytes: Some(release.info.installer_size),
+            percent: Some(100),
+        },
+    );
+
+    let stop_engine = state.engine.clone();
+    let _ = run_blocking(move || stop_engine.stop_camera(None)).await;
+    if let Some(wv) = app.get_webview("work-site") {
+        let _ = wv.close();
+    }
+
+    let kind = release.info.installer_kind.clone();
+    run_blocking(move || spawn_update_installer(&installer_path, &kind)).await?;
+
+    shutdown_app_after_handoff(&app, &state).await?;
+    Ok(format!(
+        "กำลังอัปเดตเป็นเวอร์ชัน v{} และรีสตาร์ทโปรแกรมอัตโนมัติ...",
+        release.info.latest_version
+    ))
 }
 
 #[cfg(test)]

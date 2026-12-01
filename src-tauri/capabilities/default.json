@@ -14,6 +14,7 @@
     "allow-start-recording",
     "allow-stop-recording",
     "allow-list-videos",
+    "allow-list-video-dates",
     "allow-toggle-pin-video",
     "allow-open-video-in-explorer",
     "allow-export-video-as",
@@ -26,6 +27,9 @@
     "allow-set-camera-source",
     "allow-set-recording-policy",
     "allow-sync-work-webview",
-    "allow-launch-uninstaller"
+    "allow-launch-uninstaller",
+    "allow-check-for-update",
+    "allow-set-update-settings",
+    "allow-install-update"
   ]
 }

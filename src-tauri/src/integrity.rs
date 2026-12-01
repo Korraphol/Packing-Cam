@@ -183,7 +183,7 @@ fn random_key() -> [u8; KEY_LEN] {
 }
 
 #[cfg(target_os = "windows")]
-fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
@@ -191,7 +191,7 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     };
 
     let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(data.len()).map_err(|_| "ข้อมูลกุญแจยาวเกินไป".to_string())?,
+        cbData: u32::try_from(data.len()).map_err(|_| "ข้อมูลที่ต้องการเข้ารหัสยาวเกินไป".to_string())?,
         pbData: data.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
@@ -205,7 +205,7 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|e| format!("เข้ารหัสกุญแจลงนามคลิปด้วย DPAPI ไม่สำเร็จ: {e}"))?;
+        .map_err(|e| format!("เข้ารหัสข้อมูลด้วย DPAPI ไม่สำเร็จ: {e}"))?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
         Ok(bytes)
@@ -213,14 +213,14 @@ fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Cryptography::{
         CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let input = CRYPT_INTEGER_BLOB {
-        cbData: u32::try_from(data.len()).map_err(|_| "ไฟล์กุญแจยาวเกินไป".to_string())?,
+        cbData: u32::try_from(data.len()).map_err(|_| "ข้อมูลที่เข้ารหัสยาวเกินไป".to_string())?,
         pbData: data.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
@@ -234,7 +234,7 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
         )
-        .map_err(|e| format!("ถอดรหัสกุญแจลงนามคลิป (DPAPI) ไม่สำเร็จ: {e}"))?;
+        .map_err(|e| format!("ถอดรหัสข้อมูล (DPAPI) ไม่สำเร็จ: {e}"))?;
         let bytes = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(HLOCAL(output.pbData as *mut core::ffi::c_void));
         Ok(bytes)
@@ -244,12 +244,12 @@ fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
 // Non-Windows builds are only used for development and unit tests; the key is stored
 // as-is because DPAPI is unavailable there.
 #[cfg(not(target_os = "windows"))]
-fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(data.to_vec())
 }
 
 #[cfg(not(target_os = "windows"))]
-fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(data.to_vec())
 }
 

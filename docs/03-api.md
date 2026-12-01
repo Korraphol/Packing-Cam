@@ -12,13 +12,14 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `updateRepo`, `hasUpdateToken` (boolean เท่านั้น ไม่คืนค่า token), `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
 | `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (รันบน dedicated MTA thread) |
 | `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` (`width`, `height`, `fps`, `deviceLabel`, `deviceFallback`, `formatFallback`, `cameraGen`) | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` (เลือกจาก native mode + fallback) และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
 | `stop_camera` | `{ expectedGen? }` | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง (ข้ามคำสั่งเก่าเมื่อ `expectedGen` ไม่ตรงกับ session ปัจจุบัน) |
 | `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars; เช็กพื้นที่ดิสก์ >= 500 MB; คลิปจะถูกจบอัตโนมัติเมื่อถึง `max_recording_minutes` หรือดิสก์เหลือ < 200 MB |
 | `stop_recording` | — | `VideoItemDto` | Finalize, rename แบบ retry (ไม่ลบไฟล์ที่บันทึกแล้วเมื่อผิดพลาด), คำนวณ `sha256`, บันทึก SQLite แบบลงนาม (`record_mac`) + audit `record` (มี timeout 60 วินาที) |
 | `list_videos` | `{ order?, dateFrom?, dateTo?, limit?, offset?, beforeCreatedAt?, beforeId? }` | `VideoListDto` | ค้นหารายการคลิปจาก `order_code`/`operator`/`station` + กรองวันที่ (`YYYY-MM-DD` หรือ RFC 3339) + cursor pagination (`beforeCreatedAt` + `beforeId`) |
+| `list_video_dates` | — | `VideoCalendarDto` | สรุปจำนวนและขนาดคลิปแยกตามเดือน (`months`: `YYYY-MM`) และวันที่ (`days`: `YYYY-MM-DD`) สำหรับปฏิทินเลือกดูคลิปแบบกล้องวงจรปิด |
 | `toggle_pin_video` | `{ id, pinned }` | `()` | ปักหมุดกันลบอัตโนมัติ + audit `pin`/`unpin` |
 | `open_video_in_explorer` | `{ file }` | `()` | DB lookup + `resolve_safe_video_path` + `SHOpenFolderAndSelectItems` บน Windows |
 | `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ปฏิเสธเมื่อลายเซ็น record เป็น `invalid` + ตรวจ SHA-256 + Save dialog (ผูก parent window) + ปฏิเสธ destination symlink / ทับไฟล์ต้นฉบับ + atomic write & rename + audit `export` |
@@ -32,6 +33,9 @@
 | `set_recording_policy` | `{ retentionDays, maxRecordingMinutes, autoCleanupMinFreeGb? }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตั้งค่าอายุเก็บคลิป (`0–3650` วัน), เวลาอัดสูงสุด (`0–480` นาที) และเกณฑ์ลบคลิปเก่าสุดเมื่อพื้นที่ว่างต่ำกว่า (`0–500` GB, `0` = ปิด) แล้วบันทึกใน `config.json` |
 | `sync_work_webview` | `{ url, x, y, width, height, visible, action? }` | `()` | สร้าง/ปรับตำแหน่ง/แสดง/ซ่อน child webview `work-site` ภายในหน้าต่างหลัก (serialized lock, unprivileged, allowlist-only, redirect ลิงก์ popup ภายใน `work-site` เอง, deny permissions) |
 | `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด; เปิด `uninstall.exe` ผ่าน `ShellExecuteW` (รองรับ UAC), `msiexec /x {GUID}` (ตรวจ `Publisher`), หรือ `ms-settings:appsfeatures` |
+| `check_for_update` | — | `UpdateCheckResult` | ตรวจเวอร์ชันล่าสุดจาก GitHub Releases (`updateRepo`, รองรับ Token สำหรับ Private Repo) คืน `currentVersion`, `latestVersion`, `updateAvailable`, `releaseNotes`, `installerName`, `installerSize`, `installerKind` |
+| `set_update_settings` | `{ repo?, token?, clearToken? }` | `RuntimeInfo` | ตั้งค่า `updateRepo` (`owner/repo`, บันทึกใน `config.json`) และ/หรือบันทึกหรือล้าง GitHub Token (เข้ารหัส DPAPI ลง `update-token.bin` หรืออ่านจาก `PACKING_CAM_UPDATE_TOKEN`; ไม่เก็บใน `config.json` และไม่คืนค่า token ให้ UI) |
+| `install_update` | — | `string` | ปฏิเสธขณะกำลังอัด; ดาวน์โหลด `SHA256SUMS.txt` + ตัวติดตั้งจาก GitHub allowlist (ใช้ API asset endpoint + `Accept: application/octet-stream` เมื่อมี Token), ตรวจ SHA-256, บันทึก audit `app_update`, ปิดกล้องและ `work-site` webview, และเปิดตัวติดตั้ง (`/P /UPDATE /R` หรือ `msiexec /passive`) แล้วปิดโปรแกรม |
 
 ## Tauri Events (Backend -> Frontend)
 
@@ -40,6 +44,7 @@
 - `recording-auto-stopped` — ส่งเมื่อ backend จบคลิปเอง payload `{ reason, video, error }` โดย `reason` = `max_duration` / `disk_low` / `camera_disconnected` และ `video` เป็น `VideoItemDto` เมื่อบันทึกสำเร็จ
 - `recording-warning` — ส่งครั้งแรกที่ encoder ปฏิเสธเฟรม (`WriteSample` error) หรือฝัง overlay ไม่สำเร็จระหว่างอัด
 - `videos-imported` — ส่งจำนวนคลิปที่นำเข้าจาก background legacy/reconcile import เพื่อให้ UI รีเฟรชประวัติคลิปอัตโนมัติ
+- `update-progress` — ส่งความคืบหน้าการอัปเดต `{ stage, downloadedBytes, totalBytes, percent }` (`checking`, `checksum`, `downloading`, `verifying`, `installing`)
 
 ## โครงสร้าง `VideoItemDto`
 

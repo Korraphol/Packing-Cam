@@ -1384,6 +1384,204 @@ textarea,
   box-shadow: inset 0 -1px 0 var(--accent);
 }
 
+.calendar-browser {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.calendar-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.calendar-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.calendar-title {
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.calendar-select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+  margin-top: 10px;
+}
+.calendar-weekday {
+  text-align: center;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 0;
+}
+.calendar-blank {
+  height: 30px;
+}
+.calendar-day {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.calendar-day.has-videos {
+  border-color: var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  cursor: pointer;
+}
+.calendar-day.has-videos:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+.calendar-day.is-selected {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.calendar-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 16px;
+}
+.calendar-day.is-selected .calendar-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #fff;
+}
+
+.status-update-pill {
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.status-update-pill:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.update-progress {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--input-bg);
+}
+.update-progress-head {
+  font-size: 12.5px;
+  color: var(--text);
+}
+.update-progress-bar {
+  display: block;
+  width: 100%;
+  height: 6px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--border);
+  accent-color: var(--accent);
+}
+.update-progress-bar::-webkit-progress-bar {
+  border-radius: 999px;
+  background: var(--border);
+}
+.update-progress-bar::-webkit-progress-value {
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 150ms ease;
+}
+.update-progress-bar::-moz-progress-bar {
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.update-source-config {
+  margin-top: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.update-source-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+.update-source-summary:hover {
+  color: var(--text);
+}
+.update-source-form {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.update-source-field {
+  display: grid;
+  gap: 4px;
+}
+.update-source-label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.update-source-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.update-notes-preview {
+  margin: 4px 0 0;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  color: inherit;
+}
+
 .pane-message {
   padding: 0 16px 10px;
 }

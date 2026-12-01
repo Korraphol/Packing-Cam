@@ -12,6 +12,8 @@ export default function StatusBar({
   resolutionId,
   lowDisk = false,
   appVersion = '',
+  updateInfo = null,
+  onOpenUpdates = null,
   onOpenLicense,
 }) {
   const format = formatVideoFormat(actualVideo)
@@ -47,6 +49,16 @@ export default function StatusBar({
       <div className="status-item status-muted">
         {appVersion ? `v${appVersion}` : 'Packing Cam'}
       </div>
+      {updateInfo?.updateAvailable && onOpenUpdates && (
+        <button
+          type="button"
+          className="status-update-pill"
+          onClick={onOpenUpdates}
+          title="มีเวอร์ชันใหม่พร้อมติดตั้ง — คลิกเพื่ออัปเดต"
+        >
+          มีอัปเดต v{updateInfo.latestVersion}
+        </button>
+      )}
       <div className="status-item status-muted status-credit">
         © 2026 Korraphol Dararattanasilp · All rights reserved
       </div>
