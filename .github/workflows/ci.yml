@@ -61,7 +61,7 @@ jobs:
           $expectedAuditVersion = '0.23.0'
           $currentAuditVersion = ''
           if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
-            $currentAuditVersion = ((cargo audit --version) -replace '^cargo-audit\s+', '').Trim()
+            $currentAuditVersion = ((cargo audit --version) -replace '^cargo-audit(?:-audit)?\s+', '').Trim()
           }
           if ($currentAuditVersion -ne $expectedAuditVersion) {
             cargo install --locked --force cargo-audit --version "=$expectedAuditVersion"

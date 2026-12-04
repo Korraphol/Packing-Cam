@@ -745,3 +745,14 @@
   - `tomllib` (`.cargo/audit.toml`) + `ruby -ryaml` (`ci.yml`, `build-windows.yml`) — OK
   - `npm test` — 55 passed, 0 failed
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
+
+## [2026-12-04] Antigravity | fix(deps): อัปเดต pin-project-lite ที่ถูก yank และออก v1.0.17 — ผ่าน
+- อัปเดต `pin-project-lite` ใน `src-tauri/Cargo.lock` จาก `0.2.18` (yanked) → `0.2.19` เพื่อผ่าน `cargo audit --deny yanked`
+- แก้ regex ตรวจเวอร์ชัน `cargo audit --version` ใน `.github/workflows/ci.yml` และ `.github/workflows/build-windows.yml` (`^cargo-audit(?:-audit)?\s+`) เพื่อไม่ให้ compile `0.23.0` ซ้ำทุกครั้ง
+- ปรับเวอร์ชันจาก `1.0.16` → `1.0.17` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`
+- ผลตรวจจริง:
+  - `ruby -ryaml` (`ci.yml`, `build-windows.yml`) — OK
+  - `npm test` — 55 passed, 0 failed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
