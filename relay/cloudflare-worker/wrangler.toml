@@ -1,0 +1,29 @@
+name = "packing-cam-issue-relay"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Target GitHub repository pinned on the server side (owner/repo)
+GITHUB_REPO = "Korraphol/Packing-Cam"
+# In-memory sliding-window rate limit fallback (requests per IP per window)
+RATE_LIMIT_MAX = "5"
+RATE_LIMIT_WINDOW_SEC = "600"
+
+# ---------------------------------------------------------------------------
+# Required / optional secrets (NEVER put real secrets in wrangler.toml):
+#   npx wrangler secret put GITHUB_TOKEN
+#   npx wrangler secret put INTAKE_KEY   # optional shared key (X-Packing-Cam-Key)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Optional: Cloudflare native Rate Limiting binding (distributed across isolates)
+# Uncomment if your Cloudflare account has the Rate Limiting API enabled.
+# When bound as RATE_LIMITER, src/index.js automatically prefers it over the
+# in-memory fallback.
+#
+# [[unsafe.bindings]]
+# name = "RATE_LIMITER"
+# type = "ratelimit"
+# namespace_id = "1001"
+# simple = { limit = 5, period = 60 }
+# ---------------------------------------------------------------------------

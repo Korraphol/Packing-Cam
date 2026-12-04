@@ -1,0 +1,12 @@
+{
+  "name": "packing-cam-issue-relay",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Zero-dependency Cloudflare Worker relay for Packing-Cam direct GitHub Issue reporting",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/index.test.mjs",
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy"
+  }
+}

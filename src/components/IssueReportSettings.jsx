@@ -1,16 +1,22 @@
 import { useEffect, useState } from 'react'
 import { exportLogs, setIssueReportSettings } from '../lib/api.js'
-import { describeExportResult } from '../lib/issueReport.js'
+import {
+  describeExportResult,
+  describeIssueDeliveryStatus,
+  describeIssueEndpointSource,
+} from '../lib/issueReport.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
 import { FormMessage, SettingRow, SettingsGroup } from './SettingsLayout.jsx'
 
-// Settings → "รายงานปัญหา": open the report dialog, and (admin) the destination repository,
-// the GitHub token (Issues: write, stored with DPAPI) and privacy masking.
+// Settings → "รายงานปัญหา": open the report dialog, and (admin) configure the relay
+// endpoint, destination repository, optional GitHub token (DPAPI) and privacy masking.
 export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpenReport }) {
   const savedRepo = runtimeInfo?.issueRepo || 'Korraphol/Packing-Cam'
-  const hasToken = Boolean(runtimeInfo?.hasIssueToken)
+  const delivery = describeIssueDeliveryStatus(runtimeInfo)
+  const { hasToken, endpoint: savedEndpoint, endpointSource } = delivery
   const redact = runtimeInfo?.issueRedact !== false
+  const [endpointInput, setEndpointInput] = useState(savedEndpoint)
   const [repoInput, setRepoInput] = useState(savedRepo)
   const [tokenInput, setTokenInput] = useState('')
   const [saving, setSaving] = useState(false)
@@ -21,6 +27,10 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
   useEffect(() => {
     setRepoInput(savedRepo)
   }, [savedRepo])
+
+  useEffect(() => {
+    setEndpointInput(savedEndpoint)
+  }, [savedEndpoint])
 
   async function apply(changes, successText) {
     setSaving(true)
@@ -54,14 +64,20 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
   async function handleSave(event) {
     event.preventDefault()
     const changes = {}
+    const endpoint = endpointInput.trim()
     const repo = repoInput.trim()
+    if (endpoint && endpoint !== savedEndpoint) changes.endpoint = endpoint
     if (repo && repo !== savedRepo) changes.repo = repo
     if (tokenInput.trim()) changes.token = tokenInput.trim()
-    if (!changes.repo && !changes.token) return
+    if (!changes.endpoint && !changes.repo && !changes.token) return
     if (await apply(changes, 'บันทึกการตั้งค่ารายงานปัญหาแล้ว')) setTokenInput('')
   }
 
-  const dirty = (repoInput.trim() && repoInput.trim() !== savedRepo) || tokenInput.trim()
+  const dirty = Boolean(
+    (endpointInput.trim() && endpointInput.trim() !== savedEndpoint) ||
+      (repoInput.trim() && repoInput.trim() !== savedRepo) ||
+      tokenInput.trim(),
+  )
 
   return (
     <SettingsGroup
@@ -69,16 +85,9 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
       icon="bug"
       title="รายงานปัญหา"
       description="ส่งปัญหาเข้า GitHub Issues พร้อม log การทำงานและข้อมูลเครื่อง · เมื่อโปรแกรมค้าง ปิดตัวเอง หรือเกิดข้อผิดพลาด จะมีหน้าต่างให้กดรายงานอัตโนมัติ"
-      aside={hasToken ? <span className="tag">ตั้งค่า Token แล้ว</span> : null}
+      aside={<span className="tag">{delivery.tag}</span>}
     >
-      <SettingRow
-        title="รายงานปัญหาตอนนี้"
-        description={
-          hasToken
-            ? `ส่งเข้า ${savedRepo} โดยตรง`
-            : 'ยังไม่ได้ตั้ง Token — จะบันทึกไฟล์รายงานและเปิดหน้า GitHub ให้ส่งเอง'
-        }
-      >
+      <SettingRow title="รายงานปัญหาตอนนี้" description={delivery.description}>
         <button type="button" className="btn" onClick={onOpenReport}>
           <Icon name="bug" size={15} />
           รายงานปัญหา...
@@ -122,9 +131,28 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
       </SettingRow>
       <details className="update-source-config">
         <summary className="update-source-summary">
-          <span>ปลายทางและ GitHub Token (สำหรับผู้ดูแลระบบ)</span>
+          <span>ตัวกลางส่งรายงาน ปลายทาง และ GitHub Token (สำหรับผู้ดูแลระบบ)</span>
         </summary>
         <form className="update-source-form" onSubmit={(event) => void handleSave(event)}>
+          <label className="update-source-field" htmlFor="issue-endpoint-input">
+            <span className="update-source-label">
+              URL ตัวกลางส่งรายงาน (Issue Relay Endpoint · HTTPS) · แหล่งที่มา:{' '}
+              {describeIssueEndpointSource(endpointSource)}
+            </span>
+            <input
+              id="issue-endpoint-input"
+              className="input mono"
+              value={endpointInput}
+              disabled={saving}
+              onChange={(event) => {
+                setEndpointInput(event.target.value)
+                setMessage(null)
+              }}
+              placeholder="https://packing-cam-issue-relay.<your-subdomain>.workers.dev/v1/report"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
           <label className="update-source-field" htmlFor="issue-repo-input">
             <span className="update-source-label">GitHub Repository ที่รับรายงาน (owner/repo)</span>
             <input
@@ -142,7 +170,7 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
           </label>
           <label className="update-source-field" htmlFor="issue-token-input">
             <span className="update-source-label">
-              GitHub Token (fine-grained · เฉพาะ repo นี้ · สิทธิ์ Issues: Read and write)
+              GitHub Token (ไม่บังคับ · ใช้แทนตัวกลาง · fine-grained สิทธิ์ Issues: Read and write)
             </span>
             <input
               id="issue-token-input"
@@ -164,6 +192,18 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
               <Icon name="save" size={14} />
               {saving ? 'กำลังบันทึก...' : 'บันทึก'}
             </button>
+            {endpointSource === 'config' && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={saving}
+                onClick={() =>
+                  void apply({ clearEndpoint: true }, 'ล้าง URL ตัวกลางส่งรายงานที่ตั้งค่าเองแล้ว')
+                }
+              >
+                ล้างค่ากำหนดเอง
+              </button>
+            )}
             {hasToken && (
               <button
                 type="button"
@@ -176,8 +216,9 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
             )}
           </div>
           <p className="update-source-hint">
-            Token ถูกเข้ารหัส DPAPI ต่อผู้ใช้ Windows ในไฟล์ issue-token.bin และไม่แสดงกลับบนหน้าจอ ·
-            ใช้ Token แยกจาก Token อัปเดต และให้สิทธิ์เฉพาะ Issues เท่านั้น
+            หากมี URL ตัวกลางส่งรายงาน โปรแกรมจะส่งรายงานเข้า GitHub Issues อัตโนมัติโดยไม่ต้องตั้ง Token
+            บนแต่ละเครื่อง · หากตั้ง GitHub Token ไว้จะใช้ส่งตรงแทนตัวกลาง (เข้ารหัส DPAPI ต่อผู้ใช้ Windows
+            ในไฟล์ issue-token.bin และไม่แสดงกลับบนหน้าจอ)
           </p>
           <FormMessage message={message} />
         </form>

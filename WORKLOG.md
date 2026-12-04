@@ -873,3 +873,31 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 122 passed, 0 failed (`0.35s`)
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` — 0 warnings / 0 errors
 - เตรียม commit, tag `v1.0.18` และ push ขึ้น `origin`
+
+
+
+## [2026-12-05] Antigravity | feat(issue-report): เพิ่ม Cloudflare Worker Issue Relay สำหรับส่งรายงานตรงเข้า GitHub Issues แบบ Zero-Config และแก้บัคระบบรายงานปัญหา — S76 เสร็จ (รอ deploy Worker S73 และรัน Windows CI)
+- Cloudflare Worker Issue Relay (`relay/cloudflare-worker/wrangler.toml`, `package.json`, `src/index.js`, `test/index.test.mjs`):
+  - Worker ESM แบบ zero-dependency (รองรับ Cloudflare Workers Free Tier): `GET /health` (ไม่เปิดเผย secret), `POST /` และ `POST /v1/report`, ตรวจ `X-Packing-Cam-Key` แบบ constant-time (เมื่อตั้ง `INTAKE_KEY`), ตรวจขนาด stream จริง `<= 256 KB`, ตรวจ JSON schema v1 + กรอง `labels` ตาม allowlist (รวม `"crash"`, บังคับมี `"packing-cam-report"`), rate limit (รองรับ Cloudflare `RATE_LIMITER` binding + in-memory sliding window ที่จำกัดขนาด map และคืน `429` + `Retry-After`), ล็อก `GITHUB_REPO` ฝั่งเซิร์ฟเวอร์, retry ไม่ใส่ labels เมื่อ GitHub ตอบ `422`/`403`, ส่ง follow-up comments พร้อม `warning` แบบ non-fatal และ sanitize error `500`/`502` ไม่ให้รั่วไหล token
+- Backend (`src-tauri/src/config.rs`, `commands.rs`, `issue_report.rs`, `updater.rs`):
+  - เพิ่ม `config.issue_endpoint` + `validate_issue_endpoint` (`https://`, ห้าม userinfo/fragment/localhost/private/link-local IP ใน non-test builds), รองรับ `PACKING_CAM_ISSUE_ENDPOINT` / `PACKING_CAM_ISSUE_INTAKE_KEY` (compile-time `option_env!` + runtime env) และ `PACKING_CAM_ISSUE_TOKEN` env fallback; ส่ง `X-Packing-Cam-Key` เฉพาะ endpoint ที่ฝังหรือมาจาก env เท่านั้น ไม่ส่งไปยัง host ที่กำหนดเอง
+  - ขยาย `RuntimeInfo` (`issueEndpoint`, `issueEndpointSource`, `hasIssueRelay`, `canSubmitDirectly`) และ `set_issue_report_settings` (`endpoint`, `clearEndpoint`) พร้อมบันทึก `AppConfig` แบบ transaction ก่อนเขียน/ลบ `issue-token.bin`
+  - แก้บัคทั้งหมดจากการตรวจสอบ: `last_submit` cooldown นับเฉพาะหลังส่งตรงสำเร็จ (`mode: "browser"` ไม่ติด cooldown), อ่าน `json["errors"]` เมื่อ GitHub 422 และ retry ไม่ใส่ labels ทั้ง `422`/`403`, อนุญาต redirect เฉพาะ `https://api.github.com` (สูงสุด 3 ครั้ง), จำกัดขนาด response 512 KB และปฏิเสธ `number == 0`, ลบ `.max(2_000)` floor พร้อมคุม body `<= 64,000` ตัวอักษร, ลด `MAX_PREFILL_URL_LEN` เหลือ `1,900` สำหรับ `ShellExecuteW`, แก้ข้อความ log ชื่อไฟล์ token และเพิ่ม mock-HTTP unit tests ใน `issue_report.rs`
+- Frontend (`src/lib/api.js`, `src/lib/issueReport.js`, `src/lib/issueReport.test.js`, `src/components/ReportIssueDialog.jsx`, `IssueReportSettings.jsx`, `ErrorBoundary.jsx`, `src/App.jsx`, `src/dev/tauriMock.js`):
+  - รองรับ `method: "relay"` ใน `describeSubmitResult`, แสดงสถานะ `ส่งตรง (GitHub Token)` / `พร้อมส่งตรงอัตโนมัติ` / `ส่งผ่านเบราว์เซอร์` และช่องตั้งค่า `issueEndpoint` + ปุ่มล้างค่ากำหนดเองในหน้าตั้งค่าผู้ดูแล
+  - แก้บัค `canFallback` หายหลังลองส่งซ้ำพลาด, แก้ปุ่ม Escape/backdrop หลังส่งสำเร็จให้ส่งสถานะ `'submitted'` เพื่อลบ incident ที่ส่งแล้ว, อัปเดต preview `<details>` อัตโนมัติแบบ debounce เมื่อแก้ฟอร์ม, และแก้ `App.jsx` camera lookup (`item.deviceId === deviceId`)
+- CI & Docs (`.github/workflows/build-windows.yml`, `.github/workflows/ci.yml`, `package.json`, `docs/03-api.md`, `docs/13-issue-relay-setup.md`, `TODO.md`):
+  - ต่อ `PACKING_CAM_ISSUE_ENDPOINT` (Repo Variable พร้อมตรวจ `https://`) และ `PACKING_CAM_ISSUE_INTAKE_KEY` (Repo Secret) เข้าขั้น build ใน `build-windows.yml`, เพิ่ม `node --test relay/cloudflare-worker/test/index.test.mjs` ใน `ci.yml` และ `build-windows.yml`, เพิ่ม script `test:relay` ใน `package.json`, อัปเดตสัญญา API ใน `docs/03-api.md` และเพิ่มคู่มือติดตั้งภาษาไทย `docs/13-issue-relay-setup.md`
+- ผลตรวจจริง (verified):
+  - `npm test` — 85 passed, 0 failed
+  - `npm run test:relay` — 19 passed, 0 failed
+  - `npm run build` (`vite build`) — passed (68 modules)
+  - Rust (`src-tauri/**`): ตรวจ static audit ครบทุกไฟล์ผ่าน (เครื่องนี้ไม่มี crate cache สำหรับออฟไลน์ใน sandbox และไม่มี `clippy` — รอรัน `cargo test --manifest-path src-tauri/Cargo.toml --locked` และ `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` บน Windows CI หลัง push)
+
+
+## [2026-12-05] Antigravity | ops(issue-relay): Deploy Cloudflare Worker `packing-cam-issue-relay` และทดสอบส่งเข้า GitHub Issues จริง — S73 ผ่าน
+- สร้าง `workers.dev` subdomain (`packing-cam-relay.workers.dev`) และ deploy `relay/cloudflare-worker/src/index.js` เป็น `packing-cam-issue-relay` บน Cloudflare (`GITHUB_REPO=Korraphol/Packing-Cam`, `RATE_LIMIT_MAX=5`, `RATE_LIMIT_WINDOW_SEC=600`, ผูก Secret `GITHUB_TOKEN` แบบ `secret_text`)
+- ตั้ง GitHub Repo Variable `PACKING_CAM_ISSUE_ENDPOINT=https://packing-cam-issue-relay.packing-cam-relay.workers.dev/v1/report` บน `Korraphol/Packing-Cam` (ตรวจด้วย `gh variable list`)
+- ผลตรวจจริง (verified):
+  - `GET https://packing-cam-issue-relay.packing-cam-relay.workers.dev/health` → `HTTP/2 200` (`{"ok":true,"service":"packing-cam-issue-relay"}`)
+  - `POST https://packing-cam-issue-relay.packing-cam-relay.workers.dev/v1/report` → `HTTP/2 201` สร้าง `https://github.com/Korraphol/Packing-Cam/issues/1` (`"warning":null`) และปิด smoke-test issue เรียบร้อยแล้ว (`gh issue close 1 --reason "not planned"`)

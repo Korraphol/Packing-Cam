@@ -153,8 +153,22 @@ export function submitIssueReport(request, mode = 'auto') {
   return tauriInvoke('submit_issue_report', { request, mode })
 }
 
-export function setIssueReportSettings({ repo = null, token = null, clearToken = false, redact = null } = {}) {
-  return tauriInvoke('set_issue_report_settings', { repo, token, clearToken, redact })
+export function setIssueReportSettings({
+  repo = null,
+  token = null,
+  clearToken = false,
+  redact = null,
+  endpoint = null,
+  clearEndpoint = false,
+} = {}) {
+  return tauriInvoke('set_issue_report_settings', {
+    repo,
+    token,
+    clearToken,
+    redact,
+    endpoint,
+    clearEndpoint,
+  })
 }
 
 export function openIssueReportLink(url) {

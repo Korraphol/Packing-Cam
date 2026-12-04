@@ -110,6 +110,8 @@ export function installTauriMock() {
     issueRepo: 'Korraphol/Packing-Cam',
     hasIssueToken: false,
     issueRedact: true,
+    issueEndpoint: '',
+    issueEndpointSource: 'none',
     incidents: [],
     issueCount: 0,
     inAppUpdateEnabled: false,
@@ -150,6 +152,10 @@ export function installTauriMock() {
       issueRepo: state.issueRepo,
       hasIssueToken: state.hasIssueToken,
       issueRedact: state.issueRedact,
+      issueEndpoint: state.issueEndpoint,
+      issueEndpointSource: state.issueEndpointSource,
+      hasIssueRelay: Boolean(state.issueEndpoint),
+      canSubmitDirectly: Boolean(state.hasIssueToken || state.issueEndpoint),
       inAppUpdateEnabled: state.inAppUpdateEnabled,
       updateRepoReadOnly: state.updateRepoReadOnly,
       configLoadDegraded: false,
@@ -439,14 +445,29 @@ export function installTauriMock() {
       await sleep(400)
       const ids = new Set(args.request?.incidentIds ?? [])
       state.incidents = state.incidents.filter((item) => !ids.has(item.id))
-      if (state.hasIssueToken && args.mode !== 'browser') {
-        state.issueCount += 1
-        return {
-          method: 'api',
-          issueUrl: `https://github.com/${state.issueRepo}/issues/${100 + state.issueCount}`,
-          issueNumber: 100 + state.issueCount,
-          savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
-          warning: null,
+      if (args.mode !== 'browser') {
+        if (state.hasIssueToken) {
+          state.issueCount += 1
+          return {
+            method: 'api',
+            issueUrl: `https://github.com/${state.issueRepo}/issues/${100 + state.issueCount}`,
+            issueNumber: 100 + state.issueCount,
+            savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+            warning: null,
+          }
+        }
+        if (state.issueEndpoint) {
+          state.issueCount += 1
+          return {
+            method: 'relay',
+            issueUrl: `https://github.com/${state.issueRepo}/issues/${100 + state.issueCount}`,
+            issueNumber: 100 + state.issueCount,
+            savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+            warning: null,
+          }
+        }
+        if (args.mode === 'api') {
+          throw new Error('ยังไม่ได้ตั้งค่าตัวกลางส่งรายงานหรือ GitHub Token')
         }
       }
       return {
@@ -460,6 +481,17 @@ export function installTauriMock() {
     set_issue_report_settings: (args) => {
       if (args.repo && !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(String(args.repo).trim())) {
         throw new Error('รูปแบบชื่อ GitHub repository ไม่ถูกต้อง (ต้องเป็น owner/repo เช่น Korraphol/Packing-Cam)')
+      }
+      if (args.clearEndpoint) {
+        state.issueEndpoint = ''
+        state.issueEndpointSource = 'none'
+      } else if (args.endpoint && String(args.endpoint).trim()) {
+        const ep = String(args.endpoint).trim()
+        if (!/^https:\/\/[^/\s]+/i.test(ep)) {
+          throw new Error('URL ตัวกลางส่งรายงานต้องขึ้นต้นด้วย https://')
+        }
+        state.issueEndpoint = ep
+        state.issueEndpointSource = 'config'
       }
       if (args.repo) state.issueRepo = String(args.repo).trim()
       if (args.clearToken) state.hasIssueToken = false

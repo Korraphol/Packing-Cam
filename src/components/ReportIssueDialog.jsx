@@ -23,11 +23,18 @@ export default function ReportIssueDialog({
   incidents = [],
   auto = false,
   hasToken = false,
+  hasRelay = false,
+  canSubmitDirectly,
+  issueEndpoint = '',
   repo = '',
   redact = true,
   getContext,
   onClose,
 }) {
+  const directSubmit =
+    typeof canSubmitDirectly === 'boolean'
+      ? canSubmitDirectly
+      : Boolean(hasToken || hasRelay || issueEndpoint)
   const info = describeReportKind(kind)
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -44,9 +51,25 @@ export default function ReportIssueDialog({
   const titleRef = useRef(null)
   const onCloseRef = useRef(onClose)
   const busyRef = useRef(false)
+  const resultRef = useRef(null)
+  const previewReqSeqRef = useRef(0)
+  const prevPreviewOpenRef = useRef(false)
+  const buildRequestRef = useRef(null)
+  const incidentIds = incidents.map((item) => item.id)
+  const incidentKey = incidentIds.join('|')
+  const buildRequest = () => ({
+    kind,
+    title: title.trim() || info.defaultTitle,
+    description: description.trim(),
+    includeLogs,
+    incidentIds,
+    context: typeof getContext === 'function' ? getContext() : {},
+  })
   useLayoutEffect(() => {
     onCloseRef.current = onClose
     busyRef.current = sending || exporting
+    resultRef.current = result
+    buildRequestRef.current = buildRequest
   })
 
   // Fresh form every time the dialog opens.
@@ -77,7 +100,7 @@ export default function ReportIssueDialog({
     const handleKeyDown = (event) => {
       if (event.key === 'Escape' && !busyRef.current) {
         event.preventDefault()
-        onCloseRef.current?.('later')
+        onCloseRef.current?.(resultRef.current ? 'submitted' : 'later')
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -90,29 +113,65 @@ export default function ReportIssueDialog({
     }
   }, [open, auto])
 
-  if (!open) return null
+  // Keep the preview in sync whenever the details panel is open and form inputs change.
+  useEffect(() => {
+    if (!open || !preview.open || result) {
+      prevPreviewOpenRef.current = false
+      return undefined
+    }
+    const justOpened = !prevPreviewOpenRef.current
+    prevPreviewOpenRef.current = true
+    const seq = ++previewReqSeqRef.current
+    let cancelled = false
 
-  const incidentIds = incidents.map((item) => item.id)
-  const buildRequest = () => ({
-    kind,
-    title: title.trim() || info.defaultTitle,
-    description: description.trim(),
-    includeLogs,
-    incidentIds,
-    context: typeof getContext === 'function' ? getContext() : {},
-  })
+    const run = async () => {
+      setPreview((prev) => (prev.open ? { ...prev, loading: true, error: '' } : prev))
+      try {
+        const res = await previewIssueReport(buildRequestRef.current())
+        if (!cancelled && seq === previewReqSeqRef.current) {
+          setPreview((prev) =>
+            prev.open ? { open: true, loading: false, text: res.text, error: '' } : prev,
+          )
+        }
+      } catch (err) {
+        if (!cancelled && seq === previewReqSeqRef.current) {
+          setPreview((prev) =>
+            prev.open ? { open: true, loading: false, text: '', error: err.message } : prev,
+          )
+        }
+      }
+    }
+
+    if (justOpened) {
+      void run()
+      return () => {
+        cancelled = true
+      }
+    }
+
+    const timer = setTimeout(() => {
+      void run()
+    }, 300)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [open, preview.open, result, title, description, includeLogs, kind, incidentKey])
+
+  if (!open) return null
 
   async function handleSubmit(mode = 'auto') {
     if (sending) return
     setSending(true)
     setError('')
-    setCanFallback(false)
+    if (mode !== 'browser') setCanFallback(false)
     try {
       const res = await submitIssueReport(buildRequest(), mode)
+      setCanFallback(false)
       setResult(res)
     } catch (err) {
       setError(err.message)
-      setCanFallback(hasToken && mode !== 'browser')
+      setCanFallback((prev) => directSubmit && (mode !== 'browser' || prev))
     } finally {
       setSending(false)
     }
@@ -146,16 +205,8 @@ export default function ReportIssueDialog({
     onClose?.('dismissed')
   }
 
-  async function togglePreview(nextOpen) {
-    setPreview((prev) => ({ ...prev, open: nextOpen }))
-    if (!nextOpen) return
-    setPreview({ open: true, loading: true, text: '', error: '' })
-    try {
-      const res = await previewIssueReport(buildRequest())
-      setPreview({ open: true, loading: false, text: res.text, error: '' })
-    } catch (err) {
-      setPreview({ open: true, loading: false, text: '', error: err.message })
-    }
+  function togglePreview(nextOpen) {
+    setPreview((prev) => (nextOpen ? { ...prev, open: true } : { ...prev, open: false, loading: false }))
   }
 
   async function handleCopyLink() {
@@ -176,7 +227,9 @@ export default function ReportIssueDialog({
       className="modal-backdrop"
       role="presentation"
       onClick={(event) => {
-        if (event.target === event.currentTarget && !sending && !auto) onClose?.('later')
+        if (event.target === event.currentTarget && !sending && !auto) {
+          onClose?.(result ? 'submitted' : 'later')
+        }
       }}
     >
       <div
@@ -293,8 +346,11 @@ export default function ReportIssueDialog({
                 {redact
                   ? ' — เลขออเดอร์ ชื่อผู้บันทึก และชื่อผู้ใช้ Windows จะถูกปิดบังก่อนส่ง'
                   : ' — ไม่ได้เปิดการปิดบังข้อมูล (เหมาะกับ repo ส่วนตัวเท่านั้น)'}
-                {!hasToken &&
-                  ' · ยังไม่ได้ตั้ง Token จึงจะบันทึกไฟล์รายงานและเปิดหน้า GitHub ให้แนบไฟล์และกดส่งเอง'}
+                {directSubmit
+                  ? hasToken
+                    ? ' · ส่งตรงเข้า GitHub Issues ทันทีผ่าน Token ที่ตั้งค่าไว้'
+                    : ' · ส่งตรงเข้า GitHub Issues อัตโนมัติ ไม่ต้องตั้งค่า Token'
+                  : ' · ยังไม่ได้ตั้งค่าตัวกลางส่งรายงานหรือ Token จึงจะบันทึกไฟล์รายงานและเปิดหน้า GitHub ให้แนบไฟล์และกดส่งเอง'}
               </p>
 
               <div className="report-export-row">
@@ -322,12 +378,16 @@ export default function ReportIssueDialog({
                 open={preview.open}
                 onToggle={(event) => {
                   if (event.currentTarget.open !== preview.open) {
-                    void togglePreview(event.currentTarget.open)
+                    togglePreview(event.currentTarget.open)
                   }
                 }}
               >
                 <summary>ดูข้อมูลทั้งหมดที่จะส่ง</summary>
-                {preview.loading && <p className="report-note">กำลังรวบรวมข้อมูล...</p>}
+                {preview.loading && (
+                  <p className="report-note">
+                    {preview.text ? 'กำลังอัปเดตตัวอย่างข้อมูล...' : 'กำลังรวบรวมข้อมูล...'}
+                  </p>
+                )}
                 {preview.error && <InfoBar tone="error">{preview.error}</InfoBar>}
                 {preview.text && <pre className="report-preview-text selectable">{preview.text}</pre>}
               </details>
@@ -382,8 +442,8 @@ export default function ReportIssueDialog({
                 disabled={sending}
                 onClick={() => void handleSubmit('auto')}
               >
-                <Icon name={hasToken ? 'send' : 'globe'} size={15} />
-                {sending ? 'กำลังส่ง...' : hasToken ? 'ส่งรายงาน' : 'ส่งผ่าน GitHub'}
+                <Icon name={directSubmit ? 'send' : 'globe'} size={15} />
+                {sending ? 'กำลังส่ง...' : directSubmit ? 'ส่งรายงาน' : 'ส่งผ่าน GitHub'}
               </button>
             </>
           )}

@@ -72,6 +72,9 @@ pub struct AppConfig {
     /// GitHub repository (`owner/repo`) that receives problem reports (GitHub Issues).
     #[serde(default = "default_issue_repo")]
     pub issue_repo: String,
+    /// Optional custom HTTPS issue relay endpoint (overrides compile-time/env relay when set).
+    #[serde(default)]
+    pub issue_endpoint: String,
     /// Mask order codes, operator names and Windows user names before a report leaves the
     /// station (default on: the default repository is public).
     #[serde(default = "default_issue_redact")]
@@ -168,6 +171,7 @@ impl AppConfig {
             auto_cleanup_min_free_gb: 0,
             update_repo: default_update_repo(),
             issue_repo: default_issue_repo(),
+            issue_endpoint: String::new(),
             issue_redact: default_issue_redact(),
             load_degraded: false,
             load_error: None,
@@ -276,6 +280,20 @@ impl AppConfig {
                                     .unwrap_or_else(|_| default_update_repo());
                                 parsed.issue_repo = validate_github_repo(&parsed.issue_repo)
                                     .unwrap_or_else(|_| default_issue_repo());
+                                if !parsed.issue_endpoint.trim().is_empty() {
+                                    if let Ok(valid_ep) =
+                                        validate_issue_endpoint(&parsed.issue_endpoint)
+                                    {
+                                        parsed.issue_endpoint = valid_ep;
+                                    } else {
+                                        tracing::warn!(
+                                            "config.json issueEndpoint is invalid; ignoring"
+                                        );
+                                        parsed.issue_endpoint = String::new();
+                                    }
+                                } else {
+                                    parsed.issue_endpoint = String::new();
+                                }
                                 return parsed;
                             }
                             Err(err) => {
@@ -596,6 +614,94 @@ pub fn validate_work_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url
 
 fn is_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
     v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+}
+
+fn is_blocked_public_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking 198.18.0.0/15
+        || o[0] >= 240 // reserved 240.0.0.0/4
+}
+
+fn is_blocked_public_ipv6(v6: std::net::Ipv6Addr) -> bool {
+    let seg0 = v6.segments()[0];
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
+        || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
+        || (seg0 & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+        || v6
+            .to_ipv4_mapped()
+            .or_else(|| v6.to_ipv4())
+            .map(is_blocked_public_ipv4)
+            .unwrap_or(false)
+}
+
+pub(crate) fn validate_issue_endpoint_inner(
+    raw: &str,
+    allow_test_loopback: bool,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || raw.chars().any(|c| c.is_control()) {
+        return Err(
+            "URL ตัวกลางส่งรายงานไม่ถูกต้อง (ต้องเป็น https:// และยาวไม่เกิน 256 ตัวอักษร)".to_string(),
+        );
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "รูปแบบ URL ตัวกลางส่งรายงานไม่ถูกต้อง".to_string())?;
+    if parsed.fragment().is_some() {
+        return Err("URL ตัวกลางส่งรายงานต้องไม่มีส่วน #fragment".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("ไม่อนุญาตให้ใส่ username/password ใน URL ตัวกลางส่งรายงาน".to_string());
+    }
+    let Some(host_raw) = parsed.host_str() else {
+        return Err("URL ตัวกลางส่งรายงานไม่มีชื่อโฮสต์".to_string());
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    let is_test_loopback = cfg!(test) && allow_test_loopback && host == "127.0.0.1";
+    if is_test_loopback {
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("URL ตัวกลางส่งรายงานต้องเป็น https:// เท่านั้น".to_string());
+        }
+        return Ok(parsed.to_string());
+    }
+    if parsed.scheme() != "https" {
+        return Err("URL ตัวกลางส่งรายงานต้องเป็น https:// เท่านั้น".to_string());
+    }
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return Err("ไม่อนุญาตให้ใช้ localhost หรือโดเมนภายในเป็น URL ตัวกลางส่งรายงาน".to_string());
+    }
+    let ip_candidate = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>() {
+        let blocked = match ip {
+            IpAddr::V4(v4) => is_blocked_public_ipv4(v4),
+            IpAddr::V6(v6) => is_blocked_public_ipv6(v6),
+        };
+        if blocked {
+            return Err("ไม่อนุญาตให้ใช้ loopback หรือ IP ภายในเป็น URL ตัวกลางส่งรายงาน".to_string());
+        }
+    } else if !host.contains('.') {
+        return Err("ชื่อโฮสต์ของ URL ตัวกลางส่งรายงานไม่ถูกต้อง".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn validate_issue_endpoint(raw: &str) -> Result<String, String> {
+    validate_issue_endpoint_inner(raw, false)
 }
 
 pub fn validate_cctv_url(raw: &str) -> Result<url::Url, String> {
@@ -1520,6 +1626,37 @@ mod tests {
         assert!(validate_github_repo("owner/..").is_err());
         assert!(validate_github_repo("-owner/repo").is_err());
         assert!(validate_github_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn validate_issue_endpoint_enforces_https_and_rejects_local_or_private_hosts() {
+        assert_eq!(
+            validate_issue_endpoint("https://packing-cam-relay.example.workers.dev/v1/report")
+                .unwrap(),
+            "https://packing-cam-relay.example.workers.dev/v1/report"
+        );
+        assert!(validate_issue_endpoint("").is_err());
+        assert!(validate_issue_endpoint("http://packing-cam-relay.example.workers.dev/").is_err());
+        assert!(validate_issue_endpoint("https://user:pass@relay.example.com/").is_err());
+        assert!(validate_issue_endpoint("https://relay.example.com/v1#frag").is_err());
+        assert!(validate_issue_endpoint("https://localhost/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://sub.localhost/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://relay.local/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://127.0.0.1/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://10.0.0.5/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://192.168.1.10/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://172.16.0.5/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://169.254.169.254/latest").is_err());
+        assert!(validate_issue_endpoint("https://[::1]/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://[fc00::1]/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://[::ffff:127.0.0.1]/v1/report").is_err());
+        assert!(validate_issue_endpoint("https://intranet/v1/report").is_err());
+        let too_long = format!("https://relay.example.com/{}", "a".repeat(250));
+        assert!(validate_issue_endpoint(&too_long).is_err());
+
+        // Test-only loopback helper allows http://127.0.0.1
+        assert!(validate_issue_endpoint_inner("http://127.0.0.1:8787/v1/report", true).is_ok());
+        assert!(validate_issue_endpoint_inner("http://127.0.0.1:8787/v1/report", false).is_err());
     }
 
     #[test]

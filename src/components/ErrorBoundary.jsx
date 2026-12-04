@@ -72,6 +72,13 @@ export default class ErrorBoundary extends Component {
           kind="ui_error"
           incidents={incident ? [incident] : []}
           hasToken={Boolean(runtime?.hasIssueToken)}
+          hasRelay={Boolean(runtime?.hasIssueRelay)}
+          canSubmitDirectly={
+            typeof runtime?.canSubmitDirectly === 'boolean'
+              ? runtime.canSubmitDirectly
+              : Boolean(runtime?.hasIssueToken || runtime?.hasIssueRelay)
+          }
+          issueEndpoint={runtime?.issueEndpoint || ''}
           repo={runtime?.issueRepo || ''}
           redact={runtime?.issueRedact !== false}
           getContext={() => ({ crashedIn: 'react-render', message: String(error?.message || '') })}

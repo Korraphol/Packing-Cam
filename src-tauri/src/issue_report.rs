@@ -8,10 +8,12 @@
 //!   tail of `packing-cam.log`. Order codes, operator names and the Windows user name are
 //!   masked first (`issueRedact`, on by default because the default repository is public);
 //!   credentials and tokens are always masked.
-//! * It is posted with a fine-grained GitHub token (Issues: write) that an admin stores in
-//!   Settings (DPAPI, `issue-token.bin`, never returned to the UI). Without a token — or when
-//!   posting fails — the report is saved under `reports/` and the GitHub "new issue" page
-//!   opens pre-filled so the user can attach the file.
+//! * Reports are submitted directly either with a GitHub token stored in Settings (DPAPI,
+//!   `issue-token.bin` or `PACKING_CAM_ISSUE_TOKEN` env fallback, never returned to the UI)
+//!   or through the configured Cloudflare Worker Issue Relay (`issueEndpoint` /
+//!   `PACKING_CAM_ISSUE_ENDPOINT`). Without either — or when the user chooses browser
+//!   fallback — the report is saved under `reports/` and the GitHub "new issue" page opens
+//!   pre-filled so the user can attach the file.
 //! * **Export** (`export_logs`) writes the same machine / app summary plus the *full* log to
 //!   a `.txt` file wherever the user chooses, to send by hand (LINE, e-mail, USB stick).
 
@@ -21,11 +23,13 @@ use crate::commands::{
 use crate::config::{
     disk_free_bytes, disk_total_bytes, incidents_dir, issue_token_path, logs_dir,
     redact_url_credentials, rename_with_retry, reports_dir, safe_order, session_marker_path,
-    validate_github_repo, AppConfig,
+    validate_github_repo, validate_issue_endpoint, validate_issue_endpoint_inner, AppConfig,
 };
 use crate::logging::LOG_FILE_NAME;
 use crate::retention::count_recovered_files;
-use crate::updater::{clear_update_token_at, load_update_token_at, save_update_token_at};
+use crate::updater::{
+    clean_token_str, clear_update_token_at, load_update_token_at, save_update_token_at,
+};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -67,14 +71,18 @@ const MAX_CONTEXT_ENTRIES: usize = 30;
 const MAX_CONTEXT_VALUE_CHARS: usize = 300;
 /// GitHub rejects issue / comment bodies over 65,536 characters; keep a safety margin.
 const GITHUB_BODY_BUDGET: usize = 60_000;
+const MAX_GITHUB_BODY_CHARS: usize = 64_000;
 const MAX_INCIDENTS_IN_BODY: usize = 5;
 const MAX_INCIDENT_DETAILS_IN_BODY: usize = 4_000;
 const LOG_TAIL_BYTES: u64 = 170 * 1024;
 /// The current log plus its rotated backup (5 MB each) fit in a manual export.
 const EXPORT_LOG_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_LOG_COMMENTS: usize = 2;
-/// Encoded length cap for the pre-filled `issues/new?...` URL (GitHub answers 414 above ~8 KB).
-const MAX_PREFILL_URL_LEN: usize = 7_000;
+const MAX_RELAY_COMMENTS: usize = 3;
+const MAX_RELAY_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 512 * 1024;
+/// Encoded length cap for the pre-filled `issues/new?...` URL (kept under ~2 KB for Windows `ShellExecuteW`).
+const MAX_PREFILL_URL_LEN: usize = 1_900;
 const MIN_SUBMIT_INTERVAL: Duration = Duration::from_secs(15);
 
 const MAIN_HANG_THRESHOLD_MS: u64 = 20_000;
@@ -1491,14 +1499,18 @@ pub fn build_report(
     if req.include_logs {
         let log = redactor.redact(log_text).replace("```", "ˋˋˋ");
         let overhead = body.chars().count() + footer.chars().count() + 400;
-        let first_budget = GITHUB_BODY_BUDGET.saturating_sub(overhead).max(2_000);
+        let first_budget = GITHUB_BODY_BUDGET.saturating_sub(overhead);
         let (tail, older, dropped) =
             split_log_tail(&log, first_budget, GITHUB_BODY_BUDGET - 400, MAX_LOG_COMMENTS);
-        body.push_str(&format!(
-            "\n### Log การทำงาน (ส่วนท้ายล่าสุด)\n\n<details><summary>{LOG_FILE_NAME} — {} บรรทัดล่าสุด</summary>\n\n{}\n\n</details>\n",
-            tail.lines().count(),
-            code_block(if tail.is_empty() { "(ไม่มี log)" } else { &tail })
-        ));
+        if first_budget > 0 {
+            body.push_str(&format!(
+                "\n### Log การทำงาน (ส่วนท้ายล่าสุด)\n\n<details><summary>{LOG_FILE_NAME} — {} บรรทัดล่าสุด</summary>\n\n{}\n\n</details>\n",
+                tail.lines().count(),
+                code_block(if tail.is_empty() { "(ไม่มี log)" } else { &tail })
+            ));
+        } else if !older.is_empty() {
+            body.push_str("\n_แนบ log การทำงานไว้ในความเห็นถัดไปเนื่องจากเนื้อหารายงานหลักยาวมาก_\n");
+        }
         let total = older.len();
         for (idx, chunk) in older.into_iter().enumerate() {
             log_comments.push(format!(
@@ -1517,6 +1529,9 @@ pub fn build_report(
         body.push_str("\n_ผู้ใช้เลือกไม่แนบ log_\n");
     }
     body.push_str(&footer);
+    if body.chars().count() > MAX_GITHUB_BODY_CHARS {
+        body = clip_chars(&body, MAX_GITHUB_BODY_CHARS);
+    }
 
     let mut summary_body = summary;
     summary_body.push_str(&footer);
@@ -1735,11 +1750,96 @@ pub fn validate_issue_link(url: &str, repo: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------------------
-// GitHub API
+// GitHub API & Cloudflare Worker Issue Relay
 // ---------------------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedIssueEndpoint {
+    pub url: String,
+    /// `"config"` | `"bundled"` | `"env"` | `"none"`
+    pub source: &'static str,
+    /// Optional `X-Packing-Cam-Key` header — ONLY populated for `"bundled"` or `"env"`,
+    /// never leaked to a custom `"config"` host.
+    pub intake_key: Option<String>,
+}
+
+fn clean_intake_key(raw: &str) -> Option<String> {
+    clean_token_str(raw).ok().flatten()
+}
+
+pub(crate) fn resolve_issue_endpoint_with(
+    config_endpoint: &str,
+    bundled_endpoint: Option<&str>,
+    env_endpoint: Option<&str>,
+    bundled_key: Option<&str>,
+    env_key: Option<&str>,
+    allow_test_loopback: bool,
+) -> ResolvedIssueEndpoint {
+    let trimmed_cfg = config_endpoint.trim();
+    if !trimmed_cfg.is_empty() {
+        if let Ok(url) = validate_issue_endpoint_inner(trimmed_cfg, allow_test_loopback) {
+            return ResolvedIssueEndpoint {
+                url,
+                source: "config",
+                intake_key: None,
+            };
+        }
+    }
+    if let Some(raw) = bundled_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(url) = validate_issue_endpoint_inner(raw, allow_test_loopback) {
+            let intake_key = bundled_key
+                .and_then(clean_intake_key)
+                .or_else(|| env_key.and_then(clean_intake_key));
+            return ResolvedIssueEndpoint {
+                url,
+                source: "bundled",
+                intake_key,
+            };
+        }
+    }
+    if let Some(raw) = env_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(url) = validate_issue_endpoint_inner(raw, allow_test_loopback) {
+            let intake_key = env_key
+                .and_then(clean_intake_key)
+                .or_else(|| bundled_key.and_then(clean_intake_key));
+            return ResolvedIssueEndpoint {
+                url,
+                source: "env",
+                intake_key,
+            };
+        }
+    }
+    ResolvedIssueEndpoint {
+        url: String::new(),
+        source: "none",
+        intake_key: None,
+    }
+}
+
+pub fn resolve_issue_endpoint(config_endpoint: &str) -> ResolvedIssueEndpoint {
+    let env_endpoint = std::env::var("PACKING_CAM_ISSUE_ENDPOINT").ok();
+    let env_key = std::env::var("PACKING_CAM_ISSUE_INTAKE_KEY").ok();
+    resolve_issue_endpoint_with(
+        config_endpoint,
+        option_env!("PACKING_CAM_ISSUE_ENDPOINT"),
+        env_endpoint.as_deref(),
+        option_env!("PACKING_CAM_ISSUE_INTAKE_KEY"),
+        env_key.as_deref(),
+        false,
+    )
+}
+
+pub fn load_issue_token() -> Option<String> {
+    if let Some(stored) = load_update_token_at(&issue_token_path()) {
+        return Some(stored);
+    }
+    std::env::var("PACKING_CAM_ISSUE_TOKEN")
+        .ok()
+        .and_then(|v| clean_token_str(&v).ok().flatten())
+}
+
 pub fn has_issue_token() -> bool {
-    load_update_token_at(&issue_token_path()).is_some()
+    load_issue_token().is_some()
 }
 
 pub fn describe_github_status(status: u16, repo: &str) -> String {
@@ -1754,10 +1854,89 @@ pub fn describe_github_status(status: u16, repo: &str) -> String {
     }
 }
 
-fn github_client() -> Result<reqwest::Client, String> {
+pub fn describe_relay_status(
+    status: u16,
+    code: Option<&str>,
+    error_msg: Option<&str>,
+) -> String {
+    let base = match (status, code) {
+        (401, _) | (_, Some("unauthorized")) => {
+            "ตัวกลางส่งรายงานปฏิเสธคำขอ (401 — รหัสยืนยันไม่ถูกต้อง)".to_string()
+        }
+        (413, _) => "ข้อมูลรายงานมีขนาดใหญ่เกินกำหนดของตัวกลางส่งรายงาน (413)".to_string(),
+        (429, _) | (_, Some("rate_limited")) => {
+            "ส่งรายงานถี่เกินกำหนด (429) — กรุณารอสักครู่แล้วลองใหม่".to_string()
+        }
+        (500, Some("misconfigured")) => {
+            "ตัวกลางส่งรายงานยังไม่ได้ตั้งค่า GitHub Token ฝั่งเซิร์ฟเวอร์".to_string()
+        }
+        (502 | 503 | 504, _) => {
+            format!("ตัวกลางส่งรายงานเชื่อมต่อ GitHub ไม่สำเร็จ (HTTP {status}) — กรุณาลองใหม่ภายหลัง")
+        }
+        (s, _) if s >= 500 => {
+            format!("เซิร์ฟเวอร์ตัวกลางส่งรายงานขัดข้อง (HTTP {s}) — กรุณาลองใหม่ภายหลัง")
+        }
+        (s, _) => format!("ส่งรายงานผ่านตัวกลางไม่สำเร็จ (HTTP {s})"),
+    };
+    let clean_err = error_msg
+        .map(|m| clip_chars(&strip_controls(m.trim(), false), 200))
+        .filter(|m| !m.is_empty());
+    match clean_err {
+        Some(detail) => format!("{base} — {detail}"),
+        None => base,
+    }
+}
+
+fn is_allowed_github_api_redirect(raw: &str, allow_test_http: bool) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let host = url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
+    if cfg!(test)
+        && allow_test_http
+        && host.as_deref() == Some("127.0.0.1")
+        && matches!(url.scheme(), "http" | "https")
+    {
+        return true;
+    }
+    url.scheme() == "https" && url.port().is_none() && host.as_deref() == Some("api.github.com")
+}
+
+fn github_redirect_policy(allow_test_http: bool) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 3 {
+            attempt.error("มีการ redirect มากเกินไป")
+        } else if is_allowed_github_api_redirect(attempt.url().as_str(), allow_test_http) {
+            attempt.follow()
+        } else {
+            attempt.error("ไม่อนุญาตให้ redirect ไปยังโดเมนภายนอก")
+        }
+    })
+}
+
+fn github_client_inner(allow_test_http: bool) -> Result<reqwest::Client, String> {
+    let test_http = cfg!(test) && allow_test_http;
     reqwest::Client::builder()
-        .https_only(true)
-        .user_agent(format!("PackingCam/{}", env!("CARGO_PKG_VERSION")))
+        .https_only(!test_http)
+        .user_agent(format!("Packing-Cam/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(60))
+        .redirect(github_redirect_policy(test_http))
+        .build()
+        .map_err(|e| format!("สร้างตัวเชื่อมต่อเครือข่ายไม่สำเร็จ: {}", e.without_url()))
+}
+
+fn relay_client_inner(allow_test_http: bool) -> Result<reqwest::Client, String> {
+    let test_http = cfg!(test) && allow_test_http;
+    reqwest::Client::builder()
+        .https_only(!test_http)
+        .user_agent(format!("Packing-Cam/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(60))
@@ -1766,13 +1945,39 @@ fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("สร้างตัวเชื่อมต่อเครือข่ายไม่สำเร็จ: {}", e.without_url()))
 }
 
+async fn read_http_json_capped(
+    mut resp: reqwest::Response,
+    service: &str,
+) -> Result<(u16, Result<serde_json::Value, String>), String> {
+    let status = resp.status().as_u16();
+    if let Some(len) = resp.content_length() {
+        if len > MAX_HTTP_RESPONSE_BYTES as u64 {
+            return Err(format!("คำตอบจาก {service} มีขนาดใหญ่เกินกำหนด"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("อ่านคำตอบจาก {service} ไม่สำเร็จ: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!("คำตอบจาก {service} มีขนาดใหญ่เกินกำหนด"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let parsed = serde_json::from_slice(&buf)
+        .map_err(|e| format!("คำตอบจาก {service} ไม่ใช่ JSON ที่ถูกต้อง: {e}"));
+    Ok((status, parsed))
+}
+
 async fn github_post(
     client: &reqwest::Client,
     url: &str,
     token: &str,
     payload: &serde_json::Value,
-) -> Result<(u16, serde_json::Value), String> {
-    let mut resp = client
+) -> Result<(u16, Result<serde_json::Value, String>), String> {
+    let resp = client
         .post(url)
         .bearer_auth(token)
         .header("Accept", "application/vnd.github+json")
@@ -1781,22 +1986,49 @@ async fn github_post(
         .send()
         .await
         .map_err(|e| format!("เชื่อมต่อ GitHub ไม่สำเร็จ: {}", e.without_url()))?;
-    let status = resp.status().as_u16();
-    let mut buf = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("อ่านคำตอบจาก GitHub ไม่สำเร็จ: {}", e.without_url()))?
+    read_http_json_capped(resp, "GitHub").await
+}
+
+pub fn format_github_error_detail(json: &serde_json::Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(msg) = json
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
-        if buf.len() + chunk.len() > 512 * 1024 {
-            break;
-        }
-        buf.extend_from_slice(&chunk);
+        parts.push(strip_controls(msg, false));
     }
-    Ok((
-        status,
-        serde_json::from_slice(&buf).unwrap_or(serde_json::Value::Null),
-    ))
+    if let Some(errors) = json.get("errors").and_then(|e| e.as_array()) {
+        let mut items: Vec<String> = Vec::new();
+        for err in errors.iter().take(5) {
+            if let Some(s) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                items.push(strip_controls(s, false));
+                continue;
+            }
+            let field = err.get("field").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let code = err.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let msg = err.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let piece = match (field, msg, code) {
+                (f, m, _) if !f.is_empty() && !m.is_empty() => format!("{f}: {m}"),
+                (f, "", c) if !f.is_empty() && !c.is_empty() => format!("{f} ({c})"),
+                ("", m, _) if !m.is_empty() => m.to_string(),
+                ("", "", c) if !c.is_empty() => c.to_string(),
+                _ => String::new(),
+            };
+            if !piece.is_empty() {
+                items.push(strip_controls(&piece, false));
+            }
+        }
+        if !items.is_empty() {
+            parts.push(items.join("; "));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", clip_chars(&parts.join(": "), 300))
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1807,36 +2039,44 @@ pub struct SubmittedIssue {
     pub comments_failed: usize,
 }
 
-async fn create_github_issue(
+async fn create_github_issue_at(
+    api_base: &str,
     repo: &str,
     token: &str,
     draft: &ReportDraft,
+    allow_test_http: bool,
 ) -> Result<SubmittedIssue, String> {
     let repo = validate_github_repo(repo)?;
-    let client = github_client()?;
-    let api = format!("https://api.github.com/repos/{repo}/issues");
+    let client = github_client_inner(allow_test_http)?;
+    let base = api_base.trim_end_matches('/');
+    let api = format!("{base}/repos/{repo}/issues");
     let mut payload = serde_json::json!({
         "title": draft.title,
         "body": draft.body,
         "labels": draft.labels,
     });
-    let (mut status, mut json) = github_post(&client, &api, token, &payload).await?;
-    if status == 422 {
-        // Usually labels the token may not create: retry without them.
+    let (mut status, mut json_res) = github_post(&client, &api, token, &payload).await?;
+    if matches!(status, 422 | 403) {
+        // Retry once without labels in case the token cannot create or apply labels.
         if let Some(obj) = payload.as_object_mut() {
             obj.remove("labels");
         }
-        (status, json) = github_post(&client, &api, token, &payload).await?;
+        (status, json_res) = github_post(&client, &api, token, &payload).await?;
     }
     if status != 201 {
-        let detail = json
-            .get("message")
-            .and_then(|m| m.as_str())
-            .map(|m| format!(" — {}", clip_chars(m, 200)))
+        let detail = json_res
+            .as_ref()
+            .map(format_github_error_detail)
             .unwrap_or_default();
         return Err(format!("{}{detail}", describe_github_status(status, &repo)));
     }
-    let number = json.get("number").and_then(|n| n.as_u64()).unwrap_or(0);
+    let json = json_res
+        .map_err(|_| "ได้รับคำตอบไม่สมบูรณ์จาก GitHub (ไม่สามารถอ่านข้อมูล Issue ได้)".to_string())?;
+    let number = json
+        .get("number")
+        .and_then(|n| n.as_u64())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "ได้รับคำตอบไม่สมบูรณ์จาก GitHub (ไม่พบหมายเลข Issue)".to_string())?;
     let url = json
         .get("html_url")
         .and_then(|u| u.as_str())
@@ -1844,26 +2084,24 @@ async fn create_github_issue(
         .unwrap_or_else(|| format!("https://github.com/{repo}/issues/{number}"));
 
     let mut comments_failed = 0;
-    if number > 0 {
-        let comments_api = format!("https://api.github.com/repos/{repo}/issues/{number}/comments");
-        for comment in &draft.log_comments {
-            match github_post(
-                &client,
-                &comments_api,
-                token,
-                &serde_json::json!({ "body": comment }),
-            )
-            .await
-            {
-                Ok((201, _)) => {}
-                Ok((s, _)) => {
-                    comments_failed += 1;
-                    tracing::warn!("posting log comment to issue #{number} failed: HTTP {s}");
-                }
-                Err(err) => {
-                    comments_failed += 1;
-                    tracing::warn!("posting log comment to issue #{number} failed: {err}");
-                }
+    let comments_api = format!("{base}/repos/{repo}/issues/{number}/comments");
+    for comment in &draft.log_comments {
+        match github_post(
+            &client,
+            &comments_api,
+            token,
+            &serde_json::json!({ "body": comment }),
+        )
+        .await
+        {
+            Ok((201, Ok(_))) => {}
+            Ok((s, _)) => {
+                comments_failed += 1;
+                tracing::warn!("posting log comment to issue #{number} failed: HTTP {s}");
+            }
+            Err(err) => {
+                comments_failed += 1;
+                tracing::warn!("posting log comment to issue #{number} failed: {err}");
             }
         }
     }
@@ -1872,6 +2110,176 @@ async fn create_github_issue(
         url,
         comments_failed,
     })
+}
+
+async fn create_github_issue(
+    repo: &str,
+    token: &str,
+    draft: &ReportDraft,
+) -> Result<SubmittedIssue, String> {
+    create_github_issue_at("https://api.github.com", repo, token, draft, false).await
+}
+
+pub fn validate_relay_issue_url(url: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "ลิงก์ Issue จากตัวกลางไม่ถูกต้อง".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("ลิงก์ Issue จากตัวกลางต้องอยู่บน https://github.com/ เท่านั้น".to_string());
+    }
+    let segs: Vec<&str> = parsed.path().split('/').filter(|s| !s.is_empty()).collect();
+    if segs.len() < 4 || segs[2] != "issues" || !segs[3].chars().all(|c| c.is_ascii_digit()) {
+        return Err("รูปแบบลิงก์ Issue จากตัวกลางไม่ถูกต้อง".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn build_relay_payload(
+    draft: &ReportDraft,
+    app_version: &str,
+    report_id: &str,
+) -> Result<(Vec<u8>, usize), String> {
+    let mut body = clip_chars(&draft.body, MAX_GITHUB_BODY_CHARS);
+    let mut comments: Vec<String> = draft
+        .log_comments
+        .iter()
+        .filter(|c| !c.trim().is_empty())
+        .take(MAX_RELAY_COMMENTS)
+        .map(|c| clip_chars(c, MAX_GITHUB_BODY_CHARS))
+        .collect();
+    let mut dropped_comments = draft.log_comments.len().saturating_sub(comments.len());
+    let title = clip_chars(&draft.title, 200);
+    let clean_report_id = clip_chars(report_id, 80);
+
+    let serialize = |b: &str, c: &[String]| -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "kind": draft.kind,
+            "title": title,
+            "body": b,
+            "comments": c,
+            "labels": draft.labels,
+            "appVersion": app_version,
+            "reportId": clean_report_id,
+        }))
+        .map_err(|e| format!("สร้างข้อมูลสำหรับตัวกลางไม่สำเร็จ: {e}"))
+    };
+
+    let mut bytes = serialize(&body, &comments)?;
+    while bytes.len() > MAX_RELAY_PAYLOAD_BYTES && !comments.is_empty() {
+        comments.pop();
+        dropped_comments += 1;
+        bytes = serialize(&body, &comments)?;
+    }
+    while bytes.len() > MAX_RELAY_PAYLOAD_BYTES {
+        let cur = body.chars().count();
+        if cur <= 500 {
+            return Err("ข้อมูลรายงานมีขนาดใหญ่เกินกำหนดของตัวกลางส่งรายงาน".to_string());
+        }
+        body = clip_chars(&body, cur * 3 / 4);
+        bytes = serialize(&body, &comments)?;
+    }
+    Ok((bytes, dropped_comments))
+}
+
+#[derive(Debug, Clone)]
+pub struct RelaySubmittedIssue {
+    pub number: u64,
+    pub url: String,
+    pub warning: Option<String>,
+}
+
+async fn create_relay_issue_inner(
+    endpoint: &ResolvedIssueEndpoint,
+    draft: &ReportDraft,
+    app_version: &str,
+    report_id: &str,
+    allow_test_http: bool,
+) -> Result<RelaySubmittedIssue, String> {
+    let validated_url = validate_issue_endpoint_inner(&endpoint.url, allow_test_http)?;
+    let (body_bytes, dropped_comments) = build_relay_payload(draft, app_version, report_id)?;
+    let client = relay_client_inner(allow_test_http)?;
+
+    let mut req = client
+        .post(validated_url.as_str())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json")
+        .body(body_bytes);
+    if endpoint.source != "config" {
+        if let Some(key) = &endpoint.intake_key {
+            req = req.header("X-Packing-Cam-Key", key.as_str());
+        }
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("เชื่อมต่อตัวกลางส่งรายงานไม่สำเร็จ: {}", e.without_url()))?;
+    let (status, json_res) = read_http_json_capped(resp, "ตัวกลางส่งรายงาน").await?;
+
+    if !matches!(status, 200 | 201) {
+        let (code, err_msg) = match &json_res {
+            Ok(v) => (
+                v.get("code").and_then(|c| c.as_str()),
+                v.get("error")
+                    .or_else(|| v.get("message"))
+                    .and_then(|m| m.as_str()),
+            ),
+            Err(_) => (None, None),
+        };
+        return Err(describe_relay_status(status, code, err_msg));
+    }
+
+    let json = json_res.map_err(|_| {
+        "ได้รับคำตอบไม่สมบูรณ์จากตัวกลางส่งรายงาน (ไม่สามารถอ่านข้อมูล Issue ได้)".to_string()
+    })?;
+    let number = json
+        .get("issueNumber")
+        .and_then(|n| n.as_u64())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            "ได้รับคำตอบไม่สมบูรณ์จากตัวกลางส่งรายงาน (ไม่พบหมายเลข Issue)".to_string()
+        })?;
+    let url = json
+        .get("issueUrl")
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| {
+            "ได้รับคำตอบไม่สมบูรณ์จากตัวกลางส่งรายงาน (ไม่พบลิงก์ Issue)".to_string()
+        })
+        .and_then(validate_relay_issue_url)?;
+
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(w) = json
+        .get("warning")
+        .and_then(|v| v.as_str())
+        .map(|s| clip_chars(&strip_controls(s.trim(), false), 300))
+        .filter(|s| !s.is_empty())
+    {
+        warnings.push(w);
+    }
+    if dropped_comments > 0 {
+        warnings.push(format!(
+            "ตัด log ส่วนเพิ่มเติมออก {dropped_comments} ส่วนเพื่อให้ขนาดอยู่ในขีดจำกัด (ไฟล์ฉบับเต็มอยู่ในเครื่อง)"
+        ));
+    }
+
+    Ok(RelaySubmittedIssue {
+        number,
+        url,
+        warning: (!warnings.is_empty()).then(|| warnings.join(" · ")),
+    })
+}
+
+async fn create_relay_issue(
+    endpoint: &ResolvedIssueEndpoint,
+    draft: &ReportDraft,
+    app_version: &str,
+    report_id: &str,
+) -> Result<RelaySubmittedIssue, String> {
+    create_relay_issue_inner(endpoint, draft, app_version, report_id, false).await
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2042,7 +2450,7 @@ pub async fn preview_issue_report(
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitResult {
-    /// `api` (issue created) or `browser` (saved locally + pre-filled GitHub page opened).
+    /// `api` (GitHub REST API), `relay` (Cloudflare Worker relay), or `browser` (saved locally + pre-filled GitHub page opened).
     pub method: &'static str,
     pub issue_url: Option<String>,
     pub issue_number: Option<u64>,
@@ -2055,44 +2463,117 @@ fn last_submit() -> &'static Mutex<Option<Instant>> {
     LAST.get_or_init(|| Mutex::new(None))
 }
 
-/// `mode`: `auto` (API when a token is stored, otherwise browser) or `browser`.
+static SUBMIT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct SubmitInFlightGuard;
+
+impl SubmitInFlightGuard {
+    fn try_acquire() -> Result<Self, String> {
+        if SUBMIT_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("กำลังส่งรายงานอยู่แล้ว กรุณารอสักครู่".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for SubmitInFlightGuard {
+    fn drop(&mut self) {
+        SUBMIT_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn check_submit_cooldown(last: &Mutex<Option<Instant>>, now: Instant) -> Result<(), String> {
+    let guard = last.lock().map_err(|_| "lock poisoned".to_string())?;
+    if let Some(prev) = *guard {
+        let since = now.saturating_duration_since(prev);
+        if since < MIN_SUBMIT_INTERVAL {
+            return Err(format!(
+                "เพิ่งส่งรายงานไป กรุณารออีก {} วินาที",
+                (MIN_SUBMIT_INTERVAL - since).as_secs().max(1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn record_submit_success(last: &Mutex<Option<Instant>>, now: Instant) {
+    if let Ok(mut guard) = last.lock() {
+        *guard = Some(now);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubmitRoute {
+    Api,
+    Relay,
+    Browser,
+}
+
+fn select_submit_route(
+    mode: Option<&str>,
+    has_token: bool,
+    has_relay: bool,
+) -> Result<SubmitRoute, String> {
+    match mode.map(str::trim).unwrap_or("auto") {
+        "browser" => Ok(SubmitRoute::Browser),
+        "api" => {
+            if has_token {
+                Ok(SubmitRoute::Api)
+            } else if has_relay {
+                Ok(SubmitRoute::Relay)
+            } else {
+                Err("ยังไม่ได้ตั้งค่า GitHub Token หรือตัวกลางส่งรายงาน (Issue Relay) — ไม่สามารถส่งรายงานตรงได้".to_string())
+            }
+        }
+        _ => {
+            if has_token {
+                Ok(SubmitRoute::Api)
+            } else if has_relay {
+                Ok(SubmitRoute::Relay)
+            } else {
+                Ok(SubmitRoute::Browser)
+            }
+        }
+    }
+}
+
+/// `mode`: `auto` (PAT -> Relay -> browser), `api` (PAT -> Relay -> error), or `browser` (never blocked by submit cooldown).
 #[tauri::command]
 pub async fn submit_issue_report(
     state: State<'_, AppState>,
     request: ReportRequest,
     mode: Option<String>,
 ) -> Result<SubmitResult, String> {
-    {
-        let mut last = last_submit()
-            .lock()
-            .map_err(|_| "lock poisoned".to_string())?;
-        if let Some(prev) = *last {
-            let since = prev.elapsed();
-            if since < MIN_SUBMIT_INTERVAL {
-                return Err(format!(
-                    "เพิ่งส่งรายงานไป กรุณารออีก {} วินาที",
-                    (MIN_SUBMIT_INTERVAL - since).as_secs().max(1)
-                ));
-            }
-        }
-        *last = Some(Instant::now());
-    }
-
     let cfg = config_snapshot(&state)?;
     let snapshot = app_snapshot(&state, &cfg);
     let db = state.db.clone();
-    let force_browser = mode.as_deref() == Some("browser");
-    let (collected, token, saved) = run_blocking(move || {
+    let mode_norm = mode.as_deref().map(str::trim).unwrap_or("auto").to_string();
+    let force_browser = mode_norm == "browser";
+
+    let (collected, token, relay, saved) = run_blocking(move || {
         let collected = collect_report(&db, &cfg, snapshot, &request);
         let token = if force_browser {
             None
         } else {
-            load_update_token_at(&issue_token_path())
+            load_issue_token()
+        };
+        let relay = if force_browser || token.is_some() {
+            ResolvedIssueEndpoint {
+                url: String::new(),
+                source: "none",
+                intake_key: None,
+            }
+        } else {
+            resolve_issue_endpoint(&cfg.issue_endpoint)
         };
         let saved = save_report_in(&reports_dir(), &collected.draft);
-        Ok((collected, token, saved))
+        Ok((collected, token, relay, saved))
     })
     .await?;
+
     let saved_path = saved
         .as_ref()
         .ok()
@@ -2101,27 +2582,76 @@ pub async fn submit_issue_report(
         tracing::warn!("saving local report copy failed: {err}");
     }
 
-    if let Some(token) = token {
-        let issue = create_github_issue(&collected.repo, &token, &collected.draft).await?;
-        tracing::info!("problem report submitted as issue #{}", issue.number);
-        let ids = collected.incident_ids.clone();
-        let _ = run_blocking(move || {
-            remove_incidents_in(&incidents_dir(), &ids);
-            Ok(())
-        })
-        .await;
-        return Ok(SubmitResult {
-            method: "api",
-            issue_url: Some(issue.url),
-            issue_number: Some(issue.number),
-            saved_path,
-            warning: (issue.comments_failed > 0).then(|| {
-                format!(
-                    "ส่ง log ส่วนเพิ่มเติมไม่สำเร็จ {} ส่วน (ไฟล์ฉบับเต็มอยู่ในเครื่อง)",
-                    issue.comments_failed
+    let route = select_submit_route(
+        Some(mode_norm.as_str()),
+        token.is_some(),
+        !relay.url.is_empty(),
+    )?;
+
+    if matches!(route, SubmitRoute::Api | SubmitRoute::Relay) {
+        // Cooldown is checked ONLY for direct API/relay submits and stamped ONLY on success,
+        // so an API/relay error never blocks retries or immediate `mode: "browser"` fallback.
+        check_submit_cooldown(last_submit(), Instant::now())?;
+        let _in_flight = SubmitInFlightGuard::try_acquire()?;
+
+        match route {
+            SubmitRoute::Api => {
+                let tok = token.expect("token verified by select_submit_route");
+                let issue = create_github_issue(&collected.repo, &tok, &collected.draft).await?;
+                record_submit_success(last_submit(), Instant::now());
+                tracing::info!("problem report submitted via GitHub API as issue #{}", issue.number);
+                let ids = collected.incident_ids.clone();
+                let _ = run_blocking(move || {
+                    remove_incidents_in(&incidents_dir(), &ids);
+                    Ok(())
+                })
+                .await;
+                return Ok(SubmitResult {
+                    method: "api",
+                    issue_url: Some(issue.url),
+                    issue_number: Some(issue.number),
+                    saved_path,
+                    warning: (issue.comments_failed > 0).then(|| {
+                        format!(
+                            "ส่ง log ส่วนเพิ่มเติมไม่สำเร็จ {} ส่วน (ไฟล์ฉบับเต็มอยู่ในเครื่อง)",
+                            issue.comments_failed
+                        )
+                    }),
+                });
+            }
+            SubmitRoute::Relay => {
+                let report_id = saved
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("report-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+                let issue = create_relay_issue(
+                    &relay,
+                    &collected.draft,
+                    env!("CARGO_PKG_VERSION"),
+                    &report_id,
                 )
-            }),
-        });
+                .await?;
+                record_submit_success(last_submit(), Instant::now());
+                tracing::info!("problem report submitted via relay as issue #{}", issue.number);
+                let ids = collected.incident_ids.clone();
+                let _ = run_blocking(move || {
+                    remove_incidents_in(&incidents_dir(), &ids);
+                    Ok(())
+                })
+                .await;
+                return Ok(SubmitResult {
+                    method: "relay",
+                    issue_url: Some(issue.url),
+                    issue_number: Some(issue.number),
+                    saved_path,
+                    warning: issue.warning,
+                });
+            }
+            SubmitRoute::Browser => unreachable!(),
+        }
     }
 
     // Browser fallback: the user signs in to GitHub and attaches the saved file.
@@ -2244,49 +2774,136 @@ pub async fn export_logs(
     .await
 }
 
+#[derive(Debug, Clone)]
+enum TokenChange {
+    Unchanged,
+    Clear,
+    Save(String),
+}
+
+struct ValidatedIssueSettings {
+    new_repo: Option<String>,
+    new_endpoint: Option<String>,
+    redact: Option<bool>,
+    token_change: TokenChange,
+}
+
+fn validate_issue_report_settings_input(
+    repo: Option<String>,
+    token: Option<String>,
+    clear_token: Option<bool>,
+    redact: Option<bool>,
+    endpoint: Option<String>,
+    clear_endpoint: Option<bool>,
+) -> Result<ValidatedIssueSettings, String> {
+    let new_repo = match repo.as_deref().map(str::trim) {
+        Some(r) if !r.is_empty() => Some(validate_github_repo(r)?),
+        _ => None,
+    };
+    let new_endpoint = if clear_endpoint == Some(true) {
+        Some(String::new())
+    } else {
+        match endpoint.as_deref().map(str::trim) {
+            Some(ep) if !ep.is_empty() => Some(validate_issue_endpoint(ep)?),
+            _ => None,
+        }
+    };
+    let token_change = if clear_token == Some(true) {
+        TokenChange::Clear
+    } else if let Some(raw) = token {
+        match clean_token_str(&raw)? {
+            Some(clean) => TokenChange::Save(clean),
+            None => TokenChange::Unchanged,
+        }
+    } else {
+        TokenChange::Unchanged
+    };
+    Ok(ValidatedIssueSettings {
+        new_repo,
+        new_endpoint,
+        redact,
+        token_change,
+    })
+}
+
+fn apply_issue_report_settings_with<S>(
+    config_arc: &Mutex<AppConfig>,
+    token_path: &Path,
+    validated: ValidatedIssueSettings,
+    save_fn: S,
+) -> Result<AppConfig, String>
+where
+    S: FnOnce(&AppConfig) -> Result<(), String>,
+{
+    // Persist AppConfig FIRST so a failed config save (e.g. load_degraded) never leaves
+    // issue-token.bin partially written/deleted.
+    let snapshot = if validated.new_repo.is_some()
+        || validated.new_endpoint.is_some()
+        || validated.redact.is_some()
+    {
+        update_config_transactionally(
+            config_arc,
+            |cfg| {
+                if let Some(r) = &validated.new_repo {
+                    cfg.issue_repo = r.clone();
+                }
+                if let Some(ep) = &validated.new_endpoint {
+                    cfg.issue_endpoint = ep.clone();
+                }
+                if let Some(v) = validated.redact {
+                    cfg.issue_redact = v;
+                }
+                Ok(())
+            },
+            save_fn,
+        )?
+    } else {
+        config_arc
+            .lock()
+            .map(|g| g.clone())
+            .map_err(|_| "config lock poisoned".to_string())?
+    };
+
+    match validated.token_change {
+        TokenChange::Clear => clear_update_token_at(token_path)?,
+        TokenChange::Save(raw) => save_update_token_at(token_path, &raw)?,
+        TokenChange::Unchanged => {}
+    }
+
+    Ok(snapshot)
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_issue_report_settings(
     state: State<'_, AppState>,
     repo: Option<String>,
     token: Option<String>,
     clear_token: Option<bool>,
     redact: Option<bool>,
+    endpoint: Option<String>,
+    clear_endpoint: Option<bool>,
 ) -> Result<RuntimeInfo, String> {
-    let new_repo = match repo.as_deref().map(str::trim) {
-        Some(r) if !r.is_empty() => Some(validate_github_repo(r)?),
-        _ => None,
-    };
+    let validated = validate_issue_report_settings_input(
+        repo,
+        token,
+        clear_token,
+        redact,
+        endpoint,
+        clear_endpoint,
+    )?;
     let config_arc = state.config.clone();
     let uninstall_method = state.uninstall_method;
     let media_base_url = state.media_base_url.clone();
     let media_token = state.media_token.clone();
     let active_recording = state.engine.active_recording();
     run_blocking(move || {
-        if clear_token == Some(true) {
-            clear_update_token_at(&issue_token_path())?;
-        } else if let Some(raw) = token.filter(|t| !t.trim().is_empty()) {
-            save_update_token_at(&issue_token_path(), &raw)?;
-        }
-        let snapshot = if new_repo.is_some() || redact.is_some() {
-            update_config_transactionally(
-                &config_arc,
-                |cfg| {
-                    if let Some(r) = &new_repo {
-                        cfg.issue_repo = r.clone();
-                    }
-                    if let Some(v) = redact {
-                        cfg.issue_redact = v;
-                    }
-                    Ok(())
-                },
-                AppConfig::save,
-            )?
-        } else {
-            config_arc
-                .lock()
-                .map(|g| g.clone())
-                .map_err(|_| "config lock poisoned".to_string())?
-        };
+        let snapshot = apply_issue_report_settings_with(
+            &config_arc,
+            &issue_token_path(),
+            validated,
+            AppConfig::save,
+        )?;
         Ok(build_runtime_info(
             snapshot,
             uninstall_method,
@@ -2744,5 +3361,508 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn sample_draft(with_comments: bool) -> ReportDraft {
+        ReportDraft {
+            title: "[ค้าง] ตัวอย่างปัญหา · v1.0.18".to_string(),
+            body: "รายละเอียดตัวอย่าง".to_string(),
+            log_comments: if with_comments {
+                vec!["log part 1".to_string(), "log part 2".to_string()]
+            } else {
+                Vec::new()
+            },
+            summary_body: "สรุป".to_string(),
+            labels: vec![
+                "bug".to_string(),
+                "packing-cam-report".to_string(),
+                "hang".to_string(),
+            ],
+            kind: KIND_HANG.to_string(),
+        }
+    }
+
+    async fn spawn_mock_http(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn resolve_issue_endpoint_precedence_and_intake_key_isolation() {
+        let bundled = resolve_issue_endpoint_with(
+            "",
+            Some("https://bundled.example.workers.dev/v1/report"),
+            Some("https://env.example.workers.dev/v1/report"),
+            Some("bundled-secret"),
+            Some("env-secret"),
+            false,
+        );
+        assert_eq!(bundled.source, "bundled");
+        assert_eq!(bundled.url, "https://bundled.example.workers.dev/v1/report");
+        assert_eq!(bundled.intake_key.as_deref(), Some("bundled-secret"));
+
+        // Custom config overrides bundled/env and MUST NEVER receive the bundled/env intake key.
+        let custom = resolve_issue_endpoint_with(
+            "https://custom.example.com/report",
+            Some("https://bundled.example.workers.dev/v1/report"),
+            Some("https://env.example.workers.dev/v1/report"),
+            Some("bundled-secret"),
+            Some("env-secret"),
+            false,
+        );
+        assert_eq!(custom.source, "config");
+        assert_eq!(custom.url, "https://custom.example.com/report");
+        assert!(custom.intake_key.is_none());
+
+        // Env fallback when bundled is absent.
+        let from_env = resolve_issue_endpoint_with(
+            "",
+            None,
+            Some("https://env.example.workers.dev/v1/report"),
+            None,
+            Some("env-secret"),
+            false,
+        );
+        assert_eq!(from_env.source, "env");
+        assert_eq!(from_env.intake_key.as_deref(), Some("env-secret"));
+
+        // Invalid custom config falls back safely.
+        let none = resolve_issue_endpoint_with(
+            "http://127.0.0.1:8787/report",
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(none.source, "none");
+        assert!(none.url.is_empty());
+    }
+
+    #[test]
+    fn select_submit_route_and_cooldown_behavior() {
+        assert_eq!(select_submit_route(Some("browser"), true, true).unwrap(), SubmitRoute::Browser);
+        assert_eq!(select_submit_route(Some("auto"), true, true).unwrap(), SubmitRoute::Api);
+        assert_eq!(select_submit_route(Some("auto"), false, true).unwrap(), SubmitRoute::Relay);
+        assert_eq!(select_submit_route(Some("auto"), false, false).unwrap(), SubmitRoute::Browser);
+        assert_eq!(select_submit_route(Some("api"), false, true).unwrap(), SubmitRoute::Relay);
+        assert!(select_submit_route(Some("api"), false, false).is_err());
+
+        // Cooldown is only enforced after record_submit_success, never before.
+        let last = Mutex::new(None);
+        let t0 = Instant::now();
+        assert!(check_submit_cooldown(&last, t0).is_ok());
+        // Failed attempt does not call record_submit_success -> immediate retry allowed.
+        assert!(check_submit_cooldown(&last, t0 + Duration::from_secs(1)).is_ok());
+        // After success -> blocked for MIN_SUBMIT_INTERVAL.
+        record_submit_success(&last, t0);
+        assert!(check_submit_cooldown(&last, t0 + Duration::from_secs(5)).is_err());
+        assert!(check_submit_cooldown(&last, t0 + MIN_SUBMIT_INTERVAL).is_ok());
+    }
+
+    #[test]
+    fn body_budget_never_exceeds_github_limit_even_with_huge_summary() {
+        let big_incidents: Vec<Incident> = (0..5)
+            .map(|i| Incident {
+                id: format!("20261205-00000{i}-panic-abcdef0{i}"),
+                kind: KIND_PANIC.into(),
+                occurred_at: "2026-12-05T00:00:00+07:00".into(),
+                app_version: "1.0.18".into(),
+                session_id: "sess".into(),
+                summary: "พัง".repeat(150),
+                details: "x".repeat(4_000),
+            })
+            .collect();
+        let mut ctx = BTreeMap::new();
+        for i in 0..30 {
+            ctx.insert(format!("key_{i}"), "v".repeat(300));
+        }
+        let req = ReportRequest {
+            kind: KIND_PANIC.into(),
+            title: "big".into(),
+            description: "@user ".repeat(1_000),
+            include_logs: true,
+            incident_ids: big_incidents.iter().map(|i| i.id.clone()).collect(),
+            context: ctx,
+        };
+        let log: String = (0..5_000)
+            .map(|i| format!("2026-12-05 INFO line {i} something\n"))
+            .collect();
+        let mut r = Redactor::secrets_only();
+        let draft = build_report(
+            &req,
+            &sample_sys(),
+            &AppSnapshot {
+                version: "1.0.18".into(),
+                ..Default::default()
+            },
+            &big_incidents,
+            &log,
+            &mut r,
+        );
+        assert!(
+            draft.body.chars().count() <= MAX_GITHUB_BODY_CHARS,
+            "body too large: {}",
+            draft.body.chars().count()
+        );
+    }
+
+    #[test]
+    fn transactional_settings_does_not_write_token_when_config_save_fails() {
+        let dir = temp_dir("settings-tx");
+        let cfg = AppConfig::load_from_paths(&dir.join("cfg"), &dir.join("data"));
+        let config_arc = Mutex::new(cfg);
+        let token_path = dir.join("issue-token.bin");
+
+        let validated = validate_issue_report_settings_input(
+            Some("Korraphol/Packing-Cam".into()),
+            Some("github_pat_test_secret_1234567890".into()),
+            None,
+            Some(false),
+            Some("https://relay.example.workers.dev/v1/report".into()),
+            None,
+        )
+        .unwrap();
+
+        let err = apply_issue_report_settings_with(&config_arc, &token_path, validated, |_| {
+            Err("config degraded".to_string())
+        })
+        .unwrap_err();
+        assert_eq!(err, "config degraded");
+        assert!(
+            !token_path.exists(),
+            "token file must NOT be created when AppConfig::save fails"
+        );
+        assert!(config_arc.lock().unwrap().issue_endpoint.is_empty());
+
+        // Succeeds cleanly once save_fn succeeds.
+        let validated_ok = validate_issue_report_settings_input(
+            Some("Korraphol/Packing-Cam".into()),
+            Some("github_pat_test_secret_1234567890".into()),
+            None,
+            Some(false),
+            Some("https://relay.example.workers.dev/v1/report".into()),
+            None,
+        )
+        .unwrap();
+        let updated = apply_issue_report_settings_with(&config_arc, &token_path, validated_ok, |_| Ok(()))
+            .unwrap();
+        assert_eq!(updated.issue_endpoint, "https://relay.example.workers.dev/v1/report");
+        assert!(!updated.issue_redact);
+        assert!(token_path.exists());
+        assert_eq!(
+            load_update_token_at(&token_path).as_deref(),
+            Some("github_pat_test_secret_1234567890")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn relay_posts_payload_comments_and_intake_key_only_for_bundled_or_env() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::post;
+        use axum::Json;
+        use std::sync::Arc;
+
+        let captured: Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = captured.clone();
+
+        let app = axum::Router::new().route(
+            "/v1/report",
+            post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let cap = cap_clone.clone();
+                async move {
+                    let key = headers
+                        .get("x-packing-cam-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    cap.lock().unwrap().push((key, body));
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "issueNumber": 42,
+                            "issueUrl": "https://github.com/Korraphol/Packing-Cam/issues/42",
+                            "warning": null
+                        })),
+                    )
+                }
+            }),
+        );
+        let base = spawn_mock_http(app).await;
+        let draft = sample_draft(true);
+
+        // Bundled endpoint receives X-Packing-Cam-Key
+        let bundled = ResolvedIssueEndpoint {
+            url: format!("{base}/v1/report"),
+            source: "bundled",
+            intake_key: Some("secret-intake-key".to_string()),
+        };
+        let res = create_relay_issue_inner(&bundled, &draft, "1.0.18", "report-1", true)
+            .await
+            .unwrap();
+        assert_eq!(res.number, 42);
+        assert_eq!(res.url, "https://github.com/Korraphol/Packing-Cam/issues/42");
+        assert!(res.warning.is_none());
+
+        // Custom config endpoint MUST NOT receive X-Packing-Cam-Key even if intake_key is set
+        let custom = ResolvedIssueEndpoint {
+            url: format!("{base}/v1/report"),
+            source: "config",
+            intake_key: Some("must-not-leak".to_string()),
+        };
+        create_relay_issue_inner(&custom, &draft, "1.0.18", "report-2", true)
+            .await
+            .unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].0.as_deref(), Some("secret-intake-key"));
+        assert_eq!(reqs[0].1["schemaVersion"], 1);
+        assert_eq!(reqs[0].1["comments"].as_array().unwrap().len(), 2);
+        assert_eq!(reqs[0].1["appVersion"], "1.0.18");
+        assert_eq!(reqs[0].1["reportId"], "report-1");
+        assert!(reqs[1].0.is_none(), "custom config endpoint must not get X-Packing-Cam-Key");
+    }
+
+    #[tokio::test]
+    async fn relay_429_and_502_return_thai_errors_and_invalid_issue_number_is_rejected() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Json;
+
+        let app = axum::Router::new()
+            .route(
+                "/rate-limited",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(serde_json::json!({
+                            "error": "Too many reports",
+                            "code": "rate_limited"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/bad-gateway",
+                post(|| async {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "error": "GitHub upstream error",
+                            "code": "upstream_error"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/zero-issue",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "issueNumber": 0,
+                            "issueUrl": "https://github.com/Korraphol/Packing-Cam/issues/0"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/bad-url",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "issueNumber": 7,
+                            "issueUrl": "https://evil.example/Korraphol/Packing-Cam/issues/7"
+                        })),
+                    )
+                }),
+            );
+
+        let base = spawn_mock_http(app).await;
+        let draft = sample_draft(false);
+
+        let cooldown = Mutex::new(None);
+        let err_429 = create_relay_issue_inner(
+            &ResolvedIssueEndpoint {
+                url: format!("{base}/rate-limited"),
+                source: "env",
+                intake_key: None,
+            },
+            &draft,
+            "1.0.18",
+            "r-429",
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_429.contains("429") && err_429.contains("Too many reports"), "{err_429}");
+        // Failed submit does NOT stamp cooldown -> immediate retry or browser fallback stays unblocked.
+        assert!(check_submit_cooldown(&cooldown, Instant::now()).is_ok());
+
+        let err_502 = create_relay_issue_inner(
+            &ResolvedIssueEndpoint {
+                url: format!("{base}/bad-gateway"),
+                source: "env",
+                intake_key: None,
+            },
+            &draft,
+            "1.0.18",
+            "r-502",
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_502.contains("502") && err_502.contains("GitHub upstream error"), "{err_502}");
+
+        assert!(create_relay_issue_inner(
+            &ResolvedIssueEndpoint {
+                url: format!("{base}/zero-issue"),
+                source: "env",
+                intake_key: None,
+            },
+            &draft,
+            "1.0.18",
+            "r-0",
+            true,
+        )
+        .await
+        .is_err());
+
+        assert!(create_relay_issue_inner(
+            &ResolvedIssueEndpoint {
+                url: format!("{base}/bad-url"),
+                source: "env",
+                intake_key: None,
+            },
+            &draft,
+            "1.0.18",
+            "r-bad",
+            true,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn github_api_retries_without_labels_surfaces_errors_array_and_rejects_zero_number() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::Json;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        // 1) 422 on first request with labels -> retries without labels -> succeeds (201) + posts comments.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let comments_seen = Arc::new(AtomicUsize::new(0));
+        let c1 = calls.clone();
+        let cm1 = comments_seen.clone();
+        let app_retry = axum::Router::new()
+            .route(
+                "/repos/Korraphol/Packing-Cam/issues",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let c = c1.clone();
+                    async move {
+                        let n = c.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            assert!(body.get("labels").is_some());
+                            (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                Json(serde_json::json!({
+                                    "message": "Validation Failed",
+                                    "errors": [{"field": "labels", "code": "invalid"}]
+                                })),
+                            )
+                        } else {
+                            assert!(body.get("labels").is_none());
+                            (
+                                StatusCode::CREATED,
+                                Json(serde_json::json!({
+                                    "number": 99,
+                                    "html_url": "https://github.com/Korraphol/Packing-Cam/issues/99"
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/Korraphol/Packing-Cam/issues/99/comments",
+                post(move || {
+                    let cm = cm1.clone();
+                    async move {
+                        cm.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 })))
+                    }
+                }),
+            );
+        let base_retry = spawn_mock_http(app_retry).await;
+        let issue = create_github_issue_at(
+            &base_retry,
+            "Korraphol/Packing-Cam",
+            "ghp_testtoken1234567890",
+            &sample_draft(true),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(issue.number, 99);
+        assert_eq!(issue.comments_failed, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(comments_seen.load(Ordering::SeqCst), 2);
+
+        // 2) Persistent 422 includes `errors[]` detail in returned error message.
+        let app_422 = axum::Router::new().route(
+            "/repos/Korraphol/Packing-Cam/issues",
+            post(|| async {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "message": "Validation Failed",
+                        "errors": [{"field": "body", "code": "custom", "message": "is too long"}]
+                    })),
+                )
+            }),
+        );
+        let base_422 = spawn_mock_http(app_422).await;
+        let err_422 = create_github_issue_at(
+            &base_422,
+            "Korraphol/Packing-Cam",
+            "ghp_testtoken1234567890",
+            &sample_draft(false),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_422.contains("Validation Failed"), "{err_422}");
+        assert!(err_422.contains("body: is too long"), "{err_422}");
+
+        // 3) 201 with number == 0 is rejected instead of returning issue #0.
+        let app_zero = axum::Router::new().route(
+            "/repos/Korraphol/Packing-Cam/issues",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "number": 0 })),
+                )
+            }),
+        );
+        let base_zero = spawn_mock_http(app_zero).await;
+        assert!(create_github_issue_at(
+            &base_zero,
+            "Korraphol/Packing-Cam",
+            "ghp_testtoken1234567890",
+            &sample_draft(false),
+            true,
+        )
+        .await
+        .is_err());
     }
 }

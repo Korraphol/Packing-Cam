@@ -285,7 +285,7 @@ pub fn releases_api_url(repo: &str) -> Result<String, String> {
     ))
 }
 
-fn clean_token_str(raw: &str) -> Result<Option<String>, String> {
+pub(crate) fn clean_token_str(raw: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -353,36 +353,40 @@ pub fn clear_update_token_at(path: &Path) -> Result<(), String> {
 }
 
 pub fn load_update_token_at(path: &Path) -> Option<String> {
+    let label = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("token");
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
-            tracing::warn!("failed to stat update token file: {err}");
+            tracing::warn!("failed to stat token file {label}: {err}");
             return None;
         }
     };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_UPDATE_TOKEN_BYTES {
-        tracing::warn!("ignoring invalid update token file");
+        tracing::warn!("ignoring invalid token file {label}");
         return None;
     }
     let stored = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
-            tracing::warn!("failed to read update token file: {err}");
+            tracing::warn!("failed to read token file {label}: {err}");
             return None;
         }
     };
     let raw = match unprotect(&stored) {
         Ok(bytes) => bytes,
         Err(err) => {
-            tracing::warn!("failed to unwrap update token: {err}");
+            tracing::warn!("failed to unwrap token file {label}: {err}");
             return None;
         }
     };
     let text = match String::from_utf8(raw) {
         Ok(s) => s,
         Err(_) => {
-            tracing::warn!("stored update token is not valid UTF-8");
+            tracing::warn!("stored token in {label} is not valid UTF-8");
             return None;
         }
     };

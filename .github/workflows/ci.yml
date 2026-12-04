@@ -52,6 +52,9 @@ jobs:
       - name: Run frontend unit tests
         run: npm test
 
+      - name: Run issue relay unit tests
+        run: node --test relay/cloudflare-worker/test/index.test.mjs
+
       - name: Build frontend
         run: npm run build
 

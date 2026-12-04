@@ -4,6 +4,8 @@ import {
   buildReportContext,
   canAutoOpenReport,
   describeExportResult,
+  describeIssueDeliveryStatus,
+  describeIssueEndpointSource,
   describeReportKind,
   describeSubmitResult,
   isIgnorableUiError,
@@ -99,12 +101,66 @@ test('isIgnorableUiError skips noise', () => {
   assert.equal(isIgnorableUiError('TypeError: x is undefined'), false)
 })
 
-test('describeSubmitResult explains api and browser outcomes', () => {
-  assert.match(describeSubmitResult({ method: 'api', issueNumber: 12 }), /#12/)
+test('describeSubmitResult explains api, relay and browser outcomes', () => {
+  assert.match(describeSubmitResult({ method: 'api', issueNumber: 12 }), /ส่งรายงานเข้า GitHub Issue #12 เรียบร้อยแล้ว/)
+  assert.match(describeSubmitResult({ method: 'relay', issueNumber: 45 }), /ส่งรายงานเข้า GitHub Issue #45 เรียบร้อยแล้ว/)
+  assert.equal(
+    describeSubmitResult({ method: 'relay' }),
+    'ส่งรายงานเข้า GitHub Issue เรียบร้อยแล้ว ขอบคุณที่ช่วยแจ้งปัญหา',
+  )
   const browser = describeSubmitResult({ method: 'browser', savedPath: 'C:\\r\\report.md' })
   assert.match(browser, /report\.md/)
   assert.match(browser, /Submit new issue/)
   assert.equal(describeSubmitResult(null), '')
+})
+
+test('describeIssueEndpointSource maps bundled, config, env and none', () => {
+  assert.equal(describeIssueEndpointSource('bundled'), 'ค่าเริ่มต้นที่ฝังในโปรแกรม')
+  assert.equal(describeIssueEndpointSource('config'), 'ตั้งค่าเอง')
+  assert.equal(describeIssueEndpointSource('env'), 'ตัวแปรแวดล้อม (ENV)')
+  assert.equal(describeIssueEndpointSource('none'), 'ยังไม่ได้ตั้งค่า')
+  assert.equal(describeIssueEndpointSource(''), 'ยังไม่ได้ตั้งค่า')
+})
+
+test('describeIssueDeliveryStatus distinguishes token, relay and browser modes', () => {
+  const tokenWins = describeIssueDeliveryStatus({
+    issueRepo: 'Org/Repo',
+    hasIssueToken: true,
+    hasIssueRelay: true,
+    issueEndpoint: 'https://relay.example.workers.dev/v1/report',
+    issueEndpointSource: 'bundled',
+    canSubmitDirectly: true,
+  })
+  assert.equal(tokenWins.mode, 'token')
+  assert.equal(tokenWins.tag, 'ส่งตรง (GitHub Token)')
+  assert.equal(tokenWins.canSubmitDirectly, true)
+  assert.match(tokenWins.description, /Org\/Repo/)
+
+  const relayOnly = describeIssueDeliveryStatus({
+    issueRepo: 'Korraphol/Packing-Cam',
+    hasIssueToken: false,
+    hasIssueRelay: true,
+    issueEndpoint: 'https://relay.example.workers.dev/v1/report',
+    issueEndpointSource: 'bundled',
+    canSubmitDirectly: true,
+  })
+  assert.equal(relayOnly.mode, 'relay')
+  assert.equal(relayOnly.tag, 'พร้อมส่งตรงอัตโนมัติ')
+  assert.equal(relayOnly.canSubmitDirectly, true)
+  assert.match(relayOnly.description, /ค่าเริ่มต้นที่ฝังในโปรแกรม/)
+
+  const browserOnly = describeIssueDeliveryStatus({
+    issueRepo: 'Korraphol/Packing-Cam',
+    hasIssueToken: false,
+    hasIssueRelay: false,
+    issueEndpoint: '',
+    issueEndpointSource: 'none',
+    canSubmitDirectly: false,
+  })
+  assert.equal(browserOnly.mode, 'browser')
+  assert.equal(browserOnly.tag, 'ส่งผ่านเบราว์เซอร์')
+  assert.equal(browserOnly.canSubmitDirectly, false)
+  assert.match(browserOnly.description, /เบราว์เซอร์|หน้า GitHub/)
 })
 
 test('describeExportResult shows where the log was saved', () => {

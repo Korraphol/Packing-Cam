@@ -153,10 +153,69 @@ export function isIgnorableUiError(message) {
   return IGNORABLE_UI_ERRORS.some((pattern) => pattern.test(text))
 }
 
+const ENDPOINT_SOURCES = {
+  bundled: 'ค่าเริ่มต้นที่ฝังในโปรแกรม',
+  config: 'ตั้งค่าเอง',
+  env: 'ตัวแปรแวดล้อม (ENV)',
+  none: 'ยังไม่ได้ตั้งค่า',
+}
+
+export function describeIssueEndpointSource(source) {
+  return ENDPOINT_SOURCES[source] ?? ENDPOINT_SOURCES.none
+}
+
+/** Summarizes how problem reports will be delivered based on `RuntimeInfo`. */
+export function describeIssueDeliveryStatus(runtimeInfo) {
+  const repo = runtimeInfo?.issueRepo || 'Korraphol/Packing-Cam'
+  const endpoint = runtimeInfo?.issueEndpoint || ''
+  const endpointSource = runtimeInfo?.issueEndpointSource || (endpoint ? 'config' : 'none')
+  const hasToken = Boolean(runtimeInfo?.hasIssueToken)
+  const hasRelay = Boolean(runtimeInfo?.hasIssueRelay || endpoint)
+  const canSubmitDirectly =
+    typeof runtimeInfo?.canSubmitDirectly === 'boolean'
+      ? runtimeInfo.canSubmitDirectly
+      : hasToken || hasRelay
+
+  if (hasToken) {
+    return {
+      mode: 'token',
+      hasToken,
+      hasRelay,
+      canSubmitDirectly,
+      endpoint,
+      endpointSource,
+      tag: 'ส่งตรง (GitHub Token)',
+      description: `ส่งเข้า ${repo} โดยตรงผ่าน GitHub Token`,
+    }
+  }
+  if (hasRelay) {
+    return {
+      mode: 'relay',
+      hasToken,
+      hasRelay,
+      canSubmitDirectly,
+      endpoint,
+      endpointSource,
+      tag: 'พร้อมส่งตรงอัตโนมัติ',
+      description: `ส่งเข้า GitHub Issues อัตโนมัติผ่านตัวกลางส่งรายงาน (${describeIssueEndpointSource(endpointSource)})`,
+    }
+  }
+  return {
+    mode: 'browser',
+    hasToken,
+    hasRelay,
+    canSubmitDirectly,
+    endpoint,
+    endpointSource,
+    tag: 'ส่งผ่านเบราว์เซอร์',
+    description: 'ยังไม่ได้ตั้งค่าตัวกลางส่งรายงานหรือ Token — จะบันทึกไฟล์รายงานและเปิดหน้า GitHub ให้ส่งเอง',
+  }
+}
+
 /** "ส่งรายงานแล้ว" / "เปิด GitHub แล้ว" message after a successful submit. */
 export function describeSubmitResult(result) {
   if (!result || typeof result !== 'object') return ''
-  if (result.method === 'api') {
+  if (result.method === 'api' || result.method === 'relay') {
     const number = result.issueNumber ? ` #${result.issueNumber}` : ''
     return `ส่งรายงานเข้า GitHub Issue${number} เรียบร้อยแล้ว ขอบคุณที่ช่วยแจ้งปัญหา`
   }

@@ -187,6 +187,10 @@ pub struct RuntimeInfo {
     pub issue_repo: String,
     pub has_issue_token: bool,
     pub issue_redact: bool,
+    pub issue_endpoint: String,
+    pub issue_endpoint_source: String,
+    pub has_issue_relay: bool,
+    pub can_submit_directly: bool,
     pub in_app_update_enabled: bool,
     pub update_repo_read_only: bool,
     pub config_load_degraded: bool,
@@ -351,6 +355,10 @@ pub(crate) fn build_runtime_info(
     media_token: &str,
     active_recording: Option<ActiveRecordingInfo>,
 ) -> RuntimeInfo {
+    let has_issue_token = crate::issue_report::has_issue_token();
+    let resolved_relay = crate::issue_report::resolve_issue_endpoint(&cfg.issue_endpoint);
+    let has_issue_relay = !resolved_relay.url.is_empty();
+    let can_submit_directly = has_issue_token || has_issue_relay;
     RuntimeInfo {
         mode: "tauri-windows-mf",
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -370,8 +378,12 @@ pub(crate) fn build_runtime_info(
         update_repo: cfg.update_repo,
         has_update_token: has_update_token(),
         issue_repo: cfg.issue_repo,
-        has_issue_token: crate::issue_report::has_issue_token(),
+        has_issue_token,
         issue_redact: cfg.issue_redact,
+        issue_endpoint: resolved_relay.url,
+        issue_endpoint_source: resolved_relay.source.to_string(),
+        has_issue_relay,
+        can_submit_directly,
         in_app_update_enabled: in_app_update_enabled(),
         update_repo_read_only: true,
         config_load_degraded: cfg.load_degraded,

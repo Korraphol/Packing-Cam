@@ -85,6 +85,9 @@ jobs:
       - name: Run frontend unit tests
         run: npm test
 
+      - name: Run issue relay unit tests
+        run: node --test relay/cloudflare-worker/test/index.test.mjs
+
       - name: Build frontend
         run: npm run build
 
@@ -155,6 +158,8 @@ jobs:
         env:
           PACKING_CAM_SIGNER_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
           PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
+          PACKING_CAM_ISSUE_ENDPOINT: ${{ vars.PACKING_CAM_ISSUE_ENDPOINT }}
+          PACKING_CAM_ISSUE_INTAKE_KEY: ${{ secrets.PACKING_CAM_ISSUE_INTAKE_KEY }}
         run: |
           if [ -z "${PACKING_CAM_SIGNER_THUMBPRINT:-}" ]; then
             unset PACKING_CAM_SIGNER_THUMBPRINT
@@ -168,6 +173,26 @@ jobs:
             export PACKING_CAM_UPDATE_PUBLIC_KEY="$normalized_pub"
           else
             unset PACKING_CAM_UPDATE_PUBLIC_KEY
+          fi
+          if [ -n "${PACKING_CAM_ISSUE_ENDPOINT:-}" ]; then
+            trimmed_endpoint=$(printf '%s' "$PACKING_CAM_ISSUE_ENDPOINT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [[ ! "$trimmed_endpoint" =~ ^https://[^[:space:]@/#?]+(/[^[:space:]#]*)?$ ]]; then
+              echo "::error::PACKING_CAM_ISSUE_ENDPOINT must be a valid https:// URL." >&2
+              exit 1
+            fi
+            export PACKING_CAM_ISSUE_ENDPOINT="$trimmed_endpoint"
+          else
+            unset PACKING_CAM_ISSUE_ENDPOINT
+          fi
+          if [ -n "${PACKING_CAM_ISSUE_INTAKE_KEY:-}" ]; then
+            trimmed_intake_key=$(printf '%s' "$PACKING_CAM_ISSUE_INTAKE_KEY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ -n "$trimmed_intake_key" ]; then
+              export PACKING_CAM_ISSUE_INTAKE_KEY="$trimmed_intake_key"
+            else
+              unset PACKING_CAM_ISSUE_INTAKE_KEY
+            fi
+          else
+            unset PACKING_CAM_ISSUE_INTAKE_KEY
           fi
           npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
 

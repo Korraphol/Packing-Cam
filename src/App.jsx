@@ -1134,7 +1134,7 @@ export default function App() {
   }
 
   reportContextRef.current = () => {
-    const device = devices.find((item) => item.id === deviceId)
+    const device = devices.find((item) => item.deviceId === deviceId)
     return buildReportContext({
       view,
       phase: scanState.phase,
@@ -1361,6 +1361,13 @@ export default function App() {
         incidents={reportDialog.incidents}
         auto={reportDialog.auto}
         hasToken={Boolean(runtimeInfo?.hasIssueToken)}
+        hasRelay={Boolean(runtimeInfo?.hasIssueRelay)}
+        canSubmitDirectly={
+          typeof runtimeInfo?.canSubmitDirectly === 'boolean'
+            ? runtimeInfo.canSubmitDirectly
+            : Boolean(runtimeInfo?.hasIssueToken || runtimeInfo?.hasIssueRelay)
+        }
+        issueEndpoint={runtimeInfo?.issueEndpoint || ''}
         repo={runtimeInfo?.issueRepo || ''}
         redact={runtimeInfo?.issueRedact !== false}
         getContext={() => reportContextRef.current()}
