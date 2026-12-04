@@ -1870,7 +1870,7 @@ pub fn describe_relay_status(
         (500, Some("misconfigured")) => {
             "ตัวกลางส่งรายงานยังไม่ได้ตั้งค่า GitHub Token ฝั่งเซิร์ฟเวอร์".to_string()
         }
-        (502 | 503 | 504, _) => {
+        (502..=504, _) => {
             format!("ตัวกลางส่งรายงานเชื่อมต่อ GitHub ไม่สำเร็จ (HTTP {status}) — กรุณาลองใหม่ภายหลัง")
         }
         (s, _) if s >= 500 => {
@@ -3569,7 +3569,8 @@ mod tests {
         use axum::Json;
         use std::sync::Arc;
 
-        let captured: Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>> =
+        type CapturedRelayEntry = (Option<String>, serde_json::Value);
+        let captured: Arc<Mutex<Vec<CapturedRelayEntry>>> =
             Arc::new(Mutex::new(Vec::new()));
         let cap_clone = captured.clone();
 
