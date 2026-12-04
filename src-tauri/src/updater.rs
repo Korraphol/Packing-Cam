@@ -17,13 +17,15 @@ const ALLOWED_UPDATE_HOSTS: &[&str] = &[
 ];
 const MAX_RELEASES_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 4096;
+const MANIFEST_SIGNING_DOMAIN: &[u8] = b"packing-cam-release-v1\n";
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UPDATE_TOKEN_BYTES: u64 = 8192;
 const MAX_RAW_TOKEN_LEN: usize = 512;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
 
 pub const IN_APP_UPDATE_DISABLED_ERR: &str =
-    "ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกใบรับรองผู้เผยแพร่ — กรุณาดาวน์โหลดจากหน้า GitHub Release โดยตรง";
+    "ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกกุญแจหรือใบรับรองผู้เผยแพร่ — กรุณาดาวน์โหลดจากหน้า GitHub Release โดยตรง";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinnedThumbprint {
@@ -59,14 +61,142 @@ pub fn pinned_signer_thumbprint() -> Option<PinnedThumbprint> {
     option_env!("PACKING_CAM_SIGNER_THUMBPRINT").and_then(parse_pinned_thumbprint)
 }
 
-/// In-app update installation is enabled ONLY when a valid signer certificate
-/// thumbprint was compiled into this binary.
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_exact<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, &[b0, b1]) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = hex_nibble(b0)?;
+        let lo = hex_nibble(b1)?;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Parses a 32-byte raw Ed25519 public key encoded as 64 hex characters
+/// (stripping ASCII whitespace and colons, normalizing lowercase) and rejects
+/// weak/small-order keys.
+pub fn parse_ed25519_public_key(raw: &str) -> Option<ed25519_dalek::VerifyingKey> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.len() != 64 || !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let bytes: [u8; 32] = decode_hex_exact(&cleaned)?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+    if vk.is_weak() {
+        return None;
+    }
+    Some(vk)
+}
+
+/// Returns the compile-time pinned Ed25519 release manifest public key if
+/// configured via `PACKING_CAM_UPDATE_PUBLIC_KEY` and valid.
+pub fn pinned_update_public_key() -> Option<ed25519_dalek::VerifyingKey> {
+    option_env!("PACKING_CAM_UPDATE_PUBLIC_KEY").and_then(parse_ed25519_public_key)
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateTrustPolicy {
+    pub ed25519_key: Option<ed25519_dalek::VerifyingKey>,
+    pub authenticode_thumbprint: Option<PinnedThumbprint>,
+}
+
+/// Returns the active compile-time trust policy if at least one verification
+/// anchor (Ed25519 manifest key or Authenticode thumbprint) is pinned.
+pub fn current_update_trust_policy() -> Option<UpdateTrustPolicy> {
+    let ed25519_key = pinned_update_public_key();
+    let authenticode_thumbprint = pinned_signer_thumbprint();
+    if ed25519_key.is_none() && authenticode_thumbprint.is_none() {
+        None
+    } else {
+        Some(UpdateTrustPolicy {
+            ed25519_key,
+            authenticode_thumbprint,
+        })
+    }
+}
+
+/// In-app update installation is enabled ONLY when at least one valid trust
+/// anchor (Ed25519 public key or Authenticode thumbprint) was compiled in.
 pub fn in_app_update_enabled() -> bool {
-    pinned_signer_thumbprint().is_some()
+    current_update_trust_policy().is_some()
+}
+
+pub fn require_update_trust_policy() -> Result<UpdateTrustPolicy, String> {
+    current_update_trust_policy().ok_or_else(|| IN_APP_UPDATE_DISABLED_ERR.to_string())
 }
 
 pub fn require_pinned_signer_thumbprint() -> Result<PinnedThumbprint, String> {
     pinned_signer_thumbprint().ok_or_else(|| IN_APP_UPDATE_DISABLED_ERR.to_string())
+}
+
+/// Builds the canonical Ed25519 signing payload for `SHA256SUMS.txt`:
+/// `b"packing-cam-release-v1\nversion=<semver>\n" + sums_bytes`.
+pub fn build_manifest_signing_payload(version: &str, sums_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (major, minor, patch) = parse_semver(version)
+        .ok_or_else(|| format!("เลขเวอร์ชันไม่ถูกต้องสำหรับการตรวจสอบลายเซ็น: {version}"))?;
+    let header = format!("version={major}.{minor}.{patch}\n");
+    let mut payload =
+        Vec::with_capacity(MANIFEST_SIGNING_DOMAIN.len() + header.len() + sums_bytes.len());
+    payload.extend_from_slice(MANIFEST_SIGNING_DOMAIN);
+    payload.extend_from_slice(header.as_bytes());
+    payload.extend_from_slice(sums_bytes);
+    Ok(payload)
+}
+
+/// Parses a 64-byte raw Ed25519 signature encoded as 128 lowercase hex
+/// characters with optional surrounding ASCII whitespace/newline.
+pub fn parse_ed25519_signature_hex(raw: &str) -> Option<ed25519_dalek::Signature> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 128
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let bytes: [u8; 64] = decode_hex_exact(trimmed)?;
+    Some(ed25519_dalek::Signature::from_bytes(&bytes))
+}
+
+/// Verifies `SHA256SUMS.txt` against `SHA256SUMS.txt.sig` using strict Ed25519
+/// verification and the canonical `packing-cam-release-v1` payload.
+pub fn verify_manifest_signature(
+    verifying_key: &ed25519_dalek::VerifyingKey,
+    version: &str,
+    sums_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), String> {
+    if sig_bytes.len() > MAX_SIGNATURE_BYTES {
+        return Err("ไฟล์ลายเซ็น SHA256SUMS.txt.sig มีขนาดใหญ่เกินกำหนด".to_string());
+    }
+    let sig_str = std::str::from_utf8(sig_bytes)
+        .map_err(|_| "ไฟล์ลายเซ็น SHA256SUMS.txt.sig ไม่ใช่ UTF-8 ที่ถูกต้อง".to_string())?;
+    let sig = parse_ed25519_signature_hex(sig_str).ok_or_else(|| {
+        "รูปแบบลายเซ็น SHA256SUMS.txt.sig ไม่ถูกต้อง — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+            .to_string()
+    })?;
+    let payload = build_manifest_signing_payload(version, sums_bytes)?;
+    verifying_key.verify_strict(&payload, &sig).map_err(|_| {
+        "ลายเซ็นดิจิทัลของ SHA256SUMS.txt ไม่ถูกต้อง — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+            .to_string()
+    })
 }
 
 /// Pure verification helper comparing an extracted signer certificate thumbprint
@@ -312,6 +442,8 @@ pub struct VerifiedRelease {
     pub installer_api_url: String,
     pub checksums_url: String,
     pub checksums_api_url: String,
+    pub checksums_sig_url: Option<String>,
+    pub checksums_sig_api_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -422,6 +554,7 @@ struct CandidateRelease<'a> {
     version: (u64, u64, u64),
     release: &'a GithubRelease,
     checksum_asset: &'a GithubAsset,
+    checksum_sig_asset: Option<&'a GithubAsset>,
     nsis_asset: Option<&'a GithubAsset>,
     msi_asset: Option<&'a GithubAsset>,
 }
@@ -456,6 +589,12 @@ pub fn select_best_release_for_method(
         let Some(checksum_asset) = checksum_asset else {
             continue;
         };
+        let checksum_sig_asset = rel.assets.iter().find(|a| {
+            a.name.trim() == "SHA256SUMS.txt.sig"
+                && a.size > 0
+                && a.size <= MAX_SIGNATURE_BYTES as u64
+                && is_allowed_update_url(&a.browser_download_url)
+        });
 
         let nsis_asset = rel.assets.iter().find(|a| {
             is_safe_installer_name(&a.name)
@@ -481,6 +620,7 @@ pub fn select_best_release_for_method(
                 version: ver,
                 release: rel,
                 checksum_asset,
+                checksum_sig_asset,
                 nsis_asset,
                 msi_asset,
             });
@@ -491,6 +631,7 @@ pub fn select_best_release_for_method(
         version: ver,
         release: rel,
         checksum_asset,
+        checksum_sig_asset,
         nsis_asset,
         msi_asset,
     }) = best
@@ -540,6 +681,17 @@ pub fn select_best_release_for_method(
     } else {
         String::new()
     };
+    let (checksums_sig_url, checksums_sig_api_url) = match checksum_sig_asset {
+        Some(sig_asset) => (
+            Some(sig_asset.browser_download_url.clone()),
+            if is_allowed_update_url(&sig_asset.url) {
+                Some(sig_asset.url.clone())
+            } else {
+                None
+            },
+        ),
+        None => (None, None),
+    };
 
     Ok(VerifiedRelease {
         info: UpdateCheckResult {
@@ -559,6 +711,8 @@ pub fn select_best_release_for_method(
         installer_api_url,
         checksums_url: checksum_asset.browser_download_url.clone(),
         checksums_api_url,
+        checksums_sig_url,
+        checksums_sig_api_url,
     })
 }
 
@@ -1068,7 +1222,13 @@ pub async fn download_verified_installer<F>(
 where
     F: FnMut(UpdateProgressEvent),
 {
-    let pinned = require_pinned_signer_thumbprint()?;
+    let trust = require_update_trust_policy()?;
+    if trust.ed25519_key.is_some() && release.checksums_sig_url.is_none() {
+        return Err(
+            "ไม่พบไฟล์ลายเซ็น SHA256SUMS.txt.sig ใน Release นี้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                .to_string(),
+        );
+    }
     let auth_token = token.map(str::trim).filter(|s| !s.is_empty());
     if !is_safe_installer_name(&release.info.installer_name) {
         return Err("ชื่อไฟล์ตัวติดตั้งไม่ปลอดภัย".to_string());
@@ -1104,6 +1264,43 @@ where
         "อ่าน SHA256SUMS.txt ไม่สำเร็จ",
     )
     .await?;
+
+    if let Some(ref verifying_key) = trust.ed25519_key {
+        let sig_url = release.checksums_sig_url.as_deref().ok_or_else(|| {
+            "ไม่พบไฟล์ลายเซ็น SHA256SUMS.txt.sig ใน Release นี้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                .to_string()
+        })?;
+        let sig_api_url = release.checksums_sig_api_url.as_deref().unwrap_or("");
+        let sig_resp = build_asset_request(&client, sig_url, sig_api_url, auth_token)?
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "ดาวน์โหลด SHA256SUMS.txt.sig ไม่สำเร็จ: {}",
+                    format_reqwest_error(e)
+                )
+            })?;
+        if !sig_resp.status().is_success() {
+            return Err(format!(
+                "ดาวน์โหลด SHA256SUMS.txt.sig ไม่สำเร็จ (HTTP {})",
+                sig_resp.status()
+            ));
+        }
+        let sig_bytes = read_response_capped(
+            sig_resp,
+            MAX_SIGNATURE_BYTES,
+            "ไฟล์ SHA256SUMS.txt.sig มีขนาดใหญ่เกินกำหนด",
+            "อ่าน SHA256SUMS.txt.sig ไม่สำเร็จ",
+        )
+        .await?;
+        verify_manifest_signature(
+            verifying_key,
+            &release.info.latest_version,
+            &sums_bytes,
+            &sig_bytes,
+        )?;
+    }
+
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected_sha = parse_sha256sums(&sums_text, &release.info.installer_name).ok_or_else(|| {
         format!(
@@ -1227,7 +1424,7 @@ where
 
     let verify_path = final_path.clone();
     let expected_sha_clone = expected_sha.clone();
-    let pinned_clone = pinned.clone();
+    let pinned_thumb = trust.authenticode_thumbprint.clone();
     let verified = tokio::task::spawn_blocking(move || -> Result<VerifiedInstaller, String> {
         let mut lock_file = open_read_locked(&verify_path)?;
         let meta = fs::symlink_metadata(&verify_path)
@@ -1248,17 +1445,19 @@ where
 
         #[cfg(target_os = "windows")]
         {
-            if let Err(err) =
-                win_authenticode::verify_windows_authenticode(&verify_path, &pinned_clone)
-            {
-                // Release the read-lock handle before TempUpdateGuard deletes the file.
-                drop(lock_file);
-                return Err(err);
+            if let Some(ref pinned_thumb) = pinned_thumb {
+                if let Err(err) =
+                    win_authenticode::verify_windows_authenticode(&verify_path, pinned_thumb)
+                {
+                    // Release the read-lock handle before TempUpdateGuard deletes the file.
+                    drop(lock_file);
+                    return Err(err);
+                }
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = &pinned_clone;
+            let _ = &pinned_thumb;
         }
 
         Ok(VerifiedInstaller {
@@ -1283,8 +1482,8 @@ pub fn spawn_update_installer(
         is_dir_writable, launch_with_elevation_fallback, msiexec_executable,
     };
 
-    // Defense-in-depth: refuse to launch if this binary has no pinned signer thumbprint.
-    let _pinned = require_pinned_signer_thumbprint()?;
+    // Defense-in-depth: refuse to launch if this binary has no pinned trust anchor.
+    let _trust = require_update_trust_policy()?;
 
     let path = &installer.path;
     let meta = fs::symlink_metadata(path)
@@ -1332,7 +1531,7 @@ pub fn spawn_update_installer(
     _installer: &VerifiedInstaller,
     _installer_kind: &str,
 ) -> Result<(), String> {
-    let _pinned = require_pinned_signer_thumbprint()?;
+    let _trust = require_update_trust_policy()?;
     Err("การติดตั้งอัปเดตอัตโนมัติรองรับบน Windows 64-bit เท่านั้น (ดาวน์โหลดและตรวจ SHA-256 เรียบร้อยแล้ว)".to_string())
 }
 
@@ -1664,5 +1863,117 @@ mod tests {
         let res = download_verified_installer(&rel, None, &dir, |_| {}).await;
         let err = res.err().expect("must fail when unpinned");
         assert_eq!(err, IN_APP_UPDATE_DISABLED_ERR);
+    }
+
+    #[test]
+    fn parse_ed25519_public_key_validates_format_and_rejects_weak_keys() {
+        let valid_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let vk = parse_ed25519_public_key(valid_hex).expect("valid RFC 8032 key");
+
+        // Accepts colons, ASCII whitespace, and uppercase hex.
+        let formatted = " D7:5A:98:01 82:B1:0A:B7:D5:4B:FE:D3:C9:64:07:3A\n0E:E1:72:F3:DA:A6:23:25:AF:02:1A:68:F7:07:51:1A ";
+        assert_eq!(parse_ed25519_public_key(formatted), Some(vk));
+
+        // Rejects wrong lengths, non-hex, and all-zero weak/small-order key.
+        assert_eq!(parse_ed25519_public_key(""), None);
+        assert_eq!(parse_ed25519_public_key(&"a".repeat(63)), None);
+        assert_eq!(parse_ed25519_public_key(&"a".repeat(65)), None);
+        assert_eq!(parse_ed25519_public_key(&"g".repeat(64)), None);
+        assert_eq!(parse_ed25519_public_key(&"0".repeat(64)), None);
+    }
+
+    #[test]
+    fn verify_manifest_signature_matches_rfc8032_vector_and_rejects_tampering() {
+        let pub_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let vk = parse_ed25519_public_key(pub_hex).unwrap();
+        let version = "1.0.16";
+        let sums = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Packing.Cam_1.0.16_x64-setup.exe\n";
+        let sig_hex = b"9088f806e88656433f97df725ededcc42c65082f42e7d825e936482023901ce220adf44295793b036dad89f1212ae9535a835c3f1bab1ae10816760fe6a0200b\n";
+
+        assert!(verify_manifest_signature(&vk, version, sums, sig_hex).is_ok());
+        assert!(verify_manifest_signature(&vk, "v1.0.16", sums, sig_hex).is_ok());
+
+        // Tampered sums
+        let tampered_sums = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  Packing.Cam_1.0.16_x64-setup.exe\n";
+        assert!(verify_manifest_signature(&vk, version, tampered_sums, sig_hex).is_err());
+
+        // Wrong version
+        assert!(verify_manifest_signature(&vk, "1.0.17", sums, sig_hex).is_err());
+
+        // Wrong key (another valid Ed25519 public key)
+        let wrong_vk = parse_ed25519_public_key(
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        )
+        .unwrap();
+        assert!(verify_manifest_signature(&wrong_vk, version, sums, sig_hex).is_err());
+
+        // Malformed / truncated / uppercase sig
+        assert!(verify_manifest_signature(&vk, version, sums, &sig_hex[..127]).is_err());
+        assert!(verify_manifest_signature(&vk, version, sums, b"not-hex").is_err());
+        let upper_sig = std::str::from_utf8(sig_hex).unwrap().to_ascii_uppercase();
+        assert!(verify_manifest_signature(&vk, version, sums, upper_sig.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn select_best_release_for_method_populates_optional_checksums_sig_url() {
+        let with_sig = vec![fake_release(
+            "v1.0.16",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.16_x64-setup.exe", 50_000_000),
+                ("SHA256SUMS.txt", 128),
+                ("SHA256SUMS.txt.sig", 129),
+            ],
+        )];
+        let rel_with_sig = select_best_release_for_method(&with_sig, "1.0.15", "nsis").unwrap();
+        assert!(rel_with_sig
+            .checksums_sig_url
+            .as_deref()
+            .is_some_and(|u| u.ends_with("/SHA256SUMS.txt.sig")));
+        assert!(rel_with_sig.checksums_sig_api_url.is_some());
+
+        let without_sig = vec![fake_release(
+            "v1.0.16",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.16_x64-setup.exe", 50_000_000),
+                ("SHA256SUMS.txt", 128),
+            ],
+        )];
+        let rel_without_sig =
+            select_best_release_for_method(&without_sig, "1.0.15", "nsis").unwrap();
+        assert_eq!(rel_without_sig.checksums_sig_url, None);
+        assert_eq!(rel_without_sig.checksums_sig_api_url, None);
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_fails_fast_when_ed25519_pinned_and_sig_missing() {
+        if pinned_update_public_key().is_none() {
+            return;
+        }
+        let releases = vec![fake_release(
+            "v1.0.16",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.16_x64-setup.exe", 1024),
+                ("SHA256SUMS.txt", 128),
+            ],
+        )];
+        let rel = select_best_release_for_method(&releases, "1.0.15", "nsis").unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-missing-sig-{}",
+            std::process::id()
+        ));
+        let err = download_verified_installer(&rel, None, &dir, |_| {})
+            .await
+            .err()
+            .expect("must fail fast when SHA256SUMS.txt.sig is missing");
+        assert_eq!(
+            err,
+            "ไม่พบไฟล์ลายเซ็น SHA256SUMS.txt.sig ใน Release นี้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+        );
     }
 }

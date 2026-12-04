@@ -67,6 +67,7 @@ test('normalizeUpdateCapabilities defaults inAppUpdateEnabled to false and updat
     },
   )
   assert.match(IN_APP_UPDATE_DISABLED_NOTICE, /ใบรับรอง/)
+  assert.match(IN_APP_UPDATE_DISABLED_NOTICE, /กุญแจ/)
 })
 
 test('isSafeReleaseUrl allows only HTTPS github.com URLs without credentials', () => {

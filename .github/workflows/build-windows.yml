@@ -154,9 +154,20 @@ jobs:
         shell: bash
         env:
           PACKING_CAM_SIGNER_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
+          PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
         run: |
           if [ -z "${PACKING_CAM_SIGNER_THUMBPRINT:-}" ]; then
             unset PACKING_CAM_SIGNER_THUMBPRINT
+          fi
+          if [ -n "${PACKING_CAM_UPDATE_PUBLIC_KEY:-}" ]; then
+            normalized_pub=$(printf '%s' "$PACKING_CAM_UPDATE_PUBLIC_KEY" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+            if [[ ! "$normalized_pub" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::PACKING_CAM_UPDATE_PUBLIC_KEY must be a 64-character hex Ed25519 public key." >&2
+              exit 1
+            fi
+            export PACKING_CAM_UPDATE_PUBLIC_KEY="$normalized_pub"
+          else
+            unset PACKING_CAM_UPDATE_PUBLIC_KEY
           fi
           npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
 
@@ -176,6 +187,8 @@ jobs:
     environment: windows-signing
     outputs:
       signed: ${{ steps.sign_binaries.outputs.signed }}
+      manifest_signed: ${{ steps.sign_release.outputs.manifest_signed }}
+      app_version: ${{ steps.sign_release.outputs.app_version }}
 
     steps:
       - name: Checkout repository
@@ -210,7 +223,7 @@ jobs:
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           EXPECTED_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
-          REQUIRE_SIGNED_RELEASE: ${{ vars.REQUIRE_SIGNED_RELEASE }}
+          UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
         run: |
           $appExe = 'src-tauri/target/x86_64-pc-windows-msvc/release/packing-cam.exe'
           if (-not (Test-Path -LiteralPath $appExe)) {
@@ -225,7 +238,7 @@ jobs:
             }
           }
 
-          $requireSigned = (-not [string]::IsNullOrWhiteSpace($expectedThumb)) -or ($env:REQUIRE_SIGNED_RELEASE -eq 'true')
+          $requireAuthenticode = -not [string]::IsNullOrWhiteSpace($expectedThumb)
           $hasPfxB64 = -not [string]::IsNullOrWhiteSpace($env:PFX_BASE64)
           $hasPfxPass = -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)
           if ($hasPfxB64 -xor $hasPfxPass) {
@@ -233,12 +246,16 @@ jobs:
           }
           $hasCert = $hasPfxB64 -and $hasPfxPass
 
-          if ($requireSigned -and -not $hasCert) {
-            throw "Signed release is required (PACKING_CAM_SIGNER_THUMBPRINT or REQUIRE_SIGNED_RELEASE=true is configured), but WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PFX_PASSWORD secrets are missing in Environment 'windows-signing'."
+          if ($requireAuthenticode -and -not $hasCert) {
+            throw "Authenticode signing is required (PACKING_CAM_SIGNER_THUMBPRINT is configured), but WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PFX_PASSWORD secrets are missing in Environment 'windows-signing'."
           }
 
           if (-not $hasCert) {
-            Write-Host '::warning::Neither PACKING_CAM_SIGNER_THUMBPRINT nor WINDOWS_SIGN_PFX_BASE64 is configured; bundling unsigned installers into Draft release (in-app updater is disabled in unsigned builds).'
+            if (-not [string]::IsNullOrWhiteSpace($env:UPDATE_PUBLIC_KEY)) {
+              Write-Host 'No Authenticode PFX configured; PACKING_CAM_UPDATE_PUBLIC_KEY is set — release manifest will be signed with Ed25519 in sign_release.'
+            } else {
+              Write-Host '::warning::Neither Authenticode PFX nor PACKING_CAM_UPDATE_PUBLIC_KEY is configured; bundling unsigned installers (REQUIRE_SIGNED_RELEASE will be checked in sign_release).'
+            }
             'signed=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             exit 0
           }
@@ -305,12 +322,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Sign installers and compute SHA256SUMS
+        id: sign_release
         shell: pwsh
         env:
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           EXPECTED_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
           SIGNED_BINARIES: ${{ steps.sign_binaries.outputs.signed }}
+          PACKING_CAM_UPDATE_SIGNING_KEY: ${{ secrets.PACKING_CAM_UPDATE_SIGNING_KEY }}
+          PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
+          REQUIRE_SIGNED_RELEASE: ${{ vars.REQUIRE_SIGNED_RELEASE }}
         run: |
           $bundles = @()
           $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue
@@ -380,7 +401,36 @@ jobs:
             $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($item.Name)"
           }
-          [IO.File]::WriteAllLines((Join-Path $outDir 'SHA256SUMS.txt'), $checksumLines)
+          $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+          $sumsText = ($checksumLines -join "`n") + "`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [IO.File]::WriteAllText($sumsPath, $sumsText, $utf8NoBom)
+
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($pkgVersion)) {
+            throw 'Could not read version from package.json'
+          }
+          "app_version=$pkgVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $hasUpdatePub = -not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_PUBLIC_KEY)
+          $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_SIGNING_KEY)
+          if ($hasUpdatePub -and -not $hasUpdateKey) {
+            throw "PACKING_CAM_UPDATE_PUBLIC_KEY is set, but PACKING_CAM_UPDATE_SIGNING_KEY secret is missing in Environment 'windows-signing'."
+          }
+
+          $manifestSigned = $false
+          if ($hasUpdateKey) {
+            $sigPath = Join-Path $outDir 'SHA256SUMS.txt.sig'
+            node scripts/release-signing-key.mjs sign --file $sumsPath --out $sigPath --version $pkgVersion
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $manifestSigned = $true
+          }
+          $manifestSignedStr = if ($manifestSigned) { 'true' } else { 'false' }
+          "manifest_signed=$manifestSignedStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          if (($env:REQUIRE_SIGNED_RELEASE -eq 'true') -and ($env:SIGNED_BINARIES -ne 'true') -and (-not $manifestSigned)) {
+            throw "REQUIRE_SIGNED_RELEASE=true is configured, but neither Authenticode PFX signing nor Ed25519 manifest signing (PACKING_CAM_UPDATE_SIGNING_KEY) was performed."
+          }
 
       - name: Upload Windows installers and checksums
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -394,6 +444,16 @@ jobs:
     timeout-minutes: 20
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
       - name: Download Windows installers and checksums
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -426,6 +486,30 @@ jobs:
               throw "SHA-256 mismatch for ${fileName}: expected $expected, got $actual"
             }
             Write-Host "SHA-256 verified: $fileName"
+          }
+
+      - name: Verify SHA256SUMS.txt.sig (Ed25519)
+        if: needs.sign-and-bundle.outputs.manifest_signed == 'true'
+        shell: pwsh
+        env:
+          PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
+          APP_VERSION: ${{ needs.sign-and-bundle.outputs.app_version }}
+        run: |
+          $sumsPath = 'artifacts/SHA256SUMS.txt'
+          $sigPath = 'artifacts/SHA256SUMS.txt.sig'
+          if (-not (Test-Path -LiteralPath $sigPath)) {
+            throw "Missing $sigPath"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_PUBLIC_KEY)) {
+            node scripts/release-signing-key.mjs verify --file $sumsPath --sig $sigPath --version $env:APP_VERSION
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host 'Ed25519 signature verified against PACKING_CAM_UPDATE_PUBLIC_KEY.'
+          } else {
+            $sigContent = (Get-Content -Raw -LiteralPath $sigPath).Trim()
+            if ($sigContent -notmatch '^[0-9a-f]{128}$') {
+              throw "SHA256SUMS.txt.sig does not match expected 128-char lowercase hex format."
+            }
+            Write-Host 'PACKING_CAM_UPDATE_PUBLIC_KEY is unset; verified SHA256SUMS.txt.sig 128-hex format.'
           }
 
       - name: Smoke test NSIS installer (silent install, launch check, silent uninstall)
@@ -611,6 +695,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
           RELEASE_SIGNED: ${{ needs.sign-and-bundle.outputs.signed }}
+          MANIFEST_SIGNED: ${{ needs.sign-and-bundle.outputs.manifest_signed }}
         run: |
           $files = Get-ChildItem -Path artifacts -Recurse -File | ForEach-Object { $_.FullName }
           if (-not $files -or $files.Count -eq 0) {
@@ -618,16 +703,33 @@ jobs:
           }
 
           $isSigned = ($env:RELEASE_SIGNED -eq 'true')
-          $signingBanner = if ($isSigned) {
+          $isManifestSigned = ($env:MANIFEST_SIGNED -eq 'true')
+
+          $signingBanner = if ($isSigned -and $isManifestSigned) {
+            '> **สถานะลายเซ็น:** ตัวติดตั้งนี้เซ็นโค้ด Authenticode (SHA-256 + Timestamp) และลงนามรายการไฟล์รีลีสด้วย Ed25519 (`SHA256SUMS.txt.sig`) พร้อมผ่าน smoke test บน Windows แล้ว (สร้างเป็น **Draft Release** เพื่อรอทดสอบบนสถานีจริงก่อนเผยแพร่)'
+          } elseif ($isSigned) {
             '> **สถานะลายเซ็น:** ตัวติดตั้งนี้เซ็นโค้ดด้วย SHA-256 + Timestamp และผ่าน smoke test บน Windows แล้ว (สร้างเป็น **Draft Release** เพื่อรอทดสอบบนสถานีจริงก่อนเผยแพร่)'
+          } elseif ($isManifestSigned) {
+            '> **สถานะลายเซ็น (Internal Organization Build — Ed25519 Signed):** รีลีสนี้เป็นบิลด์ภายในองค์กรที่ลงนามรายการไฟล์ด้วย **Ed25519 (`SHA256SUMS.txt.sig`)** และผ่าน smoke test บน Windows แล้ว — **ระบบอัปเดตอัตโนมัติในโปรแกรม (in-app auto-update) ใช้งานได้ทันทีโดยไม่ต้องติดตั้งไฟล์ `.cer` บนเครื่องสถานี** (ตัวติดตั้งยังไม่ได้เซ็น Authenticode; สร้างเป็น **Draft Release** เพื่อรอตรวจสอบก่อนเผยแพร่)'
           } else {
-            '> **คำเตือน (Unsigned Build):** เวอร์ชันนี้ถูกสร้างโดยยังไม่ได้ตั้งค่าใบรับรองเซ็นโค้ด (`PACKING_CAM_SIGNER_THUMBPRINT` / `WINDOWS_SIGN_PFX_BASE64`) — **การติดตั้งอัปเดตในโปรแกรมถูกปิดไว้ชั่วคราวในบิลด์ที่ไม่ได้เซ็น** กรุณาดาวน์โหลดตัวติดตั้งจากหน้า GitHub Release โดยตรงและตรวจ SHA-256 กับ `SHA256SUMS.txt` (สร้างเป็น **Draft Release** เพื่อรอตรวจสอบก่อนเผยแพร่)'
+            '> **คำเตือน (Unsigned Build):** เวอร์ชันนี้ถูกสร้างโดยยังไม่ได้ตั้งค่าใบรับรองเซ็นโค้ด (`PACKING_CAM_SIGNER_THUMBPRINT` / `WINDOWS_SIGN_PFX_BASE64`) หรือคีย์ลงนาม Ed25519 (`PACKING_CAM_UPDATE_SIGNING_KEY`) — **การติดตั้งอัปเดตในโปรแกรมถูกปิดไว้ชั่วคราวในบิลด์ที่ไม่ได้เซ็น** กรุณาดาวน์โหลดตัวติดตั้งจากหน้า GitHub Release โดยตรงและตรวจ SHA-256 กับ `SHA256SUMS.txt` (สร้างเป็น **Draft Release** เพื่อรอตรวจสอบก่อนเผยแพร่)'
           }
 
           $verifyStep = if ($isSigned) {
             '2. ตรวจว่าไฟล์ติดตั้งมีลายเซ็นดิจิทัลของผู้เผยแพร่ที่คาดไว้ (คลิกขวา -> Properties -> Digital Signatures) และหากใช้งานภายในด้วยใบรับรองขององค์กร ให้ติดตั้ง `.cer` ก่อนตาม `docs/05-self-signed-code-signing.md` — **อย่ากด Run anyway กับไฟล์ที่ไม่มีลายเซ็นหรือ SHA-256 ไม่ตรง**'
+          } elseif ($isManifestSigned) {
+            '2. ยืนยันค่า SHA-256 กับ `SHA256SUMS.txt` และลายเซ็น `SHA256SUMS.txt.sig` (สำหรับเครื่องที่ติดตั้งแล้ว สามารถอัปเดตผ่านตัวอัปเดตในโปรแกรมได้ทันทีโดยไม่ต้องติดตั้ง `.cer` บนเครื่องสถานี)'
           } else {
-            '2. ยืนยันค่า SHA-256 กับ `SHA256SUMS.txt` ก่อนติดตั้งทุกครั้ง (สำหรับใช้งานจริงในคลังสินค้า แนะนำตั้งค่าใบรับรองตาม `docs/05-self-signed-code-signing.md` เพื่อเซ็นตัวติดตั้งและเปิดใช้ตัวอัปเดตในโปรแกรม)'
+            '2. ยืนยันค่า SHA-256 กับ `SHA256SUMS.txt` ก่อนติดตั้งทุกครั้ง (สำหรับใช้งานจริงในคลังสินค้า แนะนำตั้งค่าคีย์ลงนาม Ed25519 หรือใบรับรองตาม `docs/05-self-signed-code-signing.md` เพื่อเปิดใช้ตัวอัปเดตในโปรแกรม)'
+          }
+
+          $downloadItems = @(
+            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที, ติดตั้งทับเพื่ออัปเกรดได้โดยค่าตั้งค่า/วิดีโอไม่หาย และมีตัวถอนการติดตั้งใน Start Menu)'
+            '- **`.msi` (WiX Installer):** เหมาะสำหรับองค์กร / IT deploy'
+            '- **`SHA256SUMS.txt`:** ค่าแฮช SHA-256 สำหรับตรวจความถูกต้องของไฟล์ติดตั้งก่อนนำไปใช้งาน'
+          )
+          if ($isManifestSigned) {
+            $downloadItems += '- **`SHA256SUMS.txt.sig`:** ลายเซ็น Ed25519 สำหรับยืนยันความถูกต้องของ `SHA256SUMS.txt` และใช้กับระบบอัปเดตอัตโนมัติในโปรแกรม'
           }
 
           $notes = @(
@@ -638,9 +740,7 @@ jobs:
             'ตัวติดตั้งสำหรับ **Windows 10 / Windows 11 (64-bit x86_64)** (Rust + Tauri v2 + Windows Media Foundation — ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม)'
             ''
             '### ไฟล์สำหรับดาวน์โหลด'
-            '- **`.exe` (NSIS Setup):** เหมาะสำหรับติดตั้งทดสอบใช้งานบนเครื่องทั่วไป (ดับเบิลคลิกติดตั้งได้ทันที, ติดตั้งทับเพื่ออัปเกรดได้โดยค่าตั้งค่า/วิดีโอไม่หาย และมีตัวถอนการติดตั้งใน Start Menu)'
-            '- **`.msi` (WiX Installer):** เหมาะสำหรับองค์กร / IT deploy'
-            '- **`SHA256SUMS.txt`:** ค่าแฮช SHA-256 สำหรับตรวจความถูกต้องของไฟล์ติดตั้งก่อนนำไปใช้งาน'
+          ) + $downloadItems + @(
             ''
             '### วิธีใช้งานเบื้องต้น'
             '1. ดาวน์โหลดไฟล์ `Packing.Cam_*_x64-setup.exe` และตรวจสอบ SHA-256 กับ `SHA256SUMS.txt`'

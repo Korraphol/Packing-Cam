@@ -764,3 +764,29 @@
   - `ruby -ryaml` (`build-windows.yml`) — OK
   - `npm test` — 55 passed, 0 failed
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
+
+## [2026-12-04] Antigravity | เพิ่มระบบลงนาม SHA256SUMS.txt ด้วย Ed25519 สำหรับใช้งานภายในองค์กร — ผ่าน (ยังไม่ commit)
+- เพิ่มการตรวจลายเซ็น Ed25519 (`PACKING_CAM_UPDATE_PUBLIC_KEY` + `SHA256SUMS.txt.sig`) ในฝั่ง Rust updater (`src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/src/updater.rs`, `src-tauri/src/commands.rs`) โดยคงการตรวจ Authenticode (`PACKING_CAM_SIGNER_THUMBPRINT`) เป็นตัวเลือกเสริม
+- เพิ่มสคริปต์สร้าง/ลงนาม/ตรวจลายเซ็น `SHA256SUMS.txt` แบบ zero-dep (`scripts/release-signing-key.mjs`, `scripts/release-signing-key.test.mjs`), อัปเดต `package.json` (`test` script) และ `.github/workflows/build-windows.yml` (pin `PACKING_CAM_UPDATE_PUBLIC_KEY`, ลงนาม `SHA256SUMS.txt.sig`, ตรวจลายเซ็นใน `smoke-test-windows`, คง Draft Release พร้อม Internal Organization Build banner)
+- ปรับข้อความ UI/mock และเอกสาร (`src/lib/updateStatus.js`, `src/lib/updateStatus.test.js`, `src/components/AppMaintenanceSettings.jsx`, `src/dev/tauriMock.js`, `docs/03-api.md`, `docs/05-self-signed-code-signing.md`, `TODO.md`)
+- ผลตรวจจริง (verified):
+  - `npm test` — 59 passed, 0 failed (`src/lib/*.test.js` + `scripts/*.test.mjs`)
+  - `npm run build` — ผ่าน (`dist/index.html`, `dist/assets/index-DUvR6jvW.css`, `dist/assets/index-BTaOEnJM.js`)
+  - `grep -rn 'style=' src/` — 0 matches (Strict CSP compliant)
+  - `ruby -ryaml -e "YAML.load_file('.github/workflows/build-windows.yml'); puts 'YAML OK'"` — `YAML OK`
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 97 passed, 0 failed
+  - `PACKING_CAM_UPDATE_PUBLIC_KEY=d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a cargo test --manifest-path src-tauri/Cargo.toml --locked updater::tests` — 16 passed, 0 failed (81 filtered out)
+  - `PACKING_CAM_SIGNER_THUMBPRINT=0123456789abcdef0123456789abcdef01234567 cargo test --manifest-path src-tauri/Cargo.toml --locked updater::tests` — 16 passed, 0 failed (81 filtered out)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — 0 warnings/errors
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — 0 warnings/errors
+  - CLI smoke test (`generate` -> `sign` -> `verify` ใน `/tmp`) — `Signature verified OK`, `SMOKE_OK`
+
+
+## [2026-12-04] Antigravity | release: v1.0.16 (Ed25519 internal signing) — ผ่าน
+- สร้างคู่กุญแจ Ed25519 นอก repo และตั้งค่า GitHub Environment `windows-signing` (`PACKING_CAM_UPDATE_SIGNING_KEY`) + Repository Variable (`PACKING_CAM_UPDATE_PUBLIC_KEY` = `434743c2e43f171ef1c4589dc2e635811eaeed3abc1e7ae9079bf41d195f470c`) แล้วลบไฟล์กุญแจชั่วคราวออกทันที
+- ปรับเวอร์ชันจาก `1.0.15` → `1.0.16` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`
+- ผลทดสอบหลังปรับเวอร์ชัน:
+  - `npm test` — 59 passed, 0 failed
+  - `npm run build` — passed (63 modules, `dist/assets/index-DUvR6jvW.css` 32.46 kB, `dist/assets/index-BTaOEnJM.js` 339.49 kB)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 97 passed, 0 failed
+- เตรียม commit, tag `v1.0.16` และ push ขึ้น `origin` เพื่อสร้าง Draft Release ผ่าน `.github/workflows/build-windows.yml`

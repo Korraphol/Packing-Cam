@@ -19,7 +19,7 @@ use crate::uninstall::{detect_uninstall_target, spawn_uninstaller};
 use crate::updater::{
     check_latest_release, clear_update_token, download_verified_installer,
     ensure_matching_installer_kind, has_update_token, in_app_update_enabled, load_update_token,
-    require_pinned_signer_thumbprint, save_update_token, spawn_update_installer, UpdateCheckResult,
+    require_update_trust_policy, save_update_token, spawn_update_installer, UpdateCheckResult,
     UpdateProgressEvent,
 };
 use chrono::Local;
@@ -1384,8 +1384,8 @@ pub async fn install_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    // D1: Refuse in-app installation immediately when no pinned signer thumbprint is compiled in.
-    let _pinned = require_pinned_signer_thumbprint()?;
+    // D1: Refuse in-app installation immediately when no pinned trust anchor is compiled in.
+    let _trust = require_update_trust_policy()?;
 
     if state.is_shutting_down() {
         return Err("โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้งอยู่แล้ว".to_string());

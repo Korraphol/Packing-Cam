@@ -1,7 +1,7 @@
 import { formatBytes } from './format.js'
 
 export const IN_APP_UPDATE_DISABLED_NOTICE =
-  'ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกใบรับรองผู้เผยแพร่ (Release Signing Certificate Thumbprint) — กรุณาดาวน์โหลดตัวติดตั้งจากหน้า GitHub Release โดยตรง'
+  'ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกกุญแจหรือใบรับรองผู้เผยแพร่ — กรุณาดาวน์โหลดตัวติดตั้งจากหน้า GitHub Release โดยตรง'
 
 export function normalizeUpdateCapabilities(updateInfo = null, runtimeInfo = null) {
   const rawInApp =
@@ -49,7 +49,7 @@ export function describeUpdateProgress(progress) {
     case 'checking':
       return { text: 'กำลังตรวจสอบเวอร์ชันล่าสุด...', percent: null }
     case 'checksum':
-      return { text: 'กำลังตรวจสอบค่า SHA256SUMS.txt...', percent: null }
+      return { text: 'กำลังตรวจสอบลายเซ็นและค่า SHA256SUMS.txt...', percent: null }
     case 'downloading': {
       const pctText = typeof percent === 'number' ? ` ${percent}%` : ''
       const sizeText =
