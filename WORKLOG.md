@@ -790,3 +790,14 @@
   - `npm run build` — passed (63 modules, `dist/assets/index-DUvR6jvW.css` 32.46 kB, `dist/assets/index-BTaOEnJM.js` 339.49 kB)
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 97 passed, 0 failed
 - เตรียม commit, tag `v1.0.16` และ push ขึ้น `origin` เพื่อสร้าง Draft Release ผ่าน `.github/workflows/build-windows.yml`
+
+
+## [2026-12-04] Antigravity | fix(deps): อัปเกรด ed25519-dalek เป็น 3.0.0 แก้ RUSTSEC-2026-0620 และออก v1.0.16 ใหม่ — ผ่าน
+- อัปเกรด `ed25519-dalek` ใน `src-tauri/Cargo.toml` จาก `"2"` → `"3"` (`ed25519-dalek v3.0.0`, `curve25519-dalek v5.1.0`) เพื่อแก้ `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3` AVX-512 advisory) ที่พบใน CI ของ `v1.0.16`
+- ผลตรวจจริงหลังอัปเกรด:
+  - `npm test` — 59 passed, 0 failed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 97 passed, 0 failed
+  - `PACKING_CAM_UPDATE_PUBLIC_KEY=... cargo test --manifest-path src-tauri/Cargo.toml --locked updater::tests` — 16 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — 0 warnings
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — 0 warnings
+- เตรียม commit และย้าย tag `v1.0.16` (ยังไม่มี Draft Release เดิม) เพื่อรัน `.github/workflows/build-windows.yml` ใหม่
