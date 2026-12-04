@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { formatClipTime, formatElapsed } from '../lib/format.js'
 import CameraPreview from './CameraPreview.jsx'
 import Icon from './Icon.jsx'
@@ -13,6 +14,7 @@ export default function CapturePanel({
   preview,
   phase,
   ready,
+  queuedOrder = '',
   banner,
   elapsedText,
   maxRecordingText,
@@ -21,6 +23,7 @@ export default function CapturePanel({
   onScanSubmit,
   scanInputRef,
   onStop,
+  onCancelQueued = null,
   notice,
   onDismissNotice,
   error,
@@ -34,6 +37,7 @@ export default function CapturePanel({
   onOpenVideo,
   onShowAll,
 }) {
+  const [capsLockActive, setCapsLockActive] = useState(false)
   const recording = phase === 'recording'
   const saving = phase === 'stopping'
   const state = scanCardState({ phase, ready })
@@ -48,6 +52,12 @@ export default function CapturePanel({
   }
   if (recording) {
     hint = ['สแกนอีกครั้งเพื่อจบคลิป', maxRecordingText].filter(Boolean).join(' · ')
+  }
+
+  function updateCapsLockState(event) {
+    if (typeof event.getModifierState === 'function') {
+      setCapsLockActive(Boolean(event.getModifierState('CapsLock')))
+    }
   }
 
   return (
@@ -91,13 +101,23 @@ export default function CapturePanel({
               {saving ? 'กำลังบันทึกไฟล์...' : 'จบคลิป'}
             </button>
           )}
+          {queuedOrder && onCancelQueued && (
+            <button
+              className="btn btn-sm scan-cancel-queue"
+              type="button"
+              onClick={onCancelQueued}
+            >
+              <Icon name="close" size={14} />
+              ยกเลิกออเดอร์ที่รอ
+            </button>
+          )}
         </div>
 
         <form
           className="scan-form"
           onSubmit={(event) => {
             event.preventDefault()
-            onScanSubmit()
+            onScanSubmit({ capsLockOn: capsLockActive })
           }}
         >
           <label className="scan-input">
@@ -106,6 +126,8 @@ export default function CapturePanel({
               ref={scanInputRef}
               value={scanValue}
               onChange={(event) => onScanChange(event.target.value)}
+              onKeyDown={updateCapsLockState}
+              onKeyUp={updateCapsLockState}
               placeholder="ยิงบาร์โค้ด/QR หรือพิมพ์เลขออเดอร์"
               aria-label="เลขออเดอร์"
               autoComplete="off"
@@ -118,9 +140,14 @@ export default function CapturePanel({
           </button>
         </form>
 
-        {(lowDiskText || notice || (error && ready)) && (
+        {(lowDiskText || capsLockActive || notice || (error && ready)) && (
           <div className="stack-sm">
             {lowDiskText && <InfoBar tone="warning">{lowDiskText}</InfoBar>}
+            {capsLockActive && (
+              <InfoBar tone="warning">
+                เปิด Caps Lock อยู่ — อาจทำให้ตัวพิมพ์ใหญ่/เล็กของรหัสที่สแกนคลาดเคลื่อน
+              </InfoBar>
+            )}
             {notice && (
               <InfoBar tone="warning" onDismiss={onDismissNotice}>
                 {notice}

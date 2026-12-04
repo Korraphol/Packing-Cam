@@ -120,8 +120,8 @@ export function checkForUpdate() {
   return tauriInvoke('check_for_update')
 }
 
-export function setUpdateSettings({ repo = null, token = null, clearToken = false } = {}) {
-  return tauriInvoke('set_update_settings', { repo, token, clearToken })
+export function setUpdateSettings({ token = null, clearToken = false } = {}) {
+  return tauriInvoke('set_update_settings', { repo: null, token, clearToken })
 }
 
 export function installUpdate() {

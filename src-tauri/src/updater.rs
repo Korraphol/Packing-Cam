@@ -1,10 +1,10 @@
 use crate::config::{rename_with_retry, update_token_path, validate_github_repo};
 use crate::integrity::{protect, unprotect};
 use crate::media_server::constant_time_eq;
-use crate::recorder::compute_file_sha256;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -15,11 +15,138 @@ const ALLOWED_UPDATE_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+const MAX_RELEASES_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_UPDATE_TOKEN_BYTES: u64 = 8192;
 const MAX_RAW_TOKEN_LEN: usize = 512;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
+
+pub const IN_APP_UPDATE_DISABLED_ERR: &str =
+    "ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกใบรับรองผู้เผยแพร่ — กรุณาดาวน์โหลดจากหน้า GitHub Release โดยตรง";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedThumbprint {
+    /// 40 lowercase hex characters (SHA-1 certificate thumbprint).
+    Sha1(String),
+    /// 64 lowercase hex characters (SHA-256 certificate thumbprint).
+    Sha256(String),
+}
+
+/// Normalizes and validates a certificate thumbprint string.
+/// Strips ASCII whitespace and colons, lowercases hex digits, and accepts only
+/// 40-char (SHA-1) or 64-char (SHA-256) hex thumbprints.
+pub fn parse_pinned_thumbprint(raw: &str) -> Option<PinnedThumbprint> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match cleaned.len() {
+        40 => Some(PinnedThumbprint::Sha1(cleaned)),
+        64 => Some(PinnedThumbprint::Sha256(cleaned)),
+        _ => None,
+    }
+}
+
+/// Returns the compile-time pinned signer certificate thumbprint if configured
+/// via `PACKING_CAM_SIGNER_THUMBPRINT` and valid.
+pub fn pinned_signer_thumbprint() -> Option<PinnedThumbprint> {
+    option_env!("PACKING_CAM_SIGNER_THUMBPRINT").and_then(parse_pinned_thumbprint)
+}
+
+/// In-app update installation is enabled ONLY when a valid signer certificate
+/// thumbprint was compiled into this binary.
+pub fn in_app_update_enabled() -> bool {
+    pinned_signer_thumbprint().is_some()
+}
+
+pub fn require_pinned_signer_thumbprint() -> Result<PinnedThumbprint, String> {
+    pinned_signer_thumbprint().ok_or_else(|| IN_APP_UPDATE_DISABLED_ERR.to_string())
+}
+
+/// Pure verification helper comparing an extracted signer certificate thumbprint
+/// against the pinned thumbprint in constant time.
+pub fn verify_thumbprint_match(
+    pinned: Option<&PinnedThumbprint>,
+    actual_sha1: Option<&str>,
+    actual_sha256: Option<&str>,
+) -> Result<(), String> {
+    let Some(expected) = pinned else {
+        return Err(IN_APP_UPDATE_DISABLED_ERR.to_string());
+    };
+    match expected {
+        PinnedThumbprint::Sha1(expected_hex) => {
+            let Some(PinnedThumbprint::Sha1(actual_hex)) =
+                actual_sha1.and_then(parse_pinned_thumbprint)
+            else {
+                return Err(
+                    "ไม่สามารถอ่านค่า thumbprint (SHA-1) ของใบรับรองผู้เผยแพร่ได้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                        .to_string(),
+                );
+            };
+            if constant_time_eq(&actual_hex, expected_hex) {
+                Ok(())
+            } else {
+                Err(
+                    "ใบรับรองผู้เผยแพร่ของตัวติดตั้งไม่ตรงกับที่กำหนดไว้ (SHA-1) — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                        .to_string(),
+                )
+            }
+        }
+        PinnedThumbprint::Sha256(expected_hex) => {
+            let Some(PinnedThumbprint::Sha256(actual_hex)) =
+                actual_sha256.and_then(parse_pinned_thumbprint)
+            else {
+                return Err(
+                    "ไม่สามารถอ่านค่า thumbprint (SHA-256) ของใบรับรองผู้เผยแพร่ได้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                        .to_string(),
+                );
+            };
+            if constant_time_eq(&actual_hex, expected_hex) {
+                Ok(())
+            } else {
+                Err(
+                    "ใบรับรองผู้เผยแพร่ของตัวติดตั้งไม่ตรงกับที่กำหนดไว้ (SHA-256) — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Ensures an installer kind (`nsis` or `msi`) matches the currently installed
+/// distribution type so NSIS and MSI installations are never mixed (R37).
+pub fn ensure_matching_installer_kind(
+    uninstall_method: &str,
+    installer_kind: &str,
+) -> Result<(), String> {
+    match (uninstall_method, installer_kind) {
+        ("nsis", k) if k != "nsis" => Err(
+            "ไม่อนุญาตให้ติดตั้งตัวติดตั้งแบบ MSI ทับโปรแกรมที่ติดตั้งแบบ NSIS — เพื่อป้องกันการติดตั้งซ้ำซ้อน"
+                .to_string(),
+        ),
+        ("msi", k) if k != "msi" => Err(
+            "ไม่อนุญาตให้ติดตั้งตัวติดตั้งแบบ NSIS ทับโปรแกรมที่ติดตั้งแบบ MSI — เพื่อป้องกันการติดตั้งซ้ำซ้อน"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
+}
 
 pub fn releases_api_url(repo: &str) -> Result<String, String> {
     let normalized = validate_github_repo(repo)?;
@@ -165,6 +292,8 @@ pub struct UpdateCheckResult {
     pub installer_name: String,
     pub installer_size: u64,
     pub installer_kind: String,
+    pub in_app_update_enabled: bool,
+    pub update_repo_read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -289,12 +418,20 @@ pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
     None
 }
 
-pub fn select_best_release(
+struct CandidateRelease<'a> {
+    version: (u64, u64, u64),
+    release: &'a GithubRelease,
+    checksum_asset: &'a GithubAsset,
+    nsis_asset: Option<&'a GithubAsset>,
+    msi_asset: Option<&'a GithubAsset>,
+}
+
+pub fn select_best_release_for_method(
     releases: &[GithubRelease],
     current_version: &str,
-    prefer_msi: bool,
-) -> Option<VerifiedRelease> {
-    let mut best: Option<((u64, u64, u64), VerifiedRelease)> = None;
+    uninstall_method: &str,
+) -> Result<VerifiedRelease, String> {
+    let mut best: Option<CandidateRelease<'_>> = None;
 
     for rel in releases {
         if rel.draft || rel.prerelease {
@@ -335,60 +472,111 @@ pub fn select_best_release(
                 && is_allowed_update_url(&a.browser_download_url)
         });
 
-        let (installer_asset, installer_kind) = if prefer_msi {
-            match (msi_asset, nsis_asset) {
-                (Some(m), _) => (m, "msi"),
-                (None, Some(n)) => (n, "nsis"),
-                (None, None) => continue,
-            }
-        } else {
-            match (nsis_asset, msi_asset) {
-                (Some(n), _) => (n, "nsis"),
-                (None, Some(m)) => (m, "msi"),
-                (None, None) => continue,
-            }
-        };
+        if nsis_asset.is_none() && msi_asset.is_none() {
+            continue;
+        }
 
-        let installer_api_url = if is_allowed_update_url(&installer_asset.url) {
-            installer_asset.url.clone()
-        } else {
-            String::new()
-        };
-        let checksums_api_url = if is_allowed_update_url(&checksum_asset.url) {
-            checksum_asset.url.clone()
-        } else {
-            String::new()
-        };
-
-        let latest_version = format!("{}.{}.{}", ver.0, ver.1, ver.2);
-        let candidate = VerifiedRelease {
-            info: UpdateCheckResult {
-                current_version: current_version.trim_start_matches('v').to_string(),
-                latest_version: latest_version.clone(),
-                update_available: is_newer_version(current_version, &latest_version),
-                release_url: rel.html_url.clone(),
-                release_notes: rel.body.clone().unwrap_or_default(),
-                published_at: rel.published_at.clone().unwrap_or_default(),
-                installer_name: installer_asset.name.clone(),
-                installer_size: installer_asset.size,
-                installer_kind: installer_kind.to_string(),
-            },
-            installer_url: installer_asset.browser_download_url.clone(),
-            installer_api_url,
-            checksums_url: checksum_asset.browser_download_url.clone(),
-            checksums_api_url,
-        };
-
-        if best.as_ref().map(|(b_ver, _)| ver > *b_ver).unwrap_or(true) {
-            best = Some((ver, candidate));
+        if best.as_ref().map(|b| ver > b.version).unwrap_or(true) {
+            best = Some(CandidateRelease {
+                version: ver,
+                release: rel,
+                checksum_asset,
+                nsis_asset,
+                msi_asset,
+            });
         }
     }
 
-    best.map(|(_, rel)| rel)
+    let Some(CandidateRelease {
+        version: ver,
+        release: rel,
+        checksum_asset,
+        nsis_asset,
+        msi_asset,
+    }) = best
+    else {
+        return Err(
+            "ไม่พบเวอร์ชันที่มีตัวติดตั้งและ SHA256SUMS.txt ที่รองรับบน GitHub Releases".to_string(),
+        );
+    };
+
+    let latest_version = format!("{}.{}.{}", ver.0, ver.1, ver.2);
+    let (installer_asset, installer_kind) = match uninstall_method {
+        "msi" => match msi_asset {
+            Some(m) => (m, "msi"),
+            None => {
+                return Err(format!(
+                    "เวอร์ชัน v{latest_version} ไม่มีตัวติดตั้งแบบ MSI ที่ตรงกับการติดตั้งปัจจุบัน — ไม่อนุญาตให้สลับไปใช้ตัวติดตั้ง NSIS เพื่อป้องกันการติดตั้งซ้ำซ้อน"
+                ));
+            }
+        },
+        "nsis" => match nsis_asset {
+            Some(n) => (n, "nsis"),
+            None => {
+                return Err(format!(
+                    "เวอร์ชัน v{latest_version} ไม่มีตัวติดตั้งแบบ NSIS (.exe) ที่ตรงกับการติดตั้งปัจจุบัน — ไม่อนุญาตให้สลับไปใช้ตัวติดตั้ง MSI เพื่อป้องกันการติดตั้งซ้ำซ้อน"
+                ));
+            }
+        },
+        _ => match (nsis_asset, msi_asset) {
+            (Some(n), _) => (n, "nsis"),
+            (None, Some(m)) => (m, "msi"),
+            (None, None) => {
+                return Err(
+                    "ไม่พบเวอร์ชันที่มีตัวติดตั้งและ SHA256SUMS.txt ที่รองรับบน GitHub Releases"
+                        .to_string(),
+                );
+            }
+        },
+    };
+
+    let installer_api_url = if is_allowed_update_url(&installer_asset.url) {
+        installer_asset.url.clone()
+    } else {
+        String::new()
+    };
+    let checksums_api_url = if is_allowed_update_url(&checksum_asset.url) {
+        checksum_asset.url.clone()
+    } else {
+        String::new()
+    };
+
+    Ok(VerifiedRelease {
+        info: UpdateCheckResult {
+            current_version: current_version.trim_start_matches('v').to_string(),
+            latest_version: latest_version.clone(),
+            update_available: is_newer_version(current_version, &latest_version),
+            release_url: rel.html_url.clone(),
+            release_notes: rel.body.clone().unwrap_or_default(),
+            published_at: rel.published_at.clone().unwrap_or_default(),
+            installer_name: installer_asset.name.clone(),
+            installer_size: installer_asset.size,
+            installer_kind: installer_kind.to_string(),
+            in_app_update_enabled: in_app_update_enabled(),
+            update_repo_read_only: true,
+        },
+        installer_url: installer_asset.browser_download_url.clone(),
+        installer_api_url,
+        checksums_url: checksum_asset.browser_download_url.clone(),
+        checksums_api_url,
+    })
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    let redirect = reqwest::redirect::Policy::custom(|attempt| {
+pub fn select_best_release(
+    releases: &[GithubRelease],
+    current_version: &str,
+    prefer_msi: bool,
+) -> Option<VerifiedRelease> {
+    let method = if prefer_msi { "msi" } else { "nsis" };
+    select_best_release_for_method(releases, current_version, method).ok()
+}
+
+fn format_reqwest_error(err: reqwest::Error) -> String {
+    err.without_url().to_string()
+}
+
+fn build_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             attempt.error("มีการ redirect มากเกินไป")
         } else if is_allowed_update_url(attempt.url().as_str()) {
@@ -396,27 +584,78 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         } else {
             attempt.error("ไม่อนุญาตให้ redirect ไปยังโดเมนภายนอก")
         }
-    });
+    })
+}
 
+fn build_api_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .https_only(true)
         .user_agent(format!("PackingCam/{}", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
-        .timeout(timeout)
-        .redirect(redirect)
+        .read_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(30))
+        .redirect(build_redirect_policy())
         .build()
-        .map_err(|e| format!("ไม่สามารถสร้างตัวเชื่อมต่อเครือข่ายสำหรับอัปเดต: {e}"))
+        .map_err(|e| {
+            format!(
+                "ไม่สามารถสร้างตัวเชื่อมต่อเครือข่ายสำหรับอัปเดต: {}",
+                format_reqwest_error(e)
+            )
+        })
+}
+
+fn build_download_http_client() -> Result<reqwest::Client, String> {
+    // R19: Use connect_timeout + per-read read_timeout (NO total request timeout)
+    // so slow warehouse Wi-Fi links do not abort large installer transfers mid-stream.
+    reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(format!("PackingCam/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(build_redirect_policy())
+        .build()
+        .map_err(|e| {
+            format!(
+                "ไม่สามารถสร้างตัวเชื่อมต่อเครือข่ายสำหรับดาวน์โหลดอัปเดต: {}",
+                format_reqwest_error(e)
+            )
+        })
+}
+
+async fn read_response_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    too_large_msg: &str,
+    read_err_prefix: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(too_large_msg.to_string());
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{read_err_prefix}: {}", format_reqwest_error(e)))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(too_large_msg.to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 pub async fn check_latest_release(
     repo: &str,
     token: Option<&str>,
     current_version: &str,
-    prefer_msi: bool,
+    uninstall_method: &str,
 ) -> Result<VerifiedRelease, String> {
     let api_url = releases_api_url(repo)?;
     let auth_token = token.map(str::trim).filter(|s| !s.is_empty());
-    let client = build_http_client(Duration::from_secs(20))?;
+    let client = build_api_http_client()?;
 
     let mut req = client
         .get(&api_url)
@@ -426,10 +665,12 @@ pub async fn check_latest_release(
         req = req.bearer_auth(tok);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("ไม่สามารถเชื่อมต่อ GitHub Releases เพื่อตรวจอัปเดต: {e}"))?;
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "ไม่สามารถเชื่อมต่อ GitHub Releases เพื่อตรวจอัปเดต: {}",
+            format_reqwest_error(e)
+        )
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -437,11 +678,11 @@ pub async fn check_latest_release(
             404 => {
                 if auth_token.is_none() {
                     format!(
-                        "ไม่พบ GitHub Releases สำหรับ {repo} (HTTP 404) — หาก repository เป็นแบบ Private กรุณาตั้งค่า GitHub Token (สิทธิ์อ่าน Releases) หรือระบุ public releases repository ในหน้าตั้งค่าอัปเดต"
+                        "ไม่พบ GitHub Releases สำหรับ {repo} (HTTP 404) — หาก repository เป็นแบบ Private กรุณาตั้งค่า GitHub Token (สิทธิ์อ่าน Releases) ในหน้าตั้งค่าอัปเดต"
                     )
                 } else {
                     format!(
-                        "ไม่พบ GitHub Releases สำหรับ {repo} (HTTP 404) — ตรวจสอบชื่อ repository และสิทธิ์ Contents: Read ของ Token"
+                        "ไม่พบ GitHub Releases สำหรับ {repo} (HTTP 404) — ตรวจสอบชื่อ repository ใน config.json และสิทธิ์ Contents: Read ของ Token"
                     )
                 }
             }
@@ -452,14 +693,18 @@ pub async fn check_latest_release(
         });
     }
 
-    let releases: Vec<GithubRelease> = resp
-        .json()
-        .await
-        .map_err(|e| format!("อ่านข้อมูลเวอร์ชันจาก GitHub ไม่สำเร็จ: {e}"))?;
+    let body = read_response_capped(
+        resp,
+        MAX_RELEASES_JSON_BYTES,
+        "ข้อมูลรายการเวอร์ชันจาก GitHub มีขนาดใหญ่เกินกำหนด",
+        "อ่านข้อมูลเวอร์ชันจาก GitHub ไม่สำเร็จ",
+    )
+    .await?;
 
-    select_best_release(&releases, current_version, prefer_msi).ok_or_else(|| {
-        "ไม่พบเวอร์ชันที่มีตัวติดตั้งและ SHA256SUMS.txt ที่รองรับบน GitHub Releases".to_string()
-    })
+    let releases: Vec<GithubRelease> = serde_json::from_slice(&body)
+        .map_err(|e| format!("แปลงข้อมูลเวอร์ชันจาก GitHub ไม่สำเร็จ: {e}"))?;
+
+    select_best_release_for_method(&releases, current_version, uninstall_method)
 }
 
 fn cleanup_old_updates(dest_dir: &Path) {
@@ -509,15 +754,321 @@ fn build_asset_request(
     Ok(client.get(browser_url))
 }
 
+pub struct VerifiedInstaller {
+    pub path: PathBuf,
+    pub sha256: String,
+    /// Held open with `FILE_SHARE_READ` only (no write/delete sharing) on Windows
+    /// from before SHA-256 + Authenticode verification until after installer launch (R18).
+    _read_lock: fs::File,
+}
+
+fn compute_sha256_from_file(file: &mut fs::File) -> Result<String, String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("ไม่สามารถรีเซ็ตตำแหน่งอ่านไฟล์ตัวติดตั้ง: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("อ่านไฟล์ตัวติดตั้งเพื่อตรวจ SHA-256 ไม่สำเร็จ: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(bytes_to_lower_hex(&hasher.finalize()))
+}
+
+#[cfg(target_os = "windows")]
+fn open_read_locked(path: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_SHARE_READ = 0x1 only (deny FILE_SHARE_WRITE and FILE_SHARE_DELETE) so no
+    // medium-integrity process can swap, modify, or delete the installer between
+    // verification and elevated launch (R18).
+    const FILE_SHARE_READ_ONLY: u32 = 1;
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_ONLY)
+        .open(path)
+        .map_err(|e| format!("ไม่สามารถเปิดล็อกไฟล์ตัวติดตั้งเพื่อตรวจสอบ: {e}"))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_read_locked(path: &Path) -> Result<fs::File, String> {
+    OpenOptions::new()
+        .read(true)
+        .open(path)
+        .map_err(|e| format!("ไม่สามารถเปิดไฟล์ตัวติดตั้งเพื่อตรวจสอบ: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+mod win_authenticode {
+    use super::{bytes_to_lower_hex, verify_thumbprint_match, PinnedThumbprint};
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Security::Cryptography::{
+        CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+        CertGetCertificateContextProperty, CryptMsgClose, CryptMsgGetParam, CryptQueryObject,
+        CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CERT_SHA1_HASH_PROP_ID,
+        CERT_SHA256_HASH_PROP_ID, CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, HCERTSTORE,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    };
+    use windows::Win32::Security::WinTrust::{
+        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_FILE_INFO, WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE,
+        WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE, WTD_STATEACTION_CLOSE,
+        WTD_STATEACTION_VERIFY, WTD_UICONTEXT_EXECUTE, WTD_UI_NONE,
+    };
+
+    const MAX_SIGNER_INFO_BYTES: u32 = 1024 * 1024;
+
+    struct CertStoreGuard(HCERTSTORE);
+    impl Drop for CertStoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0 .0.is_null() {
+                unsafe {
+                    let _ = CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    struct CryptMsgGuard(*mut c_void);
+    impl Drop for CryptMsgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CryptMsgClose(Some(self.0 as *const c_void));
+                }
+            }
+        }
+    }
+
+    struct CertContextGuard(*const CERT_CONTEXT);
+    impl Drop for CertContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CertFreeCertificateContext(Some(self.0));
+                }
+            }
+        }
+    }
+
+    fn to_wide_path(path: &Path) -> Vec<u16> {
+        let display = path.to_string_lossy();
+        let clean = display.strip_prefix("\\\\?\\").unwrap_or(&display);
+        std::ffi::OsStr::new(clean)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn query_cert_hash_hex(cert: *const CERT_CONTEXT, prop_id: u32) -> Result<String, String> {
+        let mut len: u32 = 0;
+        unsafe {
+            CertGetCertificateContextProperty(cert, prop_id, None, &mut len).map_err(|e| {
+                format!("ไม่สามารถอ่านขนาด hash ของใบรับรองผู้เผยแพร่ได้: {e}")
+            })?;
+        }
+        if len == 0 || len > 128 {
+            return Err("ขนาด hash ของใบรับรองผู้เผยแพร่ไม่ถูกต้อง".to_string());
+        }
+        let mut buf = vec![0u8; len as usize];
+        unsafe {
+            CertGetCertificateContextProperty(
+                cert,
+                prop_id,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                &mut len,
+            )
+            .map_err(|e| format!("ไม่สามารถอ่าน hash ของใบรับรองผู้เผยแพร่ได้: {e}"))?;
+        }
+        buf.truncate(len as usize);
+        Ok(bytes_to_lower_hex(&buf))
+    }
+
+    fn extract_leaf_signer_thumbprints(
+        wide_path: &[u16],
+        pinned: &PinnedThumbprint,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let mut hstore = HCERTSTORE::default();
+        let mut hmsg: *mut c_void = std::ptr::null_mut();
+
+        unsafe {
+            CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                wide_path.as_ptr() as *const c_void,
+                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                None,
+                None,
+                None,
+                Some(&mut hstore),
+                Some(&mut hmsg),
+                None,
+            )
+            .map_err(|e| {
+                format!(
+                    "ไม่พบลายเซ็นดิจิทัล (Authenticode) ในไฟล์ตัวติดตั้ง ({e}) — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                )
+            })?;
+        }
+
+        let _store_guard = CertStoreGuard(hstore);
+        let _msg_guard = CryptMsgGuard(hmsg);
+
+        if hstore.is_invalid() || hstore.0.is_null() || hmsg.is_null() {
+            return Err(
+                "ไม่สามารถอ่านข้อมูลใบรับรองผู้เผยแพร่จากตัวติดตั้งได้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                    .to_string(),
+            );
+        }
+
+        let mut signer_info_size: u32 = 0;
+        unsafe {
+            CryptMsgGetParam(
+                hmsg as *const c_void,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                None,
+                &mut signer_info_size,
+            )
+            .map_err(|e| format!("ไม่สามารถอ่านขนาดข้อมูลผู้ลงนามได้: {e}"))?;
+        }
+        if signer_info_size < std::mem::size_of::<CMSG_SIGNER_INFO>() as u32
+            || signer_info_size > MAX_SIGNER_INFO_BYTES
+        {
+            return Err("ขนาดข้อมูลผู้ลงนามในตัวติดตั้งไม่ถูกต้อง".to_string());
+        }
+
+        // Align allocation to 8 bytes so casting to CMSG_SIGNER_INFO is properly aligned.
+        let mut aligned_buf = vec![0u64; (signer_info_size as usize).div_ceil(8)];
+        let mut actual_size = signer_info_size;
+        unsafe {
+            CryptMsgGetParam(
+                hmsg as *const c_void,
+                CMSG_SIGNER_INFO_PARAM,
+                0,
+                Some(aligned_buf.as_mut_ptr() as *mut c_void),
+                &mut actual_size,
+            )
+            .map_err(|e| format!("ไม่สามารถอ่านข้อมูลผู้ลงนามจากตัวติดตั้งได้: {e}"))?;
+        }
+
+        let signer_info = unsafe { &*(aligned_buf.as_ptr() as *const CMSG_SIGNER_INFO) };
+        let cert_search = CERT_INFO {
+            Issuer: signer_info.Issuer,
+            SerialNumber: signer_info.SerialNumber,
+            ..Default::default()
+        };
+
+        let cert_ctx = unsafe {
+            CertFindCertificateInStore(
+                hstore,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                CERT_FIND_SUBJECT_CERT,
+                Some(&cert_search as *const CERT_INFO as *const c_void),
+                None,
+            )
+        };
+        if cert_ctx.is_null() {
+            return Err(
+                "ไม่พบใบรับรองผู้ลงนามหลักในตัวติดตั้ง — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                    .to_string(),
+            );
+        }
+        let _cert_guard = CertContextGuard(cert_ctx);
+
+        match pinned {
+            PinnedThumbprint::Sha1(_) => {
+                let sha1 = query_cert_hash_hex(cert_ctx, CERT_SHA1_HASH_PROP_ID)?;
+                Ok((Some(sha1), None))
+            }
+            PinnedThumbprint::Sha256(_) => {
+                let sha256 = query_cert_hash_hex(cert_ctx, CERT_SHA256_HASH_PROP_ID)?;
+                Ok((None, Some(sha256)))
+            }
+        }
+    }
+
+    pub fn verify_windows_authenticode(
+        path: &Path,
+        pinned: &PinnedThumbprint,
+    ) -> Result<(), String> {
+        let wide_path = to_wide_path(path);
+        let mut file_info = WINTRUST_FILE_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: PCWSTR(wide_path.as_ptr()),
+            hFile: HANDLE::default(),
+            pgKnownSubject: std::ptr::null_mut(),
+        };
+        let mut trust_data = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            pPolicyCallbackData: std::ptr::null_mut(),
+            pSIPClientData: std::ptr::null_mut(),
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_NONE,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 {
+                pFile: &mut file_info,
+            },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            hWVTStateData: HANDLE::default(),
+            pwszURLReference: PWSTR::null(),
+            dwProvFlags: WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL,
+            dwUIContext: WTD_UICONTEXT_EXECUTE,
+            pSignatureSettings: std::ptr::null_mut(),
+        };
+
+        let mut action_guid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let hwnd = HWND((-1isize) as *mut c_void); // INVALID_HANDLE_VALUE for WTD_UI_NONE
+        let status = unsafe {
+            WinVerifyTrust(
+                hwnd,
+                &mut action_guid,
+                (&mut trust_data) as *mut WINTRUST_DATA as *mut c_void,
+            )
+        };
+
+        // Always close the WinVerifyTrust state handle to avoid leaking kernel/memory state.
+        trust_data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let _ = unsafe {
+            WinVerifyTrust(
+                hwnd,
+                &mut action_guid,
+                (&mut trust_data) as *mut WINTRUST_DATA as *mut c_void,
+            )
+        };
+
+        if status != 0 {
+            return Err(format!(
+                "ลายเซ็นดิจิทัล (Authenticode) ของตัวติดตั้งไม่ผ่านการตรวจสอบ (0x{:08x}) — ยกเลิกการติดตั้งเพื่อความปลอดภัย",
+                status as u32
+            ));
+        }
+
+        let (sha1, sha256) = extract_leaf_signer_thumbprints(&wide_path, pinned)?;
+        verify_thumbprint_match(Some(pinned), sha1.as_deref(), sha256.as_deref())
+    }
+}
+
 pub async fn download_verified_installer<F>(
     release: &VerifiedRelease,
     token: Option<&str>,
     dest_dir: &Path,
     mut on_progress: F,
-) -> Result<(PathBuf, String), String>
+) -> Result<VerifiedInstaller, String>
 where
     F: FnMut(UpdateProgressEvent),
 {
+    let pinned = require_pinned_signer_thumbprint()?;
     let auth_token = token.map(str::trim).filter(|s| !s.is_empty());
     if !is_safe_installer_name(&release.info.installer_name) {
         return Err("ชื่อไฟล์ตัวติดตั้งไม่ปลอดภัย".to_string());
@@ -530,7 +1081,7 @@ where
         percent: None,
     });
 
-    let client = build_http_client(Duration::from_secs(300))?;
+    let client = build_download_http_client()?;
     let sums_resp = build_asset_request(
         &client,
         &release.checksums_url,
@@ -539,20 +1090,20 @@ where
     )?
     .send()
     .await
-    .map_err(|e| format!("ดาวน์โหลด SHA256SUMS.txt ไม่สำเร็จ: {e}"))?;
+    .map_err(|e| format!("ดาวน์โหลด SHA256SUMS.txt ไม่สำเร็จ: {}", format_reqwest_error(e)))?;
     if !sums_resp.status().is_success() {
         return Err(format!(
             "ดาวน์โหลด SHA256SUMS.txt ไม่สำเร็จ (HTTP {})",
             sums_resp.status()
         ));
     }
-    let sums_bytes = sums_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("อ่าน SHA256SUMS.txt ไม่สำเร็จ: {e}"))?;
-    if sums_bytes.len() > MAX_CHECKSUMS_BYTES {
-        return Err("ไฟล์ SHA256SUMS.txt มีขนาดใหญ่เกินกำหนด".to_string());
-    }
+    let sums_bytes = read_response_capped(
+        sums_resp,
+        MAX_CHECKSUMS_BYTES,
+        "ไฟล์ SHA256SUMS.txt มีขนาดใหญ่เกินกำหนด",
+        "อ่าน SHA256SUMS.txt ไม่สำเร็จ",
+    )
+    .await?;
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected_sha = parse_sha256sums(&sums_text, &release.info.installer_name).ok_or_else(|| {
         format!(
@@ -587,7 +1138,7 @@ where
     )?
     .send()
     .await
-    .map_err(|e| format!("ดาวน์โหลดตัวติดตั้งไม่สำเร็จ: {e}"))?;
+    .map_err(|e| format!("ดาวน์โหลดตัวติดตั้งไม่สำเร็จ: {}", format_reqwest_error(e)))?;
     if !resp.status().is_success() {
         return Err(format!(
             "ดาวน์โหลดตัวติดตั้งไม่สำเร็จ (HTTP {})",
@@ -617,7 +1168,7 @@ where
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("ดาวน์โหลดตัวติดตั้งขาดช่วง: {e}"))?
+        .map_err(|e| format!("ดาวน์โหลดตัวติดตั้งขาดช่วง: {}", format_reqwest_error(e)))?
     {
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_INSTALLER_BYTES {
@@ -656,36 +1207,86 @@ where
         percent: Some(100),
     });
 
-    let verify_path = tmp_path.clone();
-    let actual_sha = tokio::task::spawn_blocking(move || compute_file_sha256(&verify_path))
-        .await
-        .map_err(|e| format!("ตรวจสอบค่า SHA-256 ของตัวติดตั้งไม่สำเร็จ: {e}"))??
-        .to_ascii_lowercase();
-    if !constant_time_eq(&actual_sha, &expected_sha) {
-        return Err(
-            "ค่า SHA-256 ของตัวติดตั้งไม่ตรงกับ SHA256SUMS.txt — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
-                .to_string(),
-        );
-    }
-
     let final_path = dest_dir.join(&release.info.installer_name);
     let rename_src = tmp_path.clone();
     let rename_dst = final_path.clone();
-    tokio::task::spawn_blocking(move || rename_with_retry(&rename_src, &rename_dst))
-        .await
-        .map_err(|e| format!("จัดเตรียมไฟล์ตัวติดตั้งไม่สำเร็จ: {e}"))?
-        .map_err(|e| format!("จัดเตรียมไฟล์ตัวติดตั้งไม่สำเร็จ: {e}"))?;
-    guard.0 = None;
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        if let Ok(meta) = fs::symlink_metadata(&rename_dst) {
+            if meta.file_type().is_symlink() {
+                return Err("ปลายทางไฟล์ตัวติดตั้งเป็น symlink จึงไม่อนุญาต".to_string());
+            }
+            let _ = fs::remove_file(&rename_dst);
+        }
+        rename_with_retry(&rename_src, &rename_dst)
+            .map_err(|e| format!("จัดเตรียมไฟล์ตัวติดตั้งไม่สำเร็จ: {e}"))
+    })
+    .await
+    .map_err(|e| format!("จัดเตรียมไฟล์ตัวติดตั้งไม่สำเร็จ: {e}"))??;
+    // Now TempUpdateGuard owns final_path so any verification failure deletes it.
+    guard.0 = Some(final_path.clone());
 
-    Ok((final_path, actual_sha))
+    let verify_path = final_path.clone();
+    let expected_sha_clone = expected_sha.clone();
+    let pinned_clone = pinned.clone();
+    let verified = tokio::task::spawn_blocking(move || -> Result<VerifiedInstaller, String> {
+        let mut lock_file = open_read_locked(&verify_path)?;
+        let meta = fs::symlink_metadata(&verify_path)
+            .map_err(|e| format!("ไม่สามารถตรวจสอบไฟล์ตัวติดตั้ง: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            drop(lock_file);
+            return Err("ไฟล์ตัวติดตั้งไม่ถูกต้องหรือเป็น symlink".to_string());
+        }
+
+        let actual_sha = compute_sha256_from_file(&mut lock_file)?;
+        if !constant_time_eq(&actual_sha, &expected_sha_clone) {
+            drop(lock_file);
+            return Err(
+                "ค่า SHA-256 ของตัวติดตั้งไม่ตรงกับ SHA256SUMS.txt — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                    .to_string(),
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Err(err) =
+                win_authenticode::verify_windows_authenticode(&verify_path, &pinned_clone)
+            {
+                // Release the read-lock handle before TempUpdateGuard deletes the file.
+                drop(lock_file);
+                return Err(err);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = &pinned_clone;
+        }
+
+        Ok(VerifiedInstaller {
+            path: verify_path,
+            sha256: actual_sha,
+            _read_lock: lock_file,
+        })
+    })
+    .await
+    .map_err(|e| format!("ตรวจสอบความถูกต้องของตัวติดตั้งไม่สำเร็จ: {e}"))??;
+
+    guard.0 = None;
+    Ok(verified)
 }
 
 #[cfg(target_os = "windows")]
-pub fn spawn_update_installer(path: &Path, installer_kind: &str) -> Result<(), String> {
+pub fn spawn_update_installer(
+    installer: &VerifiedInstaller,
+    installer_kind: &str,
+) -> Result<(), String> {
     use crate::uninstall::win_shell::{
         is_dir_writable, launch_with_elevation_fallback, msiexec_executable,
     };
 
+    // Defense-in-depth: refuse to launch if this binary has no pinned signer thumbprint.
+    let _pinned = require_pinned_signer_thumbprint()?;
+
+    let path = &installer.path;
     let meta = fs::symlink_metadata(path)
         .map_err(|e| format!("ไม่พบไฟล์ตัวติดตั้งที่ดาวน์โหลดไว้: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -699,7 +1300,7 @@ pub fn spawn_update_installer(path: &Path, installer_kind: &str) -> Result<(), S
     let (exe_str, params_str, prefer_runas) = if installer_kind == "msi" {
         (
             msiexec_executable(),
-            format!("/i \"{clean_path}\" /passive"),
+            format!("/i \"{clean_path}\" /passive /norestart"),
             false,
         )
     } else {
@@ -715,6 +1316,8 @@ pub fn spawn_update_installer(path: &Path, installer_kind: &str) -> Result<(), S
         )
     };
 
+    // installer._read_lock remains held open across launch_with_elevation_fallback so the
+    // verified binary cannot be swapped on disk before Windows launches it (R18).
     launch_with_elevation_fallback(
         prefer_runas,
         &exe_str,
@@ -725,7 +1328,11 @@ pub fn spawn_update_installer(path: &Path, installer_kind: &str) -> Result<(), S
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn spawn_update_installer(_path: &Path, _installer_kind: &str) -> Result<(), String> {
+pub fn spawn_update_installer(
+    _installer: &VerifiedInstaller,
+    _installer_kind: &str,
+) -> Result<(), String> {
+    let _pinned = require_pinned_signer_thumbprint()?;
     Err("การติดตั้งอัปเดตอัตโนมัติรองรับบน Windows 64-bit เท่านั้น (ดาวน์โหลดและตรวจ SHA-256 เรียบร้อยแล้ว)".to_string())
 }
 
@@ -915,5 +1522,147 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_pinned_thumbprint_normalizes_sha1_and_sha256_and_rejects_invalid() {
+        let sha1_raw = " AB:CD:EF:01 23:45:67:89 AB:CD:EF:01 23:45:67:89 AB:CD:EF:01 ";
+        assert_eq!(
+            parse_pinned_thumbprint(sha1_raw),
+            Some(PinnedThumbprint::Sha1(
+                "abcdef0123456789abcdef0123456789abcdef01".to_string()
+            ))
+        );
+
+        let sha256_raw = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF";
+        assert_eq!(
+            parse_pinned_thumbprint(sha256_raw),
+            Some(PinnedThumbprint::Sha256(sha256_raw.to_ascii_lowercase()))
+        );
+
+        assert_eq!(parse_pinned_thumbprint(""), None);
+        assert_eq!(parse_pinned_thumbprint("   "), None);
+        assert_eq!(parse_pinned_thumbprint("abcdef"), None);
+        assert_eq!(parse_pinned_thumbprint(&"a".repeat(39)), None);
+        assert_eq!(parse_pinned_thumbprint(&"a".repeat(41)), None);
+        assert_eq!(parse_pinned_thumbprint(&"a".repeat(63)), None);
+        assert_eq!(parse_pinned_thumbprint(&"a".repeat(65)), None);
+        assert_eq!(parse_pinned_thumbprint(&"g".repeat(40)), None);
+        assert_eq!(parse_pinned_thumbprint(&"z".repeat(64)), None);
+    }
+
+    #[test]
+    fn verify_thumbprint_match_rejects_unpinned_and_mismatch_and_accepts_exact() {
+        let sha1 = "a1b2c3d4e5f60123456789abcdef0123456789ab";
+        let other_sha1 = "0000000000000000000000000000000000000000";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let other_sha256 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // Unpinned refuses even if valid hashes are provided.
+        let unpinned_err = verify_thumbprint_match(None, Some(sha1), Some(sha256)).unwrap_err();
+        assert_eq!(unpinned_err, IN_APP_UPDATE_DISABLED_ERR);
+
+        // SHA-1 pin: accepts case/colon variations, rejects mismatch or missing.
+        let pin1 = parse_pinned_thumbprint(sha1).unwrap();
+        assert!(verify_thumbprint_match(Some(&pin1), Some(&sha1.to_ascii_uppercase()), None).is_ok());
+        assert!(verify_thumbprint_match(Some(&pin1), Some(other_sha1), None).is_err());
+        assert!(verify_thumbprint_match(Some(&pin1), None, Some(sha256)).is_err());
+
+        // SHA-256 pin: accepts exact match, rejects mismatch or missing.
+        let pin256 = parse_pinned_thumbprint(sha256).unwrap();
+        assert!(verify_thumbprint_match(Some(&pin256), None, Some(sha256)).is_ok());
+        assert!(verify_thumbprint_match(Some(&pin256), None, Some(other_sha256)).is_err());
+        assert!(verify_thumbprint_match(Some(&pin256), Some(sha1), None).is_err());
+    }
+
+    #[test]
+    fn select_best_release_for_method_refuses_cross_installer_fallback() {
+        let msi_only = vec![fake_release(
+            "v1.0.15",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.15_x64_en-US.msi", 50_000_000),
+                ("SHA256SUMS.txt", 128),
+            ],
+        )];
+        assert!(select_best_release_for_method(&msi_only, "1.0.14", "msi").is_ok());
+        let err = select_best_release_for_method(&msi_only, "1.0.14", "nsis").unwrap_err();
+        assert!(err.contains("NSIS"));
+
+        let nsis_only = vec![fake_release(
+            "v1.0.15",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.15_x64-setup.exe", 50_000_000),
+                ("SHA256SUMS.txt", 128),
+            ],
+        )];
+        assert!(select_best_release_for_method(&nsis_only, "1.0.14", "nsis").is_ok());
+        let err = select_best_release_for_method(&nsis_only, "1.0.14", "msi").unwrap_err();
+        assert!(err.contains("MSI"));
+
+        assert!(ensure_matching_installer_kind("nsis", "nsis").is_ok());
+        assert!(ensure_matching_installer_kind("msi", "msi").is_ok());
+        assert!(ensure_matching_installer_kind("nsis", "msi").is_err());
+        assert!(ensure_matching_installer_kind("msi", "nsis").is_err());
+        assert!(ensure_matching_installer_kind("windows-settings", "nsis").is_ok());
+    }
+
+    #[test]
+    fn update_check_result_reports_in_app_update_and_repo_read_only_flags() {
+        let releases = vec![fake_release(
+            "v1.0.15",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.15_x64-setup.exe", 50_000_000),
+                ("SHA256SUMS.txt", 128),
+            ],
+        )];
+        let rel = select_best_release_for_method(&releases, "1.0.14", "nsis").unwrap();
+        assert_eq!(rel.info.in_app_update_enabled, in_app_update_enabled());
+        assert!(rel.info.update_repo_read_only);
+    }
+
+    #[test]
+    fn compute_sha256_from_file_hashes_open_handle() {
+        let dir = std::env::temp_dir().join(format!("packing-cam-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sample.bin");
+        fs::write(&file_path, b"abc").unwrap();
+
+        let mut f = open_read_locked(&file_path).unwrap();
+        let digest = compute_sha256_from_file(&mut f).unwrap();
+        // Known SHA-256 of "abc"
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        drop(f);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_verified_installer_refuses_when_unpinned() {
+        if in_app_update_enabled() {
+            return;
+        }
+        let releases = vec![fake_release(
+            "v1.0.15",
+            false,
+            false,
+            vec![
+                ("Packing.Cam_1.0.15_x64-setup.exe", 1024),
+                ("SHA256SUMS.txt", 128),
+            ],
+        )];
+        let rel = select_best_release_for_method(&releases, "1.0.14", "nsis").unwrap();
+        let dir = std::env::temp_dir().join(format!("packing-cam-unpinned-{}", std::process::id()));
+        let res = download_verified_installer(&rel, None, &dir, |_| {}).await;
+        let err = res.err().expect("must fail when unpinned");
+        assert_eq!(err, IN_APP_UPDATE_DISABLED_ERR);
     }
 }

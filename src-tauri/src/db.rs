@@ -1,22 +1,24 @@
-use crate::config::normalize_stored_base_dir;
-use crate::integrity::{MacCheck, RecordSigner};
+use crate::config::{normalize_stored_base_dir, MONTH_NAMES};
+use crate::integrity::{extract_key_id, MacCheck, RecordSigner};
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::compute_file_sha256;
 use chrono::{
-    DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
-    Utc,
+    DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime,
+    TimeZone, Utc,
 };
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
-const SCHEMA_VERSION: i64 = 2;
+const MAX_RECONCILE_SIDECAR_BYTES: u64 = 16 * 1024;
+const SCHEMA_VERSION: i64 = 3;
+const META_SIGNING_CUTOFF_ID: &str = "signing_cutoff_id";
 const MAX_AUDIT_DETAIL_CHARS: usize = 512;
 const RECONCILE_MIN_AGE: Duration = Duration::from_secs(120);
 const RECONCILE_MAX_DEPTH: usize = 3;
@@ -155,18 +157,68 @@ fn parse_date_bound_utc(raw: &str, exclusive_end: bool) -> Option<String> {
     None
 }
 
-fn is_pinned_in_audit_tx(conn: &Connection, video_id: i64) -> Result<bool, String> {
-    let latest: Option<String> = conn
+struct AuditPinRow {
+    id: i64,
+    ts: String,
+    action: String,
+    video_id: Option<i64>,
+    rel_path: String,
+    detail: String,
+    prev_mac: String,
+    entry_mac: String,
+}
+
+fn is_pinned_in_audit_tx(
+    conn: &Connection,
+    signer: &RecordSigner,
+    video_id: i64,
+) -> Result<bool, String> {
+    let latest: Option<AuditPinRow> = conn
         .query_row(
-            "SELECT action FROM audit_log
+            "SELECT id, ts, action, video_id, rel_path, detail, prev_mac, entry_mac
+             FROM audit_log
              WHERE video_id = ?1 AND action IN ('pin', 'unpin')
              ORDER BY id DESC LIMIT 1",
             params![video_id],
-            |row| row.get(0),
+            |row| {
+                Ok(AuditPinRow {
+                    id: row.get(0)?,
+                    ts: row.get(1)?,
+                    action: row.get(2)?,
+                    video_id: row.get(3)?,
+                    rel_path: row.get(4)?,
+                    detail: row.get(5)?,
+                    prev_mac: row.get(6)?,
+                    entry_mac: row.get(7)?,
+                })
+            },
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    Ok(latest.as_deref() == Some("pin"))
+
+    let Some(row) = latest else {
+        return Ok(false);
+    };
+
+    let msg = audit_message(
+        &row.prev_mac,
+        &row.ts,
+        &row.action,
+        &row.video_id.map(|v| v.to_string()).unwrap_or_default(),
+        &row.rel_path,
+        &row.detail,
+    );
+    match signer.check(&msg, &row.entry_mac) {
+        MacCheck::Valid => Ok(row.action == "pin"),
+        MacCheck::Invalid | MacCheck::OtherKey => {
+            tracing::warn!(
+                "audit pin/unpin entry id={} for video_id={} has invalid or untrusted MAC; failing safe as pinned",
+                row.id,
+                video_id
+            );
+            Ok(true)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +226,18 @@ pub struct ExpiredVideo {
     pub id: i64,
     pub base_dir: String,
     pub rel_path: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReconcileSidecar {
+    order_code: String,
+    #[serde(default)]
+    operator: String,
+    #[serde(default)]
+    station: String,
+    #[serde(default)]
+    started_at: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +268,7 @@ struct LegacySidecar {
 pub struct Database {
     conn: Mutex<Connection>,
     signer: RecordSigner,
+    was_key_missing_on_existing_db: std::sync::atomic::AtomicBool,
 }
 
 fn escape_like_pattern(raw: &str) -> String {
@@ -243,12 +308,12 @@ fn normalize_sidecar_created_at(raw: &str, file_meta: &fs::Metadata) -> String {
 }
 
 /// Parses `<order>-<YYYYMMDD>-<HHMMSS>-<ms>-<hex8>` (see `config::build_video_rel_path`)
-/// into the sanitized order code and the local start time converted to UTC.
-pub fn parse_clip_file_stem(stem: &str) -> (String, Option<DateTime<Utc>>) {
-    let fallback = || (clean_text(stem, 64), None);
+/// strictly into the sanitized order code and the local start time converted to UTC.
+/// Returns `None` if the filename stem does not match Packing Cam's generated format.
+pub fn parse_clip_file_stem(stem: &str) -> Option<(String, DateTime<Utc>)> {
     let parts: Vec<&str> = stem.rsplitn(5, '-').collect();
     if parts.len() != 5 {
-        return fallback();
+        return None;
     }
     let (hex8, millis, hms, ymd, order) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
     let all_digits = |s: &str, len: usize| s.len() == len && s.chars().all(|c| c.is_ascii_digit());
@@ -257,23 +322,171 @@ pub fn parse_clip_file_stem(stem: &str) -> (String, Option<DateTime<Utc>>) {
         || !all_digits(millis, 3)
         || !all_digits(hms, 6)
         || !all_digits(ymd, 8)
-        || order.trim().is_empty()
     {
-        return fallback();
+        return None;
     }
-    let Ok(date) = NaiveDate::parse_from_str(ymd, "%Y%m%d") else {
-        return fallback();
-    };
-    let Ok(time) = NaiveTime::parse_from_str(hms, "%H%M%S") else {
-        return fallback();
-    };
-    let ms: i64 = millis.parse().unwrap_or(0);
+    let clean_order = clean_text(order, 64);
+    if clean_order.is_empty() {
+        return None;
+    }
+    let date = NaiveDate::parse_from_str(ymd, "%Y%m%d").ok()?;
+    let time = NaiveTime::parse_from_str(hms, "%H%M%S").ok()?;
+    let ms: i64 = millis.parse().ok()?;
     let naive = NaiveDateTime::new(date, time) + ChronoDuration::milliseconds(ms);
     let started = Local
         .from_local_datetime(&naive)
         .earliest()
-        .map(|dt| dt.with_timezone(&Utc));
-    (clean_text(order, 64), started)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|| Utc.from_utc_datetime(&naive));
+    Some((clean_order, started))
+}
+
+/// Validates that a clip's relative path matches one of Packing Cam's two strict directory
+/// layouts:
+/// - New layout (depth 2): `YYYY-MM_<EnglishMonthName>/YYYY-MM-DD/<file>.mp4`
+/// - Legacy layout (depth 3): `YYYY/MM/DD/<file>.mp4`
+pub fn is_valid_clip_rel_layout(rel: &Path) -> bool {
+    let mut parts: Vec<&str> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let Some(s) = os.to_str() else {
+                    return false;
+                };
+                parts.push(s);
+            }
+            _ => return false,
+        }
+    }
+
+    let all_digits = |s: &str, len: usize| s.len() == len && s.chars().all(|c| c.is_ascii_digit());
+
+    match parts.as_slice() {
+        // New layout: YYYY-MM_<EnglishMonthName>/YYYY-MM-DD/<file>
+        [month_dir, day_dir, _file] => {
+            let Some((ym, month_name)) = month_dir.split_once('_') else {
+                return false;
+            };
+            if ym.len() != 7 || ym.as_bytes()[4] != b'-' {
+                return false;
+            }
+            let year_str = &ym[0..4];
+            let month_str = &ym[5..7];
+            if !all_digits(year_str, 4) || !all_digits(month_str, 2) {
+                return false;
+            }
+            let Ok(year) = year_str.parse::<i32>() else {
+                return false;
+            };
+            let Ok(month) = month_str.parse::<u32>() else {
+                return false;
+            };
+            if !(1..=12).contains(&month) {
+                return false;
+            }
+            if MONTH_NAMES[(month - 1) as usize] != month_name {
+                return false;
+            }
+
+            if day_dir.len() != 10
+                || day_dir.as_bytes()[4] != b'-'
+                || day_dir.as_bytes()[7] != b'-'
+            {
+                return false;
+            }
+            let (dy_s, dm_s, dd_s) = (&day_dir[0..4], &day_dir[5..7], &day_dir[8..10]);
+            if !all_digits(dy_s, 4) || !all_digits(dm_s, 2) || !all_digits(dd_s, 2) {
+                return false;
+            }
+            let (Ok(dy), Ok(dm), Ok(dd)) = (
+                dy_s.parse::<i32>(),
+                dm_s.parse::<u32>(),
+                dd_s.parse::<u32>(),
+            ) else {
+                return false;
+            };
+            if dy != year || dm != month {
+                return false;
+            }
+            NaiveDate::from_ymd_opt(dy, dm, dd).is_some()
+        }
+        // Legacy layout: YYYY/MM/DD/<file>
+        [year_dir, month_dir, day_dir, _file] => {
+            if !all_digits(year_dir, 4) || !all_digits(month_dir, 2) || !all_digits(day_dir, 2) {
+                return false;
+            }
+            let (Ok(y), Ok(m), Ok(d)) = (
+                year_dir.parse::<i32>(),
+                month_dir.parse::<u32>(),
+                day_dir.parse::<u32>(),
+            ) else {
+                return false;
+            };
+            (1..=12).contains(&m) && (1..=31).contains(&d) && NaiveDate::from_ymd_opt(y, m, d).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn app_meta_message(key: &str, value: &str) -> String {
+    format!("pcam-meta-v1\n{key}\n{value}")
+}
+
+fn key_rotated_detail_matches(detail: &str, old_key_id: &str, new_key_id: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains(&format!("from={}", old_key_id.to_ascii_lowercase()))
+        && lower.contains(&format!("to={}", new_key_id.to_ascii_lowercase()))
+}
+
+fn read_reconcile_sidecar(
+    canon_base: &Path,
+    mp4_path: &Path,
+    stem: &str,
+) -> Option<(PathBuf, ReconcileSidecar)> {
+    let sidecar_path = mp4_path.with_file_name(format!("{stem}.pcam-meta.json"));
+    let meta = match fs::symlink_metadata(&sidecar_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!("reconcile sidecar stat failed for {:?}: {err}", sidecar_path);
+            return None;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_RECONCILE_SIDECAR_BYTES {
+        tracing::warn!(
+            "reconcile ignoring invalid sidecar {:?} (symlink={}, file={}, len={})",
+            sidecar_path,
+            meta.file_type().is_symlink(),
+            meta.is_file(),
+            meta.len()
+        );
+        return None;
+    }
+    let Ok(canon_sidecar) = fs::canonicalize(&sidecar_path) else {
+        return None;
+    };
+    if !canon_sidecar.starts_with(canon_base) {
+        return None;
+    }
+    let raw = match fs::read_to_string(&canon_sidecar) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!("reconcile sidecar read failed for {:?}: {err}", sidecar_path);
+            return None;
+        }
+    };
+    let parsed = match serde_json::from_str::<ReconcileSidecar>(&raw) {
+        Ok(sc) => sc,
+        Err(err) => {
+            tracing::warn!("reconcile sidecar JSON invalid for {:?}: {err}", sidecar_path);
+            return None;
+        }
+    };
+    if clean_text(&parsed.order_code, 64).is_empty() {
+        tracing::warn!("reconcile sidecar {:?} has empty order_code", sidecar_path);
+        return None;
+    }
+    Some((sidecar_path, parsed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -454,13 +667,7 @@ fn collect_clip_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<PathB
             .and_then(|s| s.to_str())
             .map(|s| s.eq_ignore_ascii_case("mp4"))
             .unwrap_or(false);
-        // Both the 2-level CCTV layout (YYYY-MM_Month/YYYY-MM-DD/*.mp4) and legacy
-        // 3-level layout (YYYY/MM/DD/*.mp4) are clips written by this app.
-        if meta.is_file()
-            && is_mp4
-            && (2..=RECONCILE_MAX_DEPTH).contains(&depth)
-            && path.starts_with(base)
-        {
+        if meta.is_file() && is_mp4 && path.starts_with(base) {
             out.push(path);
         }
     }
@@ -476,6 +683,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             signer,
+            was_key_missing_on_existing_db: std::sync::atomic::AtomicBool::new(false),
         };
         db.init_schema()?;
         Ok(db)
@@ -483,10 +691,16 @@ impl Database {
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, String> {
+        Self::open_in_memory_with_signer(RecordSigner::from_key([7u8; 32]))
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory_with_signer(signer: RecordSigner) -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         let db = Self {
             conn: Mutex::new(conn),
-            signer: RecordSigner::from_key([7u8; 32]),
+            signer,
+            was_key_missing_on_existing_db: std::sync::atomic::AtomicBool::new(false),
         };
         db.init_schema()?;
         Ok(db)
@@ -531,6 +745,8 @@ impl Database {
         // v2: explicit stop time, record signature, audit log
         ensure_column(&conn, "videos", "ended_at", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&conn, "videos", "record_mac", "TEXT NOT NULL DEFAULT ''")?;
+        // v3: deleting flag (R15 pin race protection) + signed app_meta (R5 signing cutoff)
+        ensure_column(&conn, "videos", "deleting", "INTEGER NOT NULL DEFAULT 0")?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_videos_order ON videos(order_code);
              CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC);
@@ -543,15 +759,152 @@ impl Database {
                  detail TEXT NOT NULL DEFAULT '',
                  prev_mac TEXT NOT NULL DEFAULT '',
                  entry_mac TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_audit_video_id ON audit_log(video_id);
+             CREATE TABLE IF NOT EXISTS app_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL,
+                 meta_mac TEXT NOT NULL
              );",
         )
         .map_err(|e| format!("สร้างตาราง audit log ไม่สำเร็จ: {e}"))?;
 
+        // Reset any stale deleting=1 rows left behind by a prior unclean crash.
+        let _ = conn.execute("UPDATE videos SET deleting = 0 WHERE deleting != 0", []);
+
+        // Initialize signed signing_cutoff_id ONLY when migrating from schema < 3.
+        // If schema is already >= 3 and the row was deleted externally, do NOT recompute
+        // it (failing safe treats all unsigned rows as Invalid).
         if version < SCHEMA_VERSION {
+            let existing_cutoff: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM app_meta WHERE key = ?1",
+                    params![META_SIGNING_CUTOFF_ID],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if existing_cutoff.is_none() {
+                let cutoff: i64 = if version < 2 {
+                    conn.query_row(
+                        "SELECT COALESCE(MAX(id), 0) FROM videos WHERE record_mac = ''",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?
+                } else {
+                    conn.query_row(
+                        "SELECT COALESCE(MAX(id), 0) FROM videos
+                         WHERE record_mac = ''
+                           AND id < COALESCE((SELECT MIN(id) FROM videos WHERE record_mac != ''), 9223372036854775807)",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?
+                };
+                let cutoff_str = cutoff.to_string();
+                let mac = self
+                    .signer
+                    .sign(&app_meta_message(META_SIGNING_CUTOFF_ID, &cutoff_str));
+                conn.execute(
+                    "INSERT INTO app_meta (key, value, meta_mac) VALUES (?1, ?2, ?3)",
+                    params![META_SIGNING_CUTOFF_ID, cutoff_str, mac],
+                )
+                .map_err(|e| format!("บันทึก signing cutoff ไม่สำเร็จ: {e}"))?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))
                 .map_err(|e| format!("บันทึกเวอร์ชันฐานข้อมูลไม่สำเร็จ: {e}"))?;
         }
+
+        // R16: detect when record-key.bin was missing on an existing DB (e.g. deleted key file)
+        // when no keyring existed to trigger load_or_rotate's rotation reason.
+        if self.signer.was_missing_key_file() && self.signer.key_rotated_from().is_none() {
+            let last_audit_mac: Option<String> = conn
+                .query_row(
+                    "SELECT entry_mac FROM audit_log ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let has_signed_videos: bool = conn
+                .query_row(
+                    "SELECT 1 FROM videos WHERE record_mac != '' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(false);
+            if last_audit_mac.is_some() || has_signed_videos {
+                self.was_key_missing_on_existing_db
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let active_id = self.signer.key_id();
+                let prev_id = last_audit_mac
+                    .as_deref()
+                    .and_then(extract_key_id)
+                    .filter(|id| id != &active_id);
+                let detail = match prev_id {
+                    Some(old) => {
+                        format!("from={old} to={active_id} reason=key_file_missing_on_existing_db")
+                    }
+                    None => format!("to={active_id} reason=key_file_missing_on_existing_db"),
+                };
+                tracing::warn!(
+                    "record-key.bin was missing on an existing database; recording key_rotated ({detail})"
+                );
+                append_audit(&conn, &self.signer, "key_rotated", None, "", &detail)?;
+            }
+        }
         Ok(())
+    }
+
+    /// True if `record-key.bin` was missing when opening an already-populated database.
+    pub fn was_key_missing_on_existing_db(&self) -> bool {
+        self.was_key_missing_on_existing_db
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the active key ID of this database's signer.
+    pub fn active_key_id(&self) -> String {
+        self.signer.key_id()
+    }
+
+    /// Returns the verified signing cutoff ID if `app_meta.signing_cutoff_id` is present
+    /// and its HMAC is valid under the active key or keyring; `None` if missing or tampered.
+    pub fn signing_cutoff_id(&self) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT value, meta_mac FROM app_meta WHERE key = ?1",
+                params![META_SIGNING_CUTOFF_ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?;
+        let (value, meta_mac) = row?;
+        if self
+            .signer
+            .check(&app_meta_message(META_SIGNING_CUTOFF_ID, &value), &meta_mac)
+            != MacCheck::Valid
+        {
+            return None;
+        }
+        value.trim().parse::<i64>().ok().filter(|&v| v >= 0)
+    }
+
+    /// Appends a structured, signed `key_rotated` audit entry referencing old/new key IDs.
+    pub fn log_key_rotation(
+        &self,
+        from_key_id: Option<&str>,
+        reason: &str,
+    ) -> Result<(), String> {
+        let new_id = self.signer.key_id();
+        let detail = match from_key_id {
+            Some(old) => format!("from={old} to={new_id} reason={reason}"),
+            None => format!("to={new_id} reason={reason}"),
+        };
+        self.log_event("key_rotated", None, "", &detail)
     }
 
     /// Inserts (or, if the same `rel_path` was already reconciled, completes) a clip
@@ -832,19 +1185,25 @@ impl Database {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        let rel_path: Option<String> = tx
+        let row: Option<(String, i64)> = tx
             .query_row(
-                "SELECT rel_path FROM videos WHERE id = ?1",
+                "SELECT rel_path, deleting FROM videos WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        let Some(rel_path) = rel_path else {
+        let Some((rel_path, deleting)) = row else {
             return Err("ไม่พบข้อมูลคลิปในฐานข้อมูล".to_string());
         };
+        if deleting != 0 {
+            return Err(
+                "ไม่สามารถเปลี่ยนสถานะปักหมุดได้ เนื่องจากคลิปนี้กำลังถูกลบตามนโยบายเก็บรักษา"
+                    .to_string(),
+            );
+        }
         tx.execute(
-            "UPDATE videos SET pinned = ?1 WHERE id = ?2",
+            "UPDATE videos SET pinned = ?1 WHERE id = ?2 AND deleting = 0",
             params![if pinned { 1 } else { 0 }, id],
         )
         .map_err(|e| format!("อัปเดตสถานะปักหมุดไม่สำเร็จ: {e}"))?;
@@ -867,15 +1226,29 @@ impl Database {
             .unwrap();
     }
 
+    #[cfg(test)]
+    pub fn insert_forged_audit_unpin_for_test(&self, video_id: i64, rel_path: &str) {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audit_log (ts, action, video_id, rel_path, detail, prev_mac, entry_mac)
+             VALUES (?1, 'unpin', ?2, ?3, '', '', 'deadbeef:0000000000000000000000000000000000000000000000000000000000000000')",
+            params![Utc::now().to_rfc3339(), video_id, rel_path],
+        )
+        .unwrap();
+    }
+
     pub fn is_effectively_pinned_in_audit(&self, video_id: i64) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        is_pinned_in_audit_tx(&conn, video_id)
+        is_pinned_in_audit_tx(&conn, &self.signer, video_id)
     }
 
     pub fn list_expired_unpinned(&self, cutoff_iso: &str) -> Result<Vec<ExpiredVideo>, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
-            .prepare("SELECT id, base_dir, rel_path FROM videos WHERE pinned = 0 AND created_at < ?1")
+            .prepare(
+                "SELECT id, base_dir, rel_path, created_at FROM videos
+                 WHERE pinned = 0 AND deleting = 0 AND created_at < ?1",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![cutoff_iso], |row| {
@@ -883,6 +1256,7 @@ impl Database {
                     id: row.get(0)?,
                     base_dir: row.get(1)?,
                     rel_path: row.get(2)?,
+                    created_at: row.get(3)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -894,8 +1268,8 @@ impl Database {
         let capped = limit.clamp(1, 200) as i64;
         let mut stmt = conn
             .prepare(
-                "SELECT id, base_dir, rel_path FROM videos
-                 WHERE pinned = 0
+                "SELECT id, base_dir, rel_path, created_at FROM videos
+                 WHERE pinned = 0 AND deleting = 0
                  ORDER BY created_at ASC, id ASC
                  LIMIT ?1",
             )
@@ -906,10 +1280,137 @@ impl Database {
                     id: row.get(0)?,
                     base_dir: row.get(1)?,
                     rel_path: row.get(2)?,
+                    created_at: row.get(3)?,
                 })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Cursor-paginated oldest unpinned, non-deleting clips at or before `cutoff_iso`.
+    pub fn list_oldest_unpinned_before(
+        &self,
+        cutoff_iso: &str,
+        after_created_at: Option<&str>,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<ExpiredVideo>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let capped = limit.clamp(1, 200) as i64;
+        let mut stmt = if let Some(after_ts) = after_created_at {
+            let mut s = conn
+                .prepare(
+                    "SELECT id, base_dir, rel_path, created_at FROM videos
+                     WHERE pinned = 0 AND deleting = 0 AND created_at <= ?1
+                       AND (created_at > ?2 OR (created_at = ?2 AND id > ?3))
+                     ORDER BY created_at ASC, id ASC
+                     LIMIT ?4",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = s
+                .query_map(params![cutoff_iso, after_ts, after_id, capped], |row| {
+                    Ok(ExpiredVideo {
+                        id: row.get(0)?,
+                        base_dir: row.get(1)?,
+                        rel_path: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string());
+        } else {
+            conn.prepare(
+                "SELECT id, base_dir, rel_path, created_at FROM videos
+                 WHERE pinned = 0 AND deleting = 0 AND created_at <= ?1
+                 ORDER BY created_at ASC, id ASC
+                 LIMIT ?2",
+            )
+            .map_err(|e| e.to_string())?
+        };
+        let rows = stmt
+            .query_map(params![cutoff_iso, capped], |row| {
+                Ok(ExpiredVideo {
+                    id: row.get(0)?,
+                    base_dir: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Marks a row `deleting = 1` inside an `Immediate` transaction after confirming
+    /// `pinned = 0` AND verifying the MAC of the latest pin/unpin audit entry.
+    /// Returns `true` if the row is reserved for deletion; `false` if pinned, already
+    /// deleting, missing, or if its audit pin entry has an invalid MAC.
+    pub fn begin_delete_video(&self, id: i64) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if is_pinned_in_audit_tx(&tx, &self.signer, id)? {
+            tracing::warn!(
+                "refusing to begin deletion for video id={id}: audit log marks it as pinned or untrusted"
+            );
+            return Ok(false);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE videos SET deleting = 1 WHERE id = ?1 AND pinned = 0 AND deleting = 0",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(changed > 0)
+    }
+
+    /// Resets `deleting = 0` when file deletion fails so the row is not left stuck.
+    pub fn abort_delete_video(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        conn.execute("UPDATE videos SET deleting = 0 WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Completes a two-phase deletion started by [`begin_delete_video`](Self::begin_delete_video).
+    pub fn finish_delete_video_row(
+        &self,
+        id: i64,
+        action: &str,
+        detail: &str,
+    ) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if is_pinned_in_audit_tx(&tx, &self.signer, id)? {
+            let _ = tx.execute("UPDATE videos SET deleting = 0 WHERE id = ?1", params![id]);
+            tx.commit().map_err(|e| e.to_string())?;
+            tracing::warn!(
+                "refusing to finish deletion for video id={id}: audit log marks it as pinned or untrusted"
+            );
+            return Ok(false);
+        }
+        let rel_path: Option<String> = tx
+            .query_row(
+                "SELECT rel_path FROM videos WHERE id = ?1 AND pinned = 0 AND deleting = 1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(rel_path) = rel_path else {
+            return Ok(false);
+        };
+        tx.execute(
+            "DELETE FROM videos WHERE id = ?1 AND pinned = 0 AND deleting = 1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
+        append_audit(&tx, &self.signer, action, Some(id), &rel_path, detail)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     pub fn distinct_base_dirs(&self) -> Result<Vec<String>, String> {
@@ -924,13 +1425,13 @@ impl Database {
     }
 
     /// Removes a clip row after its file is gone. Pinned rows (including those pinned in
-    /// the audit log even if the row was altered outside the app) are never removed.
+    /// the audit log or with tampered audit pin entries) are never removed.
     pub fn delete_video_row(&self, id: i64, action: &str, detail: &str) -> Result<bool, String> {
         let mut conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        if is_pinned_in_audit_tx(&tx, id)? {
+        if is_pinned_in_audit_tx(&tx, &self.signer, id)? {
             tracing::warn!("refusing to delete video id={id}: audit log marks it as pinned");
             return Ok(false);
         }
@@ -970,20 +1471,27 @@ impl Database {
 
     pub fn record_signature(&self, record: &VideoRecord) -> RecordSignature {
         if record.record_mac.trim().is_empty() {
-            return RecordSignature::Unsigned;
+            return match self.signing_cutoff_id() {
+                Some(cutoff) if record.id <= cutoff => RecordSignature::Unsigned,
+                _ => RecordSignature::Invalid,
+            };
         }
         match self
             .signer
             .check(&video_record_message(record), &record.record_mac)
         {
             MacCheck::Valid => RecordSignature::Valid,
-            MacCheck::Invalid => RecordSignature::Invalid,
-            MacCheck::OtherKey => RecordSignature::Unverifiable,
+            MacCheck::Invalid | MacCheck::OtherKey => RecordSignature::Invalid,
         }
     }
 
-    /// Walks the audit log in order and checks both the hash chain and each entry's MAC.
-    /// Truncating entries from the end cannot be detected locally.
+    /// Walks the audit log in order and verifies:
+    /// 1. Hash chain linkage (`prev_mac == previous entry_mac`).
+    /// 2. Cryptographic MAC of every entry against the active key or trusted keyring
+    ///    (unknown `key_id` is invalid).
+    /// 3. Key ID transitions occur ONLY at validly-signed `key_rotated` entries referencing
+    ///    both `from=<old_id>` and `to=<new_id>`, with no rollback to retired keys.
+    /// 4. The final audit entry (when non-empty) is signed with the current active key.
     pub fn verify_audit_chain(&self) -> Result<AuditStatus, String> {
         let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
         let mut stmt = conn
@@ -995,7 +1503,10 @@ impl Database {
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
         let mut expected_prev = String::new();
         let mut entries = 0u64;
-        let mut unverifiable_entries = 0u64;
+        let mut current_chain_key_id: Option<String> = None;
+        let mut retired_key_ids: HashSet<String> = HashSet::new();
+        let mut last_id: Option<i64> = None;
+
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             entries += 1;
             let id: i64 = row.get(0).map_err(|e| e.to_string())?;
@@ -1015,24 +1526,63 @@ impl Database {
                 &detail,
             );
             let mac_check = self.signer.check(&msg, &entry_mac);
-            if prev_mac != expected_prev || mac_check == MacCheck::Invalid {
+            let Some(entry_key_id) = extract_key_id(&entry_mac) else {
                 return Ok(AuditStatus {
                     entries,
                     valid: false,
                     first_invalid_id: Some(id),
-                    unverifiable_entries,
+                    unverifiable_entries: 0,
+                });
+            };
+            if prev_mac != expected_prev || mac_check != MacCheck::Valid {
+                return Ok(AuditStatus {
+                    entries,
+                    valid: false,
+                    first_invalid_id: Some(id),
+                    unverifiable_entries: 0,
                 });
             }
-            if mac_check == MacCheck::OtherKey {
-                unverifiable_entries += 1;
+
+            match &current_chain_key_id {
+                None => {
+                    current_chain_key_id = Some(entry_key_id);
+                }
+                Some(prev_kid) if prev_kid == &entry_key_id => {}
+                Some(prev_kid) => {
+                    if action != "key_rotated"
+                        || retired_key_ids.contains(&entry_key_id)
+                        || !key_rotated_detail_matches(&detail, prev_kid, &entry_key_id)
+                    {
+                        return Ok(AuditStatus {
+                            entries,
+                            valid: false,
+                            first_invalid_id: Some(id),
+                            unverifiable_entries: 0,
+                        });
+                    }
+                    retired_key_ids.insert(prev_kid.clone());
+                    current_chain_key_id = Some(entry_key_id);
+                }
             }
+
             expected_prev = entry_mac;
+            last_id = Some(id);
         }
+
+        if entries > 0 && current_chain_key_id.as_deref() != Some(self.signer.key_id().as_str()) {
+            return Ok(AuditStatus {
+                entries,
+                valid: false,
+                first_invalid_id: last_id,
+                unverifiable_entries: 0,
+            });
+        }
+
         Ok(AuditStatus {
             entries,
             valid: true,
             first_invalid_id: None,
-            unverifiable_entries,
+            unverifiable_entries: 0,
         })
     }
 
@@ -1136,8 +1686,11 @@ impl Database {
         Ok(imported)
     }
 
-    /// Imports finished clips (`YYYY/MM/DD/*.mp4`) that exist on disk but have no row,
+    /// Imports finished Packing Cam clips that exist on disk but have no DB row,
     /// e.g. when the app exited between writing the file and saving its metadata.
+    /// Strictly requires both a valid Packing Cam date-folder layout AND a valid
+    /// generated filename stem (with timestamp + hex8 suffix); non-matching `.mp4`
+    /// files are skipped and logged.
     pub fn reconcile_untracked_videos(&self, videos_dir: &Path) -> Result<usize, String> {
         let Ok(canon_base) = fs::canonicalize(videos_dir) else {
             return Ok(0);
@@ -1154,6 +1707,19 @@ impl Database {
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             let Some(clean_rel) = sanitize_rel_video_path(&rel_str) else {
+                tracing::warn!("reconcile skipping unsafe path: {rel_str}");
+                continue;
+            };
+            if !is_valid_clip_rel_layout(&clean_rel) {
+                tracing::info!("reconcile skipping non-packing-cam folder layout: {rel_str}");
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                tracing::warn!("reconcile skipping clip with non-UTF8 filename: {rel_str}");
+                continue;
+            };
+            let Some((stem_order, stem_started)) = parse_clip_file_stem(stem) else {
+                tracing::warn!("reconcile skipping non-packing-cam filename: {rel_str}");
                 continue;
             };
             let clean_rel_str = clean_rel.to_string_lossy().replace('\\', "/");
@@ -1177,25 +1743,44 @@ impl Database {
             let Ok(sha256) = compute_file_sha256(&path) else {
                 continue;
             };
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("order");
-            let (order, started) = parse_clip_file_stem(stem);
+
+            let sidecar = read_reconcile_sidecar(&canon_base, &path, stem);
+            let mut order = stem_order;
+            let mut operator = String::new();
+            let mut station = String::new();
+            let mut started = stem_started;
+            let mut sidecar_to_delete: Option<PathBuf> = None;
+
+            if let Some((sidecar_path, sc)) = sidecar {
+                order = clean_text(&sc.order_code, 64);
+                operator = clean_text(&sc.operator, 80);
+                station = clean_text(&sc.station, 80);
+                if !sc.started_at.trim().is_empty() {
+                    if let Ok(parsed) = DateTime::parse_from_rfc3339(sc.started_at.trim()) {
+                        let utc = parsed.with_timezone(&Utc);
+                        if utc.year() >= 2000 && utc <= Utc::now() + ChronoDuration::days(1) {
+                            started = utc;
+                        }
+                    }
+                }
+                sidecar_to_delete = Some(sidecar_path);
+            }
+
             let ended = modified.map(DateTime::<Utc>::from);
-            let duration_ms = match (started, ended) {
-                (Some(s), Some(e)) if e > s => (e - s).num_milliseconds().max(0) as u64,
+            let duration_ms = match ended {
+                Some(e) if e > started => (e - started).num_milliseconds().max(0) as u64,
                 _ => 0,
             };
-            let created_at = started
-                .or(ended)
-                .unwrap_or_else(Utc::now)
-                .to_rfc3339();
+            let created_at = started.to_rfc3339();
             let added = self.insert_if_absent(
                 &NewVideo {
-                    order: if order.is_empty() { "order".to_string() } else { order },
-                    operator: String::new(),
-                    station: String::new(),
+                    order: if order.is_empty() {
+                        "order".to_string()
+                    } else {
+                        order
+                    },
+                    operator,
+                    station,
                     width: 0,
                     height: 0,
                     fps: 0,
@@ -1212,6 +1797,14 @@ impl Database {
             )?;
             if added {
                 imported += 1;
+                if let Some(sc_path) = sidecar_to_delete {
+                    if let Err(err) = fs::remove_file(&sc_path) {
+                        tracing::warn!(
+                            "reconcile failed to remove sidecar {:?} after insert: {err}",
+                            sc_path
+                        );
+                    }
+                }
             }
         }
         Ok(imported)
@@ -1298,6 +1891,7 @@ mod tests {
                 id: old.id,
                 base_dir: "D:\\VideosA".to_string(),
                 rel_path: old.rel_path.clone(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
             }]
         );
         assert!(db.delete_video_row(old.id, "retention_delete", "").unwrap());
@@ -1338,9 +1932,10 @@ mod tests {
         let tampered = db.find_video_record(&rec.rel_path).unwrap();
         assert_eq!(db.record_signature(&tampered), RecordSignature::Invalid);
 
-        let mut legacy = tampered.clone();
-        legacy.record_mac.clear();
-        assert_eq!(db.record_signature(&legacy), RecordSignature::Unsigned);
+        let mut stripped = tampered.clone();
+        stripped.record_mac.clear();
+        // R5: row created after signing cutoff (cutoff = 0) with empty MAC MUST be Invalid, not Unsigned!
+        assert_eq!(db.record_signature(&stripped), RecordSignature::Invalid);
 
         db.set_pinned(rec.id, true).unwrap();
         db.set_pinned(rec.id, false).unwrap();
@@ -1357,43 +1952,70 @@ mod tests {
 
     #[test]
     fn parse_clip_file_stem_recovers_order_and_start_time() {
-        let (order, started) = parse_clip_file_stem("ORD-123-20261127-150405-007-a1b2c3d4");
+        let (order, started) = parse_clip_file_stem("ORD-123-20261127-150405-007-a1b2c3d4").unwrap();
         assert_eq!(order, "ORD-123");
-        let local = started.unwrap().with_timezone(&Local);
+        let local = started.with_timezone(&Local);
         assert_eq!(local.format("%Y%m%d-%H%M%S").to_string(), "20261127-150405");
 
-        let (fallback, none) = parse_clip_file_stem("random-name");
-        assert_eq!(fallback, "random-name");
-        assert!(none.is_none());
+        assert!(parse_clip_file_stem("random-name").is_none());
+        assert!(parse_clip_file_stem("trip").is_none());
+        assert!(parse_clip_file_stem("ORD-123-20261127-150405-007-nothexzz").is_none());
+        assert!(parse_clip_file_stem("ORD-123-20261127-150405-007").is_none());
+        assert!(parse_clip_file_stem("-20261127-150405-007-a1b2c3d4").is_none());
     }
 
     #[test]
     fn reconcile_imports_untracked_clips_only_from_date_folders() {
-        let root = std::env::temp_dir().join(format!("packing-cam-recon-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-recon-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         let _ = fs::remove_dir_all(&root);
         let day = root.join("2026").join("11").join("27");
         let cctv_day = root.join("2026-12_December").join("2026-12-01");
+        let family_dir = root.join("Family").join("2019");
+        let bad_month_dir = root.join("2026-12_January").join("2026-12-01");
+        let bad_date_dir = root.join("2026").join("13").join("40");
         fs::create_dir_all(&day).unwrap();
         fs::create_dir_all(&cctv_day).unwrap();
+        fs::create_dir_all(&family_dir).unwrap();
+        fs::create_dir_all(&bad_month_dir).unwrap();
+        fs::create_dir_all(&bad_date_dir).unwrap();
         fs::create_dir_all(root.join(RECOVERED_DIR_NAME)).unwrap();
-        fs::write(day.join("ORD-9-20261127-150405-007-a1b2c3d4.mp4"), b"abc").unwrap();
-        fs::write(
-            cctv_day.join("ORD-10-20261201-130000-001-b2c3d4e5.mp4"),
-            b"abc",
-        )
-        .unwrap();
+
+        let clip = day.join("ORD-9-20261127-150405-007-a1b2c3d4.mp4");
+        let clip2 = cctv_day.join("ORD-10-20261201-130000-001-b2c3d4e5.mp4");
+        let non_matching_in_valid_dir = cctv_day.join("random-export.mp4");
+        let family_trip = family_dir.join("trip.mp4");
+        let root_export = root.join("export.mp4");
+        let bad_month_clip = bad_month_dir.join("ORD-11-20261201-130000-001-c3d4e5f6.mp4");
+        let bad_date_clip = bad_date_dir.join("ORD-12-20261201-130000-001-d4e5f6a7.mp4");
+
+        fs::write(&clip, b"abc").unwrap();
+        fs::write(&clip2, b"abc").unwrap();
+        fs::write(&non_matching_in_valid_dir, b"abc").unwrap();
+        fs::write(&family_trip, b"abc").unwrap();
+        fs::write(&root_export, b"abc").unwrap();
+        fs::write(&bad_month_clip, b"abc").unwrap();
+        fs::write(&bad_date_clip, b"abc").unwrap();
         fs::write(day.join(".pcam-ORD-9.tmp.mp4"), b"tmp").unwrap();
         fs::write(root.join(RECOVERED_DIR_NAME).join("x.mp4"), b"x").unwrap();
-        fs::write(root.join("top-level.mp4"), b"x").unwrap();
 
         let db = Database::open_in_memory().unwrap();
         // Fresh files are skipped to avoid racing a clip that is being finalized.
         assert_eq!(db.reconcile_untracked_videos(&root).unwrap(), 0);
 
         let old = SystemTime::now() - Duration::from_secs(3600);
-        let clip = day.join("ORD-9-20261127-150405-007-a1b2c3d4.mp4");
-        let clip2 = cctv_day.join("ORD-10-20261201-130000-001-b2c3d4e5.mp4");
-        for path in [&clip, &clip2] {
+        for path in [
+            &clip,
+            &clip2,
+            &non_matching_in_valid_dir,
+            &family_trip,
+            &root_export,
+            &bad_month_clip,
+            &bad_date_clip,
+        ] {
             fs::File::options()
                 .write(true)
                 .open(path)
@@ -1413,6 +2035,50 @@ mod tests {
             rows[0].sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        assert_eq!(db.record_signature(&rows[0]), RecordSignature::Valid);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_restores_full_metadata_from_pcam_sidecar_and_deletes_sidecar() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-recon-sc-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let day = root.join("2026-12_December").join("2026-12-04");
+        fs::create_dir_all(&day).unwrap();
+
+        let stem = "order-20261204-093000-123-a1b2c3d4";
+        let clip = day.join(format!("{stem}.mp4"));
+        let sidecar = day.join(format!("{stem}.pcam-meta.json"));
+        fs::write(&clip, b"video-bytes").unwrap();
+        fs::write(
+            &sidecar,
+            r#"{"order_code":"SO#12/7-ออเดอร์ไทย","operator":"สมชาย ใจดี","station":"PACK-02","started_at":"2026-12-04T02:30:00Z"}"#,
+        )
+        .unwrap();
+
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&clip)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(db.reconcile_untracked_videos(&root).unwrap(), 1);
+        assert!(!sidecar.exists(), "sidecar must be deleted after successful reconcile");
+
+        let rows = db.list_videos("", 10, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].order, "SO#12/7-ออเดอร์ไทย");
+        assert_eq!(rows[0].operator, "สมชาย ใจดี");
+        assert_eq!(rows[0].station, "PACK-02");
+        assert_eq!(rows[0].created_at, "2026-12-04T02:30:00+00:00");
         assert_eq!(db.record_signature(&rows[0]), RecordSignature::Valid);
 
         let _ = fs::remove_dir_all(&root);
@@ -1705,5 +2371,221 @@ mod tests {
             .delete_video_row(rec.id, "retention_delete", "test")
             .unwrap());
         assert!(db.verify_audit_chain().unwrap().valid);
+    }
+
+    #[test]
+    fn r5_signing_cutoff_forged_key_id_and_keyring_rotation_verification() {
+        let path = std::env::temp_dir().join(format!(
+            "packing-cam-r5-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_file(&path);
+        // Simulate pre-signing v0 DB with 1 legacy row (id=1).
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE videos (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     order_code TEXT NOT NULL,
+                     operator TEXT NOT NULL DEFAULT '',
+                     station TEXT NOT NULL DEFAULT '',
+                     width INTEGER NOT NULL DEFAULT 0,
+                     height INTEGER NOT NULL DEFAULT 0,
+                     fps INTEGER NOT NULL DEFAULT 0,
+                     duration_ms INTEGER NOT NULL DEFAULT 0,
+                     bytes INTEGER NOT NULL DEFAULT 0,
+                     rel_path TEXT NOT NULL UNIQUE,
+                     created_at TEXT NOT NULL,
+                     pinned INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO videos (order_code, rel_path, created_at) VALUES ('LEGACY', '2025/01/01/old.mp4', '2025-01-01T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let key1 = [11u8; 32];
+        let key2 = [22u8; 32];
+        let signer1 = RecordSigner::from_key(key1);
+        let db1 = Database::open(&path, signer1.clone()).unwrap();
+        assert_eq!(db1.signing_cutoff_id(), Some(1));
+
+        // Legacy row (id=1 <= cutoff 1) with empty MAC is Unsigned.
+        let legacy_rec = db1.find_video_record("2025/01/01/old.mp4").unwrap();
+        assert_eq!(db1.record_signature(&legacy_rec), RecordSignature::Unsigned);
+
+        // New row (id=2 > cutoff 1) is Valid.
+        let rec2 = db1
+            .insert_video(&sample(
+                "ORD-2",
+                "2026/02/01/new.mp4",
+                "D:\\V",
+                "2026-02-01T00:00:00Z",
+                "sha2",
+            ))
+            .unwrap();
+        assert_eq!(rec2.id, 2);
+        assert_eq!(db1.record_signature(&rec2), RecordSignature::Valid);
+
+        // Clearing record_mac on row after cutoff MUST be Invalid (NOT Unsigned!).
+        let mut cleared = rec2.clone();
+        cleared.record_mac.clear();
+        assert_eq!(db1.record_signature(&cleared), RecordSignature::Invalid);
+
+        // Forged unknown key_id MUST be Invalid (NOT Unverifiable!).
+        let mut forged = rec2.clone();
+        forged.record_mac = format!("deadbeef:{}", "a".repeat(64));
+        assert_eq!(db1.record_signature(&forged), RecordSignature::Invalid);
+
+        // Tampering with app_meta.signing_cutoff_id invalidates Unsigned allowance!
+        {
+            let conn = db1.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE app_meta SET value = '999' WHERE key = 'signing_cutoff_id'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(db1.signing_cutoff_id(), None);
+        assert_eq!(db1.record_signature(&cleared), RecordSignature::Invalid);
+        assert_eq!(db1.record_signature(&legacy_rec), RecordSignature::Invalid);
+
+        // Restore valid signing_cutoff_id for rotation test.
+        {
+            let conn = db1.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE app_meta SET value = '1' WHERE key = 'signing_cutoff_id'",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(db1.signing_cutoff_id(), Some(1));
+        drop(db1);
+
+        // Rotate to key2 while keeping key1 in keyring!
+        let signer2 = signer1.rotate_with_key(key2);
+        let db2 = Database::open(&path, signer2.clone()).unwrap();
+
+        // Before logging key_rotated, last audit entry is still signed by key1 != active key2 => invalid!
+        let before_rot = db2.verify_audit_chain().unwrap();
+        assert!(!before_rot.valid);
+
+        // Record signed key_rotated entry referencing old -> new key_id.
+        db2.log_key_rotation(Some(&signer1.key_id()), "test rotation")
+            .unwrap();
+        let rec3 = db2
+            .insert_video(&sample(
+                "ORD-3",
+                "2026/02/02/after-rot.mp4",
+                "D:\\V",
+                "2026-02-02T00:00:00Z",
+                "sha3",
+            ))
+            .unwrap();
+
+        // Both pre-rotation (key1) and post-rotation (key2) records verify as Valid via keyring!
+        assert_eq!(db2.record_signature(&rec2), RecordSignature::Valid);
+        assert_eq!(db2.record_signature(&rec3), RecordSignature::Valid);
+        assert!(db2.verify_audit_chain().unwrap().valid);
+
+        // Re-opening WITHOUT key1 in keyring (forged/unknown prior key) MUST fail verification!
+        drop(db2);
+        let db2_no_ring = Database::open(&path, RecordSigner::from_key(key2)).unwrap();
+        assert_eq!(db2_no_ring.record_signature(&rec2), RecordSignature::Invalid);
+        assert!(!db2_no_ring.verify_audit_chain().unwrap().valid);
+
+        drop(db2_no_ring);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("db-wal"));
+        let _ = fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn r5_audit_chain_rejects_unannounced_key_switch_and_forged_key_id() {
+        let key1 = [1u8; 32];
+        let key2 = [2u8; 32];
+        let signer1 = RecordSigner::from_key(key1);
+        let signer2 = signer1.rotate_with_key(key2);
+
+        let db = Database::open_in_memory_with_signer(signer2.clone()).unwrap();
+        // Manually insert entry #1 signed by key1, then entry #2 signed by key2 WITHOUT key_rotated!
+        {
+            let conn = db.conn.lock().unwrap();
+            append_audit(&conn, &signer1, "record", Some(1), "a.mp4", "order=1").unwrap();
+            append_audit(&conn, &signer2, "record", Some(2), "b.mp4", "order=2").unwrap();
+        }
+        let status = db.verify_audit_chain().unwrap();
+        assert!(!status.valid);
+        assert_eq!(status.first_invalid_id, Some(2));
+
+        // Forged unknown key_id entry in audit chain is also invalid.
+        let db_forged = Database::open_in_memory().unwrap();
+        db_forged
+            .insert_video(&sample(
+                "ORD-1",
+                "2026/01/01/1.mp4",
+                "D:\\V",
+                "2026-01-01T00:00:00Z",
+                "aa",
+            ))
+            .unwrap();
+        {
+            let conn = db_forged.conn.lock().unwrap();
+            let last_mac: String = conn
+                .query_row(
+                    "SELECT entry_mac FROM audit_log ORDER BY id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO audit_log (ts, action, video_id, rel_path, detail, prev_mac, entry_mac)
+                 VALUES (?1, 'export', 1, '2026/01/01/1.mp4', '', ?2, ?3)",
+                params![
+                    Utc::now().to_rfc3339(),
+                    last_mac,
+                    format!("cafebabe:{}", "f".repeat(64))
+                ],
+            )
+            .unwrap();
+        }
+        assert!(!db_forged.verify_audit_chain().unwrap().valid);
+    }
+
+    #[test]
+    fn r15_deleting_state_blocks_pin_race_and_forged_unpin_fails_safe() {
+        let db = Database::open_in_memory().unwrap();
+        let rec = db
+            .insert_video(&sample(
+                "ORD-RACE",
+                "2026/01/01/race.mp4",
+                "D:\\V",
+                "2026-01-01T00:00:00Z",
+                "abc",
+            ))
+            .unwrap();
+
+        // Reserve row for deletion (deleting = 1).
+        assert!(db.begin_delete_video(rec.id).unwrap());
+        // Second concurrent reservation must fail.
+        assert!(!db.begin_delete_video(rec.id).unwrap());
+        // Pinning while deleting = 1 MUST be rejected!
+        assert!(db.set_pinned(rec.id, true).is_err());
+
+        // Aborting deletion restores deleting = 0 so pinning works again.
+        db.abort_delete_video(rec.id).unwrap();
+        db.set_pinned(rec.id, true).unwrap();
+        assert!(!db.begin_delete_video(rec.id).unwrap());
+
+        // Now simulate attacker flipping pinned=0 AND inserting a forged unpin audit row!
+        db.force_unpin_for_test(rec.id);
+        db.insert_forged_audit_unpin_for_test(rec.id, &rec.rel_path);
+
+        // Must FAIL SAFE: forged unpin audit entry has invalid MAC -> treated as pinned!
+        assert!(db.is_effectively_pinned_in_audit(rec.id).unwrap());
+        assert!(!db.begin_delete_video(rec.id).unwrap());
+        assert!(!db
+            .delete_video_row(rec.id, "retention_delete", "test")
+            .unwrap());
     }
 }

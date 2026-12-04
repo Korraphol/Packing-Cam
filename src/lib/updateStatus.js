@@ -1,5 +1,44 @@
 import { formatBytes } from './format.js'
 
+export const IN_APP_UPDATE_DISABLED_NOTICE =
+  'ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกใบรับรองผู้เผยแพร่ (Release Signing Certificate Thumbprint) — กรุณาดาวน์โหลดตัวติดตั้งจากหน้า GitHub Release โดยตรง'
+
+export function normalizeUpdateCapabilities(updateInfo = null, runtimeInfo = null) {
+  const rawInApp =
+    typeof updateInfo?.inAppUpdateEnabled === 'boolean'
+      ? updateInfo.inAppUpdateEnabled
+      : typeof runtimeInfo?.inAppUpdateEnabled === 'boolean'
+        ? runtimeInfo.inAppUpdateEnabled
+        : false
+
+  const rawReadOnly =
+    typeof updateInfo?.updateRepoReadOnly === 'boolean'
+      ? updateInfo.updateRepoReadOnly
+      : typeof runtimeInfo?.updateRepoReadOnly === 'boolean'
+        ? runtimeInfo.updateRepoReadOnly
+        : true
+
+  return {
+    inAppUpdateEnabled: rawInApp === true,
+    updateRepoReadOnly: rawReadOnly !== false,
+  }
+}
+
+export function isSafeReleaseUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return ''
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return ''
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return ''
+    if (parsed.username || parsed.password) return ''
+    if (parsed.hostname.toLowerCase() !== 'github.com') return ''
+    return parsed.href
+  } catch {
+    return ''
+  }
+}
+
 export function describeUpdateProgress(progress) {
   if (!progress || typeof progress !== 'object') {
     return { text: 'กำลังเตรียมอัปเดต...', percent: null }

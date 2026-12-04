@@ -108,6 +108,45 @@
 - [x] S48 แก้บัคที่พบระหว่างทดสอบ UI: ภาพ preview ถูก crop (`object-fit: cover` ในกรอบ 4:3), ข้อความ formatFallback แสดง "NaN fps", สลับกลับกล้อง USB ไม่ได้เมื่อช่อง URL CCTV มีค่าไม่ถูกต้อง, ช่องนโยบายว่าง = `0` ผ่าน validation (ปิดการลบอัตโนมัติเงียบ ๆ), การ refresh runtime ทับค่าที่กำลังพิมพ์ในหน้าตั้งค่า, รหัสจากเครื่องสแกนหายเมื่อโฟกัสอยู่ที่ปุ่ม, MJPEG preview ไม่คืน slot เมื่อ unmount + retry เมื่อโหลดภาพไม่ได้, ซ่อนปุ่มเชื่อมต่อใหม่เมื่อยังไม่มี URL CCTV
 - [ ] S49 ทดสอบ UI ใหม่บน Windows 10/11 จริง: title bar เปลี่ยนตามธีม, `work-site` webview วางตรงพื้นที่ทุกขนาดหน้าต่าง + DPI 125–150%, preview ไม่ค้าง/ไม่โดน 429 หลังสลับหน้าไปมา, ฟอนต์ไทย (Segoe UI + Leelawadee UI), เครื่องสแกน USB จริงหลังกดปุ่มต่าง ๆ
 
+## รีวิวรวมทุกด้าน รอบ 8 (2026-12-04) — [`docs/12-full-review-and-improvement-plan.md`](docs/12-full-review-and-improvement-plan.md)
+
+### Phase 0 — ด่วน (ก่อนออก v1.0.15)
+
+- [x] S50 ตัวอัปเดตต้องยืนยันผู้เผยแพร่: `WinVerifyTrust` + compile-time pin `PACKING_CAM_SIGNER_THUMBPRINT` (SHA-1/SHA-256), ปิดปุ่ม "อัปเดตเลย" และแสดงลิงก์ GitHub Release เมื่อยังไม่ได้ผูกใบรับรอง, ล็อก `updateRepo` อ่านอย่างเดียวใน UI และปฏิเสธการแก้จาก IPC, CI สร้าง Draft release พร้อมตรวจเวอร์ชันตรงกันทุกไฟล์ (R1; D1, D2, D6) — ที่เหลือสำหรับเจ้าของ: ตั้งค่า PFX ใน Environment `windows-signing` + repo variable `PACKING_CAM_SIGNER_THUMBPRINT` เมื่อพร้อมเปิดใช้งาน in-app updater
+- [x] S51 reconcile นำเข้าเฉพาะโฟลเดอร์ตามรูปแบบของโปรแกรม (`YYYY-MM_<Month>/YYYY-MM-DD` และ `YYYY/MM/DD`) และชื่อไฟล์ที่ตรง `parse_clip_file_stem` (มี timestamp + hex8) เท่านั้น ข้าม `.mp4` อื่นทั้งหมด (R2)
+- [x] S52 การล้างคลิปตอนดิสก์ต่ำ: เฉพาะไดรฟ์/volume เดียวกัน + อายุขั้นต่ำ 3 วันและไม่ลบคลิปวันนี้ + เพดาน 50 คลิปต่อรอบ + หยุดทันทีเมื่อพื้นที่ไม่เพิ่ม + UI เตือนเมื่อตั้งเกณฑ์เกิน 50% ของดิสก์หรือพื้นที่ว่างปัจจุบัน (R3; D5)
+- [x] S53 แก้ state machine การสแกน: กันรหัสซ้ำใน `stopping`/`idle` ภายใน debounce, เริ่มออเดอร์ในคิวก่อน refresh แบบเริ่มอย่างเดียว, สแกนรหัสใหม่ระหว่างอัดให้จบคลิปเดิมและเตือน (ไม่ออโต้คิวตาม D3), sync epoch กันข้อมูล runtime เก่า, ปุ่มยกเลิกออเดอร์ที่รอ + regression test ครบฉาก 1–5 ภาคผนวก A (R4, R7, R8; D3)
+- [x] S54 ไม่ทิ้งผลการจบคลิปเมื่อผู้เรียกหมดเวลา (ส่งต่อ background finalize worker คำนวณ SHA-256 และบันทึก DB) + sidecar `<final_stem>.pcam-meta.json` เก็บ `order_code`/`operator`/`station`/`started_at` ให้ reconcile ใช้และลบทิ้งหลังบันทึก DB สำเร็จ (R6)
+
+### Phase 1 — ภายใน 1–2 สัปดาห์ (v1.0.16)
+
+- [x] S55 ลายเซ็น record/audit: `signing_cutoff_id` แบบลงนามใน `app_meta`, empty MAC หลัง cutoff = `Invalid`, unknown `key_id` = `Invalid`, keyring เก็บกุญแจเก่าใน `record-keyring.bin`, หมุนกุญแจเฉพาะความล้มเหลวแน่นอน (retry I/O ชั่วคราว), ตรวจ MAC ของแถว `pin`/`unpin` แบบ fail-safe, คอลัมน์ `deleting = 1` กัน pin race, บล็อกส่งออกเมื่อ `sha256` ว่างหรือลายเซ็น `Invalid` (R5, R15, R16)
+- [x] S56 ตรวจจับและแปลงรหัสสแกนจากแป้นพิมพ์ไทย (Kedmanee → QWERTY ครบ 94 คีย์) อัตโนมัติพร้อมแจ้งเตือนภาษาไทย และแจ้งเตือน CapsLock/inverted-case โดยไม่แก้รหัส ASCII ปกติ (R9; D4)
+- [x] S57 เลือกโหมดกล้อง USB ใหม่: บังคับเกณฑ์ FPS ขั้นต่ำก่อนความละเอียดเป๊ะ, คงค่าเศษส่วน `fps_num/fps_den` (29.97/59.94), คัดลอก native `IMFMediaType` ด้วย `CopyAllItems`, รวม `input_stride` เป็น field เดียวและจบคลิปอัตโนมัติเมื่อ format เปลี่ยนกลางคลิป (R10, R11, R32)
+- [x] S58 ย้าย SHA-256 ออกจาก capture thread, แนบ `deadline` ให้คำสั่งกล้อง, และเพิ่ม Win32 subclass จัดการ `WM_QUERYENDSESSION` (คืน `0` ขณะอัด/finalize) + `WM_ENDSESSION` (flush finalize-only) (R12, R13)
+- [x] S59 อัปเดต config แบบ transaction (บันทึก clone ลง `config.json` สำเร็จก่อนค่อยสลับในหน่วยความจำ) + retry อ่าน `config.json` เมื่อ I/O ล้มเหลวชั่วคราว และเข้าโหมด `load_degraded` บล็อกการเขียนทับพร้อมแจ้งเตือนใน UI (R17, R25)
+- [x] S60 ความทนทานของตัวอัปเดต/ถอนการติดตั้ง: ล็อกไฟล์ `FILE_SHARE_READ` ตลอด hash+verify+spawn, `connect_timeout`+`read_timeout`, ธง `shutting_down` + teardown หลัง UAC สำเร็จเท่านั้น, MSI `/norestart` และห้าม fallback ข้าม NSIS↔MSI, NSIS uninstall ลบ `update-token.bin` + `updates/`, จำกัดขนาดคำตอบ JSON/checksums + `without_url()` (R18, R19, R33, R37, R38, R42)
+- [x] S61 เสริมขั้นตอนเซ็นโค้ด/CI ฝั่ง repo: แยกเซ็น 3 ขั้นตอน (ไม่มี PFX ใน `tauri bundle`), `--locked` ทุก step, ย้าย config ไป `.cargo/audit.toml` + pin `cargo-audit =0.22.2` + `--deny unsound --deny yanked`, อัปเดต `docs/05` (R20, R21, R51, R52) — ที่เหลือต้องทำโดยเจ้าของบน GitHub Admin UI: ย้าย PFX ไป Environment `windows-signing` + ตั้ง Required reviewers & `v*` tag rule, ตั้ง repo variable `PACKING_CAM_SIGNER_THUMBPRINT`, เปิด branch protection บน `main` / immutable releases และลบ secret `TAURI_SIGNING_*` เก่า (ถ้ามี)
+
+### Phase 2 — ทดสอบบน Windows จริง
+
+- [x] S62 เพิ่ม job `smoke-test-windows` ทดสอบติดตั้ง/เปิด/ถอน `.exe` + `.msi` ใน `build-windows.yml`, เพิ่ม `tauri build --no-bundle -- --locked` ใน `ci.yml`, และสร้าง release แบบ Draft รอเจ้าของ publish ด้วยมือหลังทดสอบบนสถานี (R23)
+- [ ] S63 ชุดทดสอบบนสถานีจริง 8 หัวข้อตาม `docs/12` §6 Phase 2 (รวมรายการทดสอบ Windows เดิมของ P2, รอบ 5, `S37`, `S49`)
+
+### Phase 3 — ระยะกลาง
+
+- [ ] S64 license: ซอร์ส FFmpeg + written offer ใน release mirror, bundle ข้อความ license third-party ทั้งหมด + แสดงในหน้า License, ข้อความ IJG (R22)
+- [ ] S65 งาน Low ของข้อมูลและ recorder (R26–R31, R34–R36)
+- [ ] S66 งาน Low ของตัวติดตั้ง/OS: `SetShellVarContext`, log rotation, single-instance, UNC path, export hash ระหว่าง copy, path `msiexec` (R39–R41)
+- [ ] S67 งาน Low ของหน้าจอ + accessibility (R43–R50)
+- [ ] S68 ทำเอกสาร/กระบวนการให้ตรงกับความจริง: RULES รวม `cargo test`/clippy, ลบคำสั่งที่ยังไม่ทดสอบ, รูปแบบ WORKLOG, ปิด `S44b`, รายการตัวอัปเดต, `docs/02`–`04`, `AGENTS.md`, README (R53)
+
+### Phase 4 — ระยะยาว
+
+- [ ] S69 refactor + test infra: แยก `App.jsx` เป็น hooks, แยก `recorder.rs`/`commands.rs`, ย้ายตรรกะล้วนออกจาก `cfg(windows)`, ESLint `react-hooks`, component test, ลบโค้ดที่ไม่ได้ใช้ (R24, R56)
+- [ ] S70 อัปเกรด dependency: `axum` 0.8, `windows` 0.62, `directories` 6, pin Tauri `~2.13`, crate `hmac` (R54)
+- [ ] S71 ตัดสินใจเรื่องความเป็นส่วนตัวของ repo สาธารณะ (R55; D7)
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย

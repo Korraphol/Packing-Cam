@@ -43,6 +43,11 @@ export function getScanBannerState({ phase, activeOrder, queuedOrder }) {
   }
 }
 
+function combineNotice(primary, secondary) {
+  if (primary && secondary) return `${primary} · ${secondary}`
+  return primary || secondary || ''
+}
+
 export function createScanController({
   startRecording,
   stopRecording,
@@ -63,14 +68,36 @@ export function createScanController({
     lastVideo: null,
   }
 
+  let syncEpoch = 0
+  let lastStopCode = ''
+  let lastStopAt = 0
+
   function emit() {
     onStateChange({ ...state })
   }
 
   function update(patch) {
+    const prevPhase = state.phase
+    const prevOrder = state.activeOrder
     state = { ...state, ...patch }
+    if (state.phase !== prevPhase || state.activeOrder !== prevOrder) {
+      syncEpoch += 1
+    }
     emit()
     return { ...state }
+  }
+
+  function getSyncEpoch() {
+    return syncEpoch
+  }
+
+  function isDuplicateStopScan(code) {
+    return Boolean(
+      code &&
+        lastStopCode &&
+        code === lastStopCode &&
+        now() - lastStopAt < debounceMs,
+    )
   }
 
   function setReady(ready) {
@@ -90,8 +117,19 @@ export function createScanController({
     return update({ lastVideo })
   }
 
-  function syncFromRuntimeInfo(info) {
-    const active = info?.activeRecording
+  function cancelQueuedOrder() {
+    if (!state.queuedOrder) return { ...state }
+    const cancelled = state.queuedOrder
+    return update({
+      queuedOrder: '',
+      notice: `ยกเลิกออเดอร์ที่รอ (${cancelled}) แล้ว`,
+    })
+  }
+
+  function applyActiveRecording(active, { force = false } = {}) {
+    if (!force && (state.phase === 'stopping' || state.phase === 'starting')) {
+      return { ...state }
+    }
     if (active && typeof active.order === 'string' && active.order) {
       return update({
         phase: 'recording',
@@ -110,116 +148,76 @@ export function createScanController({
     return { ...state }
   }
 
+  function syncActiveRecording(activeRec, requestEpoch) {
+    if (typeof requestEpoch === 'number' && requestEpoch !== syncEpoch) {
+      return { ...state }
+    }
+    return applyActiveRecording(activeRec, { force: false })
+  }
+
+  function syncFromRuntimeInfo(info, requestEpoch) {
+    return syncActiveRecording(info?.activeRecording ?? null, requestEpoch)
+  }
+
   async function reconcileFromBackend() {
     if (typeof getRuntimeInfo !== 'function') return false
+    const reqEpoch = syncEpoch
     try {
       const info = await getRuntimeInfo()
-      syncFromRuntimeInfo(info)
+      if (syncEpoch !== reqEpoch) {
+        return state.phase === 'recording'
+      }
+      applyActiveRecording(info?.activeRecording ?? null, { force: true })
       return Boolean(info?.activeRecording?.order)
     } catch {
       return false
     }
   }
 
-  async function stopRecordingNow() {
-    if (state.phase !== 'recording') {
-      return { ...state }
-    }
-    update({
-      phase: 'stopping',
-      notice: '',
-    })
-
+  function fireOnClipSaved(video) {
     try {
-      const video = await stopRecording()
-      const nextQueued = state.queuedOrder
-      update({
+      Promise.resolve(onClipSaved(video)).catch(() => {})
+    } catch {
+      // Refresh errors are handled by caller; never block scan transitions.
+    }
+  }
+
+  async function startOrderNow(code, { initialNotice = '', extraPatch = {} } = {}) {
+    if (!state.ready) {
+      return update({
+        ...extraPatch,
         phase: 'idle',
         activeOrder: '',
         startedAt: 0,
         queuedOrder: '',
-        lastVideo: video ?? state.lastVideo,
-        error: '',
-        notice: '',
-      })
-      await onClipSaved(video)
-      if (nextQueued) {
-        if (state.ready) {
-          await submitScan(nextQueued)
-        } else {
-          update({
-            error: `บันทึกคลิปเสร็จแล้ว แต่กล้องยังไม่พร้อมเริ่ม ${nextQueued} — กรุณาสแกนอีกครั้ง`,
-          })
-        }
-      }
-    } catch (err) {
-      const msg = err?.message || String(err)
-      const stillRecording = await reconcileFromBackend()
-      if (stillRecording) {
-        update({
-          queuedOrder: '',
-          error: `จบคลิปไม่สำเร็จ: ${msg}`,
-        })
-      } else {
-        update({
-          phase: 'idle',
-          activeOrder: '',
-          startedAt: 0,
-          queuedOrder: '',
-          error: msg,
-        })
-      }
-    }
-    return { ...state }
-  }
-
-  async function submitScan(rawValue) {
-    const code = String(rawValue ?? '').trim()
-    if (!code) return { ...state }
-
-    if (state.phase === 'starting') {
-      return update({
-        notice: 'กำลังเริ่มบันทึก กรุณารอสักครู่',
+        error: extraPatch.notReadyError || 'กล้องยังไม่พร้อม — รอสักครู่แล้วลองใหม่',
       })
     }
 
-    if (state.phase === 'stopping') {
-      return update({
-        queuedOrder: code,
-        notice: `กำลังบันทึกไฟล์ — จะเริ่มบันทึก ${code} อัตโนมัติเมื่อบันทึกเสร็จ`,
-      })
-    }
-
-    if (state.phase === 'recording') {
-      if (code === state.activeOrder && now() - state.startedAt < debounceMs) {
-        return update({
-          notice: `สแกนซ้ำเร็วเกินไป — ยังคงบันทึก ${state.activeOrder} ต่อ (สแกนอีกครั้งหลัง 1.5 วินาที หรือกดปุ่ม จบคลิป)`,
-        })
-      }
-      return stopRecordingNow()
-    }
-
-    if (!state.ready) {
-      return update({
-        error: 'กล้องยังไม่พร้อม — รอสักครู่แล้วลองใหม่',
-      })
-    }
-
-    update({
+    const startPatch = {
+      ...extraPatch,
       phase: 'starting',
       activeOrder: code,
+      startedAt: 0,
+      queuedOrder: '',
       error: '',
-      notice: '',
-    })
+      notice: initialNotice,
+    }
+    delete startPatch.notReadyError
+    update(startPatch)
 
     try {
       await startRecording(code)
+      if (code !== lastStopCode) {
+        lastStopCode = ''
+        lastStopAt = 0
+      }
       return update({
         phase: 'recording',
         activeOrder: code,
         startedAt: now(),
         error: '',
-        notice: '',
+        notice: initialNotice,
       })
     } catch (err) {
       const msg = err?.message || String(err)
@@ -238,6 +236,147 @@ export function createScanController({
     }
   }
 
+  async function stopRecordingNow({ stopNotice = '' } = {}) {
+    if (state.phase !== 'recording') {
+      return { ...state }
+    }
+    const stoppingOrder = state.activeOrder
+    lastStopCode = stoppingOrder
+    lastStopAt = now()
+
+    update({
+      phase: 'stopping',
+      notice: stopNotice,
+    })
+
+    try {
+      const video = await stopRecording()
+      const nextQueued = state.queuedOrder
+      const savedLastVideo = video ?? state.lastVideo
+
+      if (nextQueued) {
+        if (state.ready) {
+          // Transition directly stopping -> starting without exposing an idle gap,
+          // and start the queued order BEFORE refreshing lists (without awaiting refresh).
+          const startPromise = startOrderNow(nextQueued, {
+            extraPatch: { lastVideo: savedLastVideo },
+          })
+          fireOnClipSaved(video)
+          return await startPromise
+        }
+
+        update({
+          phase: 'idle',
+          activeOrder: '',
+          startedAt: 0,
+          queuedOrder: '',
+          lastVideo: savedLastVideo,
+          error: `บันทึกคลิปเสร็จแล้ว แต่กล้องยังไม่พร้อมเริ่ม ${nextQueued} — กรุณาสแกนอีกครั้ง`,
+          notice: '',
+        })
+        fireOnClipSaved(video)
+        return { ...state }
+      }
+
+      // Preserve any notice set during stopping (e.g. D3 new-code warning, R4 duplicate-stop notice,
+      // or cancelled-queue confirmation) instead of wiping it to ''.
+      const finalNotice = state.notice || stopNotice
+      update({
+        phase: 'idle',
+        activeOrder: '',
+        startedAt: 0,
+        queuedOrder: '',
+        lastVideo: savedLastVideo,
+        error: '',
+        notice: finalNotice,
+      })
+      fireOnClipSaved(video)
+    } catch (err) {
+      const msg = err?.message || String(err)
+      lastStopCode = ''
+      lastStopAt = 0
+      const stillRecording = await reconcileFromBackend()
+      if (stillRecording) {
+        update({
+          queuedOrder: '',
+          notice: '',
+          error: `จบคลิปไม่สำเร็จ: ${msg}`,
+        })
+      } else {
+        update({
+          phase: 'idle',
+          activeOrder: '',
+          startedAt: 0,
+          queuedOrder: '',
+          notice: '',
+          error: msg,
+        })
+      }
+    }
+    return { ...state }
+  }
+
+  async function submitScan(rawValue, { notice: preNotice = '' } = {}) {
+    const code = String(rawValue ?? '').trim()
+    if (!code) return { ...state }
+
+    if (state.phase === 'starting') {
+      return update({
+        notice: combineNotice('กำลังเริ่มบันทึก กรุณารอสักครู่', preNotice),
+      })
+    }
+
+    if (state.phase === 'stopping') {
+      if (isDuplicateStopScan(code)) {
+        return update({
+          notice: combineNotice(`สแกนซ้ำ — ข้ามรหัสที่เพิ่งสั่งจบ (${code})`, preNotice),
+        })
+      }
+      return update({
+        queuedOrder: code,
+        notice: combineNotice(
+          `กำลังบันทึกไฟล์ — จะเริ่มบันทึก ${code} อัตโนมัติเมื่อบันทึกเสร็จ`,
+          preNotice,
+        ),
+      })
+    }
+
+    if (state.phase === 'recording') {
+      if (code === state.activeOrder) {
+        if (now() - state.startedAt < debounceMs) {
+          return update({
+            notice: combineNotice(
+              `สแกนซ้ำเร็วเกินไป — ยังคงบันทึก ${state.activeOrder} ต่อ (สแกนอีกครั้งหลัง 1.5 วินาที หรือกดปุ่ม จบคลิป)`,
+              preNotice,
+            ),
+          })
+        }
+        return stopRecordingNow({ stopNotice: preNotice })
+      }
+
+      // Owner decision D3 (R7): different order code scanned while recording ->
+      // stop current recording and warn operator to scan the new code again (do NOT auto-queue).
+      const d3Notice = `หยุดคลิป ${state.activeOrder} แล้ว — กรุณาสแกน ${code} อีกครั้งเพื่อเริ่มอัดใหม่`
+      return stopRecordingNow({ stopNotice: combineNotice(d3Notice, preNotice) })
+    }
+
+    // phase === 'idle'
+    if (isDuplicateStopScan(code)) {
+      return update({
+        notice: combineNotice(`สแกนซ้ำ — ข้ามรหัสที่เพิ่งสั่งจบ (${code})`, preNotice),
+      })
+    }
+
+    if (!state.ready) {
+      return update({
+        error: 'กล้องยังไม่พร้อม — รอสักครู่แล้วลองใหม่',
+        notice: preNotice,
+      })
+    }
+
+    return startOrderNow(code, { initialNotice: preNotice })
+  }
+
   function handleAutoStopped({ reasonText = '', video = null, error = '' } = {}) {
     const nextNotice = video ? `${reasonText} — บันทึกคลิป ${video.order} แล้ว` : ''
     const nextError = error ? `${reasonText}: ${error}` : state.error
@@ -254,10 +393,13 @@ export function createScanController({
 
   return {
     getState: () => ({ ...state }),
+    getSyncEpoch,
     setReady,
     setError,
     setNotice,
     setLastVideo,
+    cancelQueuedOrder,
+    syncActiveRecording,
     syncFromRuntimeInfo,
     submitScan,
     stopRecordingNow,

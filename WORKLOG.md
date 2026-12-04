@@ -683,3 +683,56 @@
 - **ตรวจ Secret / Password / Key ก่อนเปิด Public:** สแกนทั้ง working tree และประวัติ git ทั้งหมด ไม่พบ secret, token, password, private key, ใบรับรอง (`.pfx`/`.cer`) หรือไฟล์สื่อ/ข้อมูลลูกค้าจริงหลุดใน repo (ไฟล์ประวัติ `server/license-public.pem` เป็นเฉพาะ Ed25519 public key และ credential จำลองมีอยู่เฉพาะใน unit test)
 - **Open Source License (MIT, ภาษาอังกฤษ):** อัปเดต `LICENSE` (MIT License มาตรฐาน), `src-tauri/LICENSE.rtf` (MIT License + ประกาศ Third-Party & FFmpeg LGPL-2.1-or-later สำหรับตัวติดตั้ง Windows), `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `LicenseModal.jsx`, `AppMaintenanceSettings.jsx`, `README.md` และสร้าง `THIRD_PARTY_NOTICES.md` ใหม่ ณ `v1.0.14` (Rust crates 321 แพ็กเกจ + npm UI 4 แพ็กเกจ)
 - **ปรับเวอร์ชันเป็น `v1.0.14`:** รวมฟีเจอร์จัดเก็บไฟล์แยกเดือน/วันที่แบบกล้องวงจรปิด + ปฏิทิน, ระบบอัปเดตในตัวโปรแกรม 1 คลิก (รองรับทั้ง Public และ Private Repo + async I/O + Win32 spawn hardening), และแก้ CI FFmpeg mirror auth บน Windows
+
+## [2026-12-04] Claude Code | รีวิวรวมทุกด้าน รอบ 8 (v1.0.14 @ `65ebdd0`) + แผนปรับปรุง — รายงานเสร็จ, ยังไม่ได้แก้โค้ด
+
+- เพิ่ม `docs/12-full-review-and-improvement-plan.md`: รีวิว 5 ด้าน (recorder/overlay, DB/integrity/retention/config, IPC/updater/uninstall/NSIS, React UI, CI/dependency/license/เอกสาร) → ข้อค้นพบ `R1–R58` (High 6, Medium 18, Low 30, Info 4) พร้อมแผน Phase 0–4 และการตัดสินใจที่รอเจ้าของโปรเจกต์ (D1–D7)
+- High ที่ตรวจซ้ำกับโค้ดจริงแล้ว: ตัวอัปเดตไม่ตรวจผู้เซ็น + v1.0.14 ไม่ได้เซ็น (R1), reconcile นำเข้า `.mp4` ใดก็ได้ที่ลึก 2–3 ชั้นแล้ว retention ลบทิ้ง (R2), ล้างคลิปตอนดิสก์ต่ำไม่มีอายุขั้นต่ำ (R3), สแกนซ้ำตอนจบคลิปทำให้อัดผิดออเดอร์ (R4), ข้ามการตรวจลายเซ็น record/audit ได้ด้วยการแก้ SQLite (R5), ผลจบคลิปถูกทิ้งเมื่อหมดเวลา (R6)
+- เพิ่มรายการ `S50–S71` ใน `TODO.md`
+- หลักฐานผลรันจริง (macOS, Node v26.13.1, Rust 1.100.0):
+  - `npm ci --ignore-scripts` — 0 vulnerabilities · `npm test` — 36 passed, 0 failed · `npm audit --audit-level=high` — 0 vulnerabilities · `npm run build` — passed (JS 329.04 kB)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 59 passed, 0 failed · `cargo clippy --locked --all-targets -- -D warnings` — passed · `cargo xwin clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed
+  - สคริปต์ Node ขับ `createScanController` ตัวจริงกับ IPC จำลอง: ยืนยันบั๊กการสแกน 5 ฉาก (ภาคผนวก A ใน `docs/12`)
+  - `gh` (อ่านอย่างเดียว): release run และ CI run ของ v1.0.14 ผ่าน แต่ job `sign-and-bundle` ไม่มี PFX → ตัวติดตั้งไม่ได้เซ็น; Environment `windows-signing` และ `main` ไม่มี protection
+- **ไม่ได้รัน:** Windows 10/11 จริง (กล้อง/สแกนเนอร์/ติดตั้ง), `cargo audit` บนเครื่อง; **ไม่ได้ commit**
+
+
+## [2026-12-04] Antigravity | แก้ไขตาม docs/12 (Phase 0–1 + CI smoke test: S50–S62) — ผ่าน (ยังไม่ได้ทดสอบบน Windows จริง)
+
+- **Updater, IPC, Uninstaller & NSIS (`S50`, `S59`, `S60` — `updater.rs`, `commands.rs`, `uninstall.rs`, `nsis/hooks.nsh`, `Cargo.toml`, `docs/03-api.md`):**
+  - ผูก compile-time signer thumbprint (`PACKING_CAM_SIGNER_THUMBPRINT` รองรับ SHA-1/SHA-256) + ตรวจ Windows Authenticode (`WinVerifyTrust` + leaf cert thumbprint constant-time) และเปิดไฟล์ล็อก `FILE_SHARE_READ` ตลอด hash→verify→spawn (`R1`, `R18`); ปิดการติดตั้งอัปเดตในโปรแกรมเมื่อยังไม่ได้ผูกใบรับรอง (`inAppUpdateEnabled: false`) และล็อก `updateRepo` เป็น read-only (`D1`, `D2`)
+  - อัปเดต config แบบ transactional (`update_config_transactionally`: บันทึก clone ลง `config.json` สำเร็จก่อนค่อยสลับในหน่วยความจำ, `R17`), เพิ่ม `diskTotalBytes`, `configLoadDegraded`, `configLoadError` ใน `RuntimeInfo`, บล็อก `export_video_as` เมื่อ `sha256` ว่างหรือลายเซ็น `Invalid` (`R5`)
+  - เปลี่ยน download timeout เป็น `connect_timeout(30s)` + `read_timeout(60s)` (`R19`), จำกัดขนาดคำตอบ JSON/checksums + `without_url()` (`R42`), เพิ่ม `ShutdownGuard` ที่ซิงก์กับ `CameraEngine::set_shutting_down` และ teardown หลังเปิด installer/uninstaller สำเร็จเท่านั้น (`R33`), บังคับ MSI `/norestart` และห้าม fallback ข้าม NSIS↔MSI (`R37`), และลบ `update-token.bin` + `updates/` ใน NSIS `POSTUNINSTALL` (`R38`)
+- **Recorder Engine & Windows Shutdown (`S54`, `S57`, `S58` — `recorder.rs`, `lib.rs`, `commands.rs`):**
+  - เขียน sidecar `<final_stem>.pcam-meta.json` (`order_code`/`operator`/`station`/`started_at`) แบบ atomic และลบเฉพาะหลัง `db.insert_video` สำเร็จ; เส้นทางที่ `stop_recording` หมดเวลาจะส่งต่อ `"packing-cam-finalize"` worker คำนวณ SHA-256 และบันทึก DB ไม่ทิ้งคลิป (`R6`)
+  - ย้าย SHA-256 ออกจาก capture thread, แนบ `deadline` ให้คำสั่งกล้อง, เพิ่ม Win32 subclass (`WM_QUERYENDSESSION` คืน `0` ขณะอัด/finalize, `WM_ENDSESSION` flush finalize-only) (`R12`, `R13`)
+  - ปรับการเลือกโหมดกล้อง USB ให้บังคับเกณฑ์ FPS ขั้นต่ำก่อนความละเอียด, คงเศษส่วน `fps_num/fps_den` (29.97/59.94), คัดลอก native `IMFMediaType` ด้วย `CopyAllItems`, รวม `input_stride` และ auto-stop เมื่อ format เปลี่ยน (`R10`, `R11`, `R32`)
+- **Database, Integrity, Retention & Config (`S51`, `S52`, `S55`, `S59` — `db.rs`, `integrity.rs`, `retention.rs`, `config.rs`):**
+  - จำกัด reconcile เฉพาะโครงสร้างโฟลเดอร์ของแอป (`YYYY-MM_<Month>/YYYY-MM-DD`, `YYYY/MM/DD`) + `parse_clip_file_stem` ที่เข้มงวด และอ่าน `.pcam-meta.json` กู้ข้อมูลครบถ้วน (`R2`, `R6`)
+  - เสริม low-disk cleanup (`R3`, `D5`): เฉพาะ volume เดียวกัน (`is_same_volume`), อายุ ≥ 3 วันและไม่ลบคลิปวันนี้, เพดาน 50 คลิป/รอบ, และหยุดเมื่อพื้นที่ไม่เพิ่ม
+  - Schema v3: `app_meta` ลงนามเก็บ `signing_cutoff_id`, empty MAC หลัง cutoff / unknown `key_id` = `Invalid`, เก็บกุญแจเก่าใน `record-keyring.bin`, retry I/O ก่อนตัดสินใจหมุนกุญแจ, ตรวจ MAC แถว `pin`/`unpin` แบบ fail-safe, คอลัมน์ `deleting = 1` กัน pin race (`R5`, `R15`, `R16`)
+  - retry อ่าน/stat `config.json` และเข้าโหมด `load_degraded` บล็อก `save()` เพื่อไม่ทับไฟล์ตั้งค่าเดิม (`R25`)
+- **Frontend UI & Scan Machine (`S50`, `S52`, `S53`, `S55`, `S56` — `src/`):**
+  - แก้ `scanMachine.js` ครบทั้ง 5 ฉากภาคผนวก A (กันสแกนซ้ำใน `stopping`/`idle`, เริ่มคิวก่อน refresh แบบเริ่มอย่างเดียว, D3 stop+warn ไม่ออโต้คิวเมื่อสแกนรหัสใหม่ระหว่างอัด, sync epoch, ปุ่มยกเลิกออเดอร์ที่รอ)
+  - เพิ่ม `src/lib/kedmanee.js` แปลงแป้นพิมพ์ไทย → QWERTY อัตโนมัติพร้อมแจ้งเตือนและตรวจ CapsLock/inverted-case (`D4`)
+  - อัปเดต UI `AppMaintenanceSettings.jsx`, `SettingsView.jsx`, `recordingStatus.js`, `updateStatus.js`, `tauriMock.js` สำหรับ D1/D2, คำเตือนเกณฑ์ลบดิสก์ S52, `configLoadDegraded`, และสถานะลายเซ็น/auto-stop ใหม่ (คง Strict CSP — `grep style= src/` = 0)
+- **CI/Release & Docs (`S50`, `S61`, `S62` — `.github/workflows/*.yml`, `.cargo/audit.toml`, `docs/05-self-signed-code-signing.md`, `TODO.md`):**
+  - แยกขั้นตอนเซ็นใน `sign-and-bundle` เป็น 3 ขั้นตอนปลอด PFX ระหว่าง `tauri bundle`, ใช้ `--locked` ทุก step, ย้าย ignore ไป `.cargo/audit.toml` + pin `cargo-audit =0.22.2` + `--deny unsound --deny yanked`, ตรวจเวอร์ชันตรงกันบน tag `v*`, สร้าง Draft release, เพิ่ม `tauri build --no-bundle -- --locked` ใน `ci.yml`, และเพิ่ม job `smoke-test-windows` ทดสอบ `.exe` + `.msi`
+- **หลักฐานผลรันจริง (macOS, Rust + Node):**
+  - `npm test` — 55 passed, 0 failed
+  - `npm run build` — passed (63 modules, `dist/assets/index-DUvR6jvW.css` 32.46 kB, `dist/assets/index-ky_g4KMT.js` 339.45 kB)
+  - `grep -rn 'style=' src/` — 0 matches (Strict CSP)
+  - `ruby -ryaml` (`.github/workflows/ci.yml`, `.github/workflows/build-windows.yml`) + `python3 tomllib` (`.cargo/audit.toml`) — OK
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `PACKING_CAM_SIGNER_THUMBPRINT=0123456789abcdef0123456789abcdef01234567 cargo test --manifest-path src-tauri/Cargo.toml --locked updater::tests` — 12 passed, 0 failed
+- **ไม่ได้รัน:** ทดสอบรันจริงบน Windows 10/11 (กล้อง USB/CCTV, `WinVerifyTrust`, `WM_QUERYENDSESSION`, ติดตั้ง `.exe`/`.msi` → `S63`) และตั้งค่า GitHub Admin UI ของ `S61` (เจ้าของโปรเจกต์); **ไม่ได้ commit**
+
+## [2026-12-04] Antigravity | release: v1.0.15 — ผ่าน
+- ปรับเวอร์ชันจาก `1.0.14` → `1.0.15` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`
+- ผลรันหลังปรับเวอร์ชัน:
+  - `npm test` — 55 passed, 0 failed
+  - `npm run build` — passed (63 modules, `dist/assets/index-DUvR6jvW.css` 32.46 kB, `dist/assets/index-ky_g4KMT.js` 339.45 kB)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
+- เตรียม commit และ tag `v1.0.15` บน `main` เพื่อสร้าง Draft Release ผ่าน `.github/workflows/build-windows.yml`

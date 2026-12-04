@@ -11,9 +11,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -53,13 +58,25 @@ jobs:
       - name: Audit Rust dependencies
         shell: pwsh
         run: |
-          if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) {
-            cargo install --locked cargo-audit
+          $expectedAuditVersion = '0.22.2'
+          $currentAuditVersion = ''
+          if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
+            $currentAuditVersion = ((cargo audit --version) -replace '^cargo-audit\s+', '').Trim()
           }
-          cargo audit -f src-tauri/Cargo.lock --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
+          if ($currentAuditVersion -ne $expectedAuditVersion) {
+            cargo install --locked --force cargo-audit --version "=$expectedAuditVersion"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo audit -f src-tauri/Cargo.lock --deny unsound --deny yanked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Build Windows binary (no bundle, verify full link)
+        shell: bash
+        run: |
+          npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked

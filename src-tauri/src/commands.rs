@@ -1,8 +1,8 @@
 use crate::config::{
-    build_video_rel_path, default_update_repo, disk_free_bytes, ensure_dir_writable, logs_dir,
-    rename_with_retry, resolve_safe_video_path, updates_dir, validate_cctv_url,
-    validate_github_repo, validate_video_dir, validate_work_url, AppConfig,
-    MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT, MAX_RETENTION_DAYS,
+    build_video_rel_path, disk_free_bytes, disk_total_bytes, ensure_dir_writable, logs_dir,
+    rename_with_retry, resolve_safe_video_path, updates_dir, validate_cctv_url, validate_video_dir,
+    validate_work_url, AppConfig, MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT,
+    MAX_RETENTION_DAYS,
 };
 use crate::db::{
     record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoCalendarDto,
@@ -10,14 +10,16 @@ use crate::db::{
 };
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::{
-    compute_file_sha256, ActiveRecordingInfo, ActualCameraFormat, CameraConfig, CameraDevice,
-    CameraEngine, CompletedRecording, RecordingMeta,
+    compute_file_sha256, remove_recording_sidecar_for_completed, ActiveRecordingInfo,
+    ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine, CompletedRecording,
+    RecordingMeta,
 };
 use crate::retention::count_recovered_files;
 use crate::uninstall::{detect_uninstall_target, spawn_uninstaller};
 use crate::updater::{
-    check_latest_release, clear_update_token, download_verified_installer, has_update_token,
-    load_update_token, save_update_token, spawn_update_installer, UpdateCheckResult,
+    check_latest_release, clear_update_token, download_verified_installer,
+    ensure_matching_installer_kind, has_update_token, in_app_update_enabled, load_update_token,
+    require_pinned_signer_thumbprint, save_update_token, spawn_update_installer, UpdateCheckResult,
     UpdateProgressEvent,
 };
 use chrono::Local;
@@ -32,6 +34,49 @@ use tauri::{
 };
 
 const MIN_FREE_DISK_BYTES: u64 = 500 * 1024 * 1024;
+const HANDOFF_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// App-level shutdown guard (R33): once update/uninstall handoff begins, new recordings
+/// and camera starts are rejected until shutdown completes or UAC is cancelled.
+static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+struct ShutdownGuard {
+    active: bool,
+    engine: Option<Arc<CameraEngine>>,
+}
+
+impl ShutdownGuard {
+    fn try_acquire(engine: Option<Arc<CameraEngine>>) -> Result<Self, String> {
+        if APP_SHUTTING_DOWN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้งอยู่แล้ว".to_string());
+        }
+        if let Some(ref eng) = engine {
+            eng.set_shutting_down(true);
+        }
+        Ok(Self {
+            active: true,
+            engine,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(ref eng) = self.engine {
+                eng.set_shutting_down(false);
+            }
+            APP_SHUTTING_DOWN.store(false, Ordering::Release);
+        }
+    }
+}
 
 pub struct AppState {
     pub config: Arc<Mutex<AppConfig>>,
@@ -57,6 +102,7 @@ pub struct RuntimeInfo {
     pub video_dir: String,
     pub retention_days: u32,
     pub disk_free_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
     pub work_url: String,
     pub allowed_work_hosts: Vec<String>,
     pub camera_source: String,
@@ -65,6 +111,10 @@ pub struct RuntimeInfo {
     pub auto_cleanup_min_free_gb: u32,
     pub update_repo: String,
     pub has_update_token: bool,
+    pub in_app_update_enabled: bool,
+    pub update_repo_read_only: bool,
+    pub config_load_degraded: bool,
+    pub config_load_error: Option<String>,
     pub recovered_files: usize,
     pub log_dir: String,
     pub active_recording: Option<ActiveRecordingInfo>,
@@ -157,6 +207,15 @@ impl AppState {
             .map_err(|_| "config lock poisoned".to_string())
     }
 
+    pub fn is_shutting_down(&self) -> bool {
+        APP_SHUTTING_DOWN.load(Ordering::Acquire) || self.engine.is_shutting_down()
+    }
+
+    pub fn set_shutting_down(&self, value: bool) {
+        APP_SHUTTING_DOWN.store(value, Ordering::Release);
+        self.engine.set_shutting_down(value);
+    }
+
     fn resolve_db_video_path(&self, file: &str) -> Result<(VideoRecord, PathBuf), String> {
         let rel = file.strip_prefix("videos/").unwrap_or(file);
         let clean = sanitize_rel_video_path(rel)
@@ -187,6 +246,7 @@ fn build_runtime_info(
         video_dir: cfg.video_dir.to_string_lossy().to_string(),
         retention_days: cfg.retention_days,
         disk_free_bytes: disk_free_bytes(&cfg.video_dir),
+        disk_total_bytes: disk_total_bytes(&cfg.video_dir),
         recovered_files: count_recovered_files(&cfg.video_dir),
         work_url: cfg.work_url,
         allowed_work_hosts: cfg.allowed_work_hosts,
@@ -196,6 +256,10 @@ fn build_runtime_info(
         auto_cleanup_min_free_gb: cfg.auto_cleanup_min_free_gb,
         update_repo: cfg.update_repo,
         has_update_token: has_update_token(),
+        in_app_update_enabled: in_app_update_enabled(),
+        update_repo_read_only: true,
+        config_load_degraded: cfg.load_degraded,
+        config_load_error: cfg.load_error,
         log_dir: logs_dir().to_string_lossy().to_string(),
         active_recording,
     }
@@ -225,6 +289,7 @@ pub fn persist_completed(
             completed.write_errors
         );
     }
+    let completed_for_sidecar = completed.clone();
     let inserted = state
         .db
         .insert_video(&NewVideo {
@@ -248,6 +313,9 @@ pub fn persist_completed(
                 completed.rel_path
             )
         })?;
+    // S54 (R6): Remove `<final_stem>.pcam-meta.json` ONLY after DB insert succeeds;
+    // keep it on disk on insert failure so reconcile restores full metadata.
+    remove_recording_sidecar_for_completed(&completed_for_sidecar);
     Ok(state.map_record(inserted))
 }
 
@@ -352,7 +420,10 @@ pub async fn start_camera(
     source_type: Option<String>,
     cctv_url: Option<String>,
 ) -> Result<ActualCameraFormat, String> {
-    if state.engine.is_recording() {
+    if state.is_shutting_down() {
+        return Err("โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้ง".to_string());
+    }
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปก่อนเปลี่ยนกล้องหรือความละเอียด".to_string());
     }
     if width != 0 && !(160..=4096).contains(&width) {
@@ -403,7 +474,7 @@ pub async fn stop_camera(
     state: State<'_, AppState>,
     expected_gen: Option<u64>,
 ) -> Result<(), String> {
-    if state.engine.is_recording() {
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปก่อนปิดกล้อง".to_string());
     }
     let engine = state.engine.clone();
@@ -417,6 +488,11 @@ pub async fn start_recording(
     operator: String,
     station: String,
 ) -> Result<(), String> {
+    if state.is_shutting_down() {
+        return Err(
+            "โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้ง ไม่สามารถเริ่มอัดคลิปใหม่ได้".to_string(),
+        );
+    }
     let trimmed_order = order.trim().to_string();
     if trimmed_order.is_empty() {
         return Err("ต้องระบุเลขออเดอร์".to_string());
@@ -431,6 +507,12 @@ pub async fn start_recording(
     let cfg = state.config_snapshot()?;
     let engine = state.engine.clone();
     run_blocking(move || {
+        if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
+            return Err(
+                "โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้ง ไม่สามารถเริ่มอัดคลิปใหม่ได้"
+                    .to_string(),
+            );
+        }
         if let Some(free) = disk_free_bytes(&cfg.video_dir) {
             if free < MIN_FREE_DISK_BYTES {
                 return Err(
@@ -635,6 +717,23 @@ pub fn validate_export_destination(source_path: &Path, dest: &Path) -> Result<()
     Ok(())
 }
 
+/// R5: Blocks export if record signature is `Invalid` or if `sha256` is missing/empty.
+pub fn validate_export_integrity_fields(sig: RecordSignature, sha256: &str) -> Result<(), String> {
+    if sig == RecordSignature::Invalid {
+        return Err(
+            "ไม่สามารถส่งออก: ข้อมูลคลิปในฐานข้อมูลถูกแก้ไขนอกโปรแกรม (ลายเซ็น record ไม่ถูกต้อง)"
+                .to_string(),
+        );
+    }
+    if sha256.trim().is_empty() {
+        return Err(
+            "ไม่สามารถส่งออก: คลิปนี้ไม่มีค่า SHA-256 ในฐานข้อมูล จึงไม่สามารถยืนยันความถูกต้องได้"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn export_video_as(
     app: tauri::AppHandle,
@@ -642,25 +741,18 @@ pub async fn export_video_as(
     file: String,
 ) -> Result<Option<String>, String> {
     let (rec, source_path) = state.resolve_db_video_path(&file)?;
-    if state.db.record_signature(&rec) == RecordSignature::Invalid {
-        return Err(
-            "ไม่สามารถส่งออก: ข้อมูลคลิปในฐานข้อมูลถูกแก้ไขนอกโปรแกรม (ลายเซ็น record ไม่ถูกต้อง)"
-                .to_string(),
-        );
-    }
+    validate_export_integrity_fields(state.db.record_signature(&rec), &rec.sha256)?;
     let default_name = source_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("packing-clip.mp4")
         .to_string();
 
-    if !rec.sha256.trim().is_empty() {
-        let check_path = source_path.clone();
-        let expected = rec.sha256.clone();
-        let actual = run_blocking(move || compute_file_sha256(&check_path)).await?;
-        if !actual.eq_ignore_ascii_case(&expected) {
-            return Err("ไม่สามารถส่งออก: ค่า SHA-256 ของไฟล์ไม่ตรงกับที่บันทึกไว้".to_string());
-        }
+    let check_path = source_path.clone();
+    let expected = rec.sha256.clone();
+    let actual = run_blocking(move || compute_file_sha256(&check_path)).await?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err("ไม่สามารถส่งออก: ค่า SHA-256 ของไฟล์ไม่ตรงกับที่บันทึกไว้".to_string());
     }
 
     let parent_win = app.get_window("main");
@@ -838,13 +930,34 @@ pub async fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
     .await
 }
 
+/// S59 (R17): Mutates a clone of `AppConfig`, persists it via `save_fn` first,
+/// and commits to the shared in-memory `Mutex<AppConfig>` ONLY after save succeeds.
+fn update_config_transactionally<F, S>(
+    config_arc: &Mutex<AppConfig>,
+    mutate: F,
+    save_fn: S,
+) -> Result<AppConfig, String>
+where
+    F: FnOnce(&mut AppConfig) -> Result<(), String>,
+    S: FnOnce(&AppConfig) -> Result<(), String>,
+{
+    let mut guard = config_arc
+        .lock()
+        .map_err(|_| "config lock poisoned".to_string())?;
+    let mut next_cfg = guard.clone();
+    mutate(&mut next_cfg)?;
+    save_fn(&next_cfg)?;
+    *guard = next_cfg.clone();
+    Ok(next_cfg)
+}
+
 #[tauri::command]
 pub async fn set_video_dir(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<RuntimeInfo, String> {
-    if state.engine.is_recording() {
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนโฟลเดอร์เก็บวิดีโอ".to_string());
     }
     let requested = PathBuf::from(path.trim());
@@ -858,14 +971,15 @@ pub async fn set_video_dir(
     let (next_dir, info) = run_blocking(move || {
         let dir = validate_video_dir(&requested)?;
         ensure_dir_writable(&dir)?;
-        let snapshot = {
-            let mut cfg = config_arc
-                .lock()
-                .map_err(|_| "config lock poisoned".to_string())?;
-            cfg.video_dir = dir.clone();
-            cfg.save()?;
-            cfg.clone()
-        };
+        let dir_for_cfg = dir.clone();
+        let snapshot = update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                cfg.video_dir = dir_for_cfg;
+                Ok(())
+            },
+            AppConfig::save,
+        )?;
         if let Ok(mut guard) = video_dir_arc.write() {
             *guard = dir.clone();
         }
@@ -894,19 +1008,19 @@ pub async fn set_work_url(state: State<'_, AppState>, url: String) -> Result<Run
     let active_recording = state.engine.active_recording();
 
     run_blocking(move || {
-        let snapshot = {
-            let mut cfg = config_arc
-                .lock()
-                .map_err(|_| "config lock poisoned".to_string())?;
-            if trimmed.is_empty() {
-                cfg.work_url = String::new();
-            } else {
-                let parsed = validate_work_url(&trimmed, &cfg.allowed_work_hosts)?;
-                cfg.work_url = parsed.to_string();
-            }
-            cfg.save()?;
-            cfg.clone()
-        };
+        let snapshot = update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                if trimmed.is_empty() {
+                    cfg.work_url = String::new();
+                } else {
+                    let parsed = validate_work_url(&trimmed, &cfg.allowed_work_hosts)?;
+                    cfg.work_url = parsed.to_string();
+                }
+                Ok(())
+            },
+            AppConfig::save,
+        )?;
         Ok(build_runtime_info(
             snapshot,
             uninstall_method,
@@ -924,7 +1038,7 @@ pub async fn set_camera_source(
     source_type: String,
     cctv_url: String,
 ) -> Result<RuntimeInfo, String> {
-    if state.engine.is_recording() {
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนแหล่งสัญญาณกล้อง".to_string());
     }
     let clean_source = match source_type.trim().to_ascii_lowercase().as_str() {
@@ -947,15 +1061,15 @@ pub async fn set_camera_source(
     let active_recording = state.engine.active_recording();
 
     run_blocking(move || {
-        let snapshot = {
-            let mut cfg = config_arc
-                .lock()
-                .map_err(|_| "config lock poisoned".to_string())?;
-            cfg.camera_source = clean_source;
-            cfg.cctv_url = clean_url;
-            cfg.save()?;
-            cfg.clone()
-        };
+        let snapshot = update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                cfg.camera_source = clean_source;
+                cfg.cctv_url = clean_url;
+                Ok(())
+            },
+            AppConfig::save,
+        )?;
         Ok(build_runtime_info(
             snapshot,
             uninstall_method,
@@ -974,7 +1088,7 @@ pub async fn set_recording_policy(
     max_recording_minutes: u32,
     auto_cleanup_min_free_gb: Option<u32>,
 ) -> Result<RuntimeInfo, String> {
-    if state.engine.is_recording() {
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนนโยบายการบันทึก".to_string());
     }
     if retention_days > MAX_RETENTION_DAYS {
@@ -999,16 +1113,16 @@ pub async fn set_recording_policy(
     let active_recording = state.engine.active_recording();
 
     run_blocking(move || {
-        let snapshot = {
-            let mut cfg = config_arc
-                .lock()
-                .map_err(|_| "config lock poisoned".to_string())?;
-            cfg.retention_days = retention_days;
-            cfg.max_recording_minutes = max_recording_minutes;
-            cfg.auto_cleanup_min_free_gb = min_free_gb;
-            cfg.save()?;
-            cfg.clone()
-        };
+        let snapshot = update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                cfg.retention_days = retention_days;
+                cfg.max_recording_minutes = max_recording_minutes;
+                cfg.auto_cleanup_min_free_gb = min_free_gb;
+                Ok(())
+            },
+            AppConfig::save,
+        )?;
         Ok(build_runtime_info(
             snapshot,
             uninstall_method,
@@ -1126,13 +1240,18 @@ pub async fn sync_work_webview(
 }
 
 async fn shutdown_app_after_handoff(app: &tauri::AppHandle, state: &AppState) -> Result<(), String> {
+    // R33: Wait properly for capture engine shutdown (never an unsafe 800ms / 1.5s force-exit
+    // hack) and only tear down camera/work-site AFTER installer/uninstaller handoff succeeded.
     let engine = state.engine.clone();
     let leftover = run_blocking(move || {
-        Ok(engine.shutdown_and_wait(std::time::Duration::from_millis(800)))
+        let _ = engine.stop_camera(None);
+        Ok(engine.shutdown_and_wait(HANDOFF_SHUTDOWN_TIMEOUT))
     })
     .await?;
     if let Some(Ok(completed)) = leftover {
-        let _ = persist_completed(state, completed);
+        if let Err(err) = persist_completed(state, completed) {
+            tracing::warn!("saving clip during handoff shutdown failed: {err}");
+        }
     }
     if let Some(wv) = app.get_webview("work-site") {
         let _ = wv.close();
@@ -1145,10 +1264,6 @@ async fn shutdown_app_after_handoff(app: &tauri::AppHandle, state: &AppState) ->
             let _ = win.close();
         }
         app_handle.exit(0);
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            std::process::exit(0);
-        });
     });
     Ok(())
 }
@@ -1158,12 +1273,19 @@ pub async fn launch_uninstaller(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    if state.engine.is_recording() {
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนถอนการติดตั้งโปรแกรม".to_string());
     }
+    if state.update_in_progress.load(Ordering::Acquire) {
+        return Err("กำลังดำเนินการอัปเดตอยู่ กรุณารอสักครู่".to_string());
+    }
 
-    let stop_engine = state.engine.clone();
-    let _ = run_blocking(move || stop_engine.stop_camera(None)).await;
+    // R33: Block new recordings while launching the uninstaller; if UAC is cancelled or launch
+    // fails, ShutdownGuard drops and restores normal operation without tearing down camera/UI.
+    let mut shutdown_guard = ShutdownGuard::try_acquire(Some(state.engine.clone()))?;
+    if state.engine.is_recording_or_finalizing() {
+        return Err("กรุณาจบคลิปที่กำลังอัดก่อนถอนการติดตั้งโปรแกรม".to_string());
+    }
 
     let should_exit = run_blocking(move || {
         let target = detect_uninstall_target();
@@ -1172,9 +1294,11 @@ pub async fn launch_uninstaller(
     .await?;
 
     if should_exit {
+        shutdown_guard.disarm();
         shutdown_app_after_handoff(&app, &state).await?;
         Ok("กำลังเปิดตัวถอนการติดตั้งและปิดโปรแกรม Packing Cam...".to_string())
     } else {
+        // Opening Windows Settings does not exit the app; release shutdown guard on return.
         Ok("เปิดหน้าต่าง Apps & Features ของ Windows แล้ว กรุณาเลือก Packing Cam → Uninstall จากรายการ และปิดโปรแกรมนี้ก่อนดำเนินการ".to_string())
     }
 }
@@ -1186,22 +1310,31 @@ impl Drop for UpdateBusyGuard {
     }
 }
 
+/// D2: Locks `update_repo` read-only from the UI — rejects any non-empty request
+/// that differs from the current `config.json` value.
+fn validate_update_repo_unchanged(requested: Option<&str>, current: &str) -> Result<(), String> {
+    if let Some(raw) = requested {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && trimmed != current {
+            return Err(
+                "ไม่สามารถแก้ที่อยู่ repo อัปเดตจากหน้าจอได้ — กรุณาแก้ในไฟล์ config.json โดยตรง"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn check_for_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
-    let prefer_msi = state.uninstall_method == "msi";
-    let update_repo = {
-        let cfg = state
-            .config
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        cfg.update_repo.clone()
-    };
+    let uninstall_method = state.uninstall_method;
+    let update_repo = state.config_snapshot()?.update_repo;
     let token = run_blocking(|| Ok(load_update_token())).await?;
     let release = check_latest_release(
         &update_repo,
         token.as_deref(),
         env!("CARGO_PKG_VERSION"),
-        prefer_msi,
+        uninstall_method,
     )
     .await?;
     Ok(release.info)
@@ -1218,18 +1351,9 @@ pub async fn set_update_settings(
         return Err("กำลังดำเนินการอัปเดตอยู่ กรุณารอสักครู่".to_string());
     }
 
-    let next_repo = match repo {
-        Some(raw) => {
-            if raw.trim().is_empty() {
-                Some(default_update_repo())
-            } else {
-                Some(validate_github_repo(&raw)?)
-            }
-        }
-        None => None,
-    };
+    let snapshot = state.config_snapshot()?;
+    validate_update_repo_unchanged(repo.as_deref(), &snapshot.update_repo)?;
 
-    let config_arc = state.config.clone();
     let uninstall_method = state.uninstall_method;
     let media_base_url = state.media_base_url.clone();
     let media_token = state.media_token.clone();
@@ -1243,17 +1367,6 @@ pub async fn set_update_settings(
                 save_update_token(&raw_token)?;
             }
         }
-
-        let snapshot = {
-            let mut cfg = config_arc
-                .lock()
-                .map_err(|_| "config lock poisoned".to_string())?;
-            if let Some(clean_repo) = next_repo {
-                cfg.update_repo = clean_repo;
-                cfg.save()?;
-            }
-            cfg.clone()
-        };
 
         Ok(build_runtime_info(
             snapshot,
@@ -1271,7 +1384,13 @@ pub async fn install_update(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    if state.engine.is_recording() {
+    // D1: Refuse in-app installation immediately when no pinned signer thumbprint is compiled in.
+    let _pinned = require_pinned_signer_thumbprint()?;
+
+    if state.is_shutting_down() {
+        return Err("โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้งอยู่แล้ว".to_string());
+    }
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนอัปเดตโปรแกรม".to_string());
     }
     if state
@@ -1293,21 +1412,15 @@ pub async fn install_update(
         },
     );
 
-    let prefer_msi = state.uninstall_method == "msi";
-    let update_repo = {
-        let cfg = state
-            .config
-            .lock()
-            .map_err(|_| "config lock poisoned".to_string())?;
-        cfg.update_repo.clone()
-    };
+    let uninstall_method = state.uninstall_method;
+    let update_repo = state.config_snapshot()?.update_repo;
     let token = run_blocking(|| Ok(load_update_token())).await?;
 
     let release = check_latest_release(
         &update_repo,
         token.as_deref(),
         env!("CARGO_PKG_VERSION"),
-        prefer_msi,
+        uninstall_method,
     )
     .await?;
     if !release.info.update_available {
@@ -1316,8 +1429,9 @@ pub async fn install_update(
             release.info.current_version
         ));
     }
+    ensure_matching_installer_kind(uninstall_method, &release.info.installer_kind)?;
 
-    let (installer_path, sha256) = download_verified_installer(
+    let verified = download_verified_installer(
         &release,
         token.as_deref(),
         &updates_dir(),
@@ -1330,6 +1444,7 @@ pub async fn install_update(
     let db = state.db.clone();
     let ver = release.info.latest_version.clone();
     let installer_name = release.info.installer_name.clone();
+    let sha256 = verified.sha256.clone();
     let _ = run_blocking(move || {
         db.log_event(
             "app_update",
@@ -1340,7 +1455,11 @@ pub async fn install_update(
     })
     .await;
 
-    if state.engine.is_recording() {
+    // R33: Acquire shutdown guard and require idle BEFORE launching installer.
+    // Do NOT stop camera or close work-site until installer launch actually succeeds so
+    // cancelling UAC leaves the packing station running cleanly.
+    let mut shutdown_guard = ShutdownGuard::try_acquire(Some(state.engine.clone()))?;
+    if state.engine.is_recording_or_finalizing() {
         return Err("กรุณาจบคลิปที่กำลังอัดก่อนติดตั้งอัปเดต".to_string());
     }
 
@@ -1354,26 +1473,42 @@ pub async fn install_update(
         },
     );
 
-    let stop_engine = state.engine.clone();
-    let _ = run_blocking(move || stop_engine.stop_camera(None)).await;
-    if let Some(wv) = app.get_webview("work-site") {
-        let _ = wv.close();
-    }
-
     let kind = release.info.installer_kind.clone();
-    run_blocking(move || spawn_update_installer(&installer_path, &kind)).await?;
+    run_blocking(move || {
+        // Keep `verified` (holding the FILE_SHARE_READ-only file handle) alive across launch (R18).
+        spawn_update_installer(&verified, &kind)
+    })
+    .await?;
 
+    shutdown_guard.disarm();
     shutdown_app_after_handoff(&app, &state).await?;
-    Ok(format!(
-        "กำลังอัปเดตเป็นเวอร์ชัน v{} และรีสตาร์ทโปรแกรมอัตโนมัติ...",
-        release.info.latest_version
-    ))
+
+    if release.info.installer_kind == "msi" {
+        Ok(format!(
+            "กำลังอัปเดตเป็นเวอร์ชัน v{} ผ่าน Windows Installer (MSI) และปิดโปรแกรม — กรุณาเปิด Packing Cam ใหม่หลังติดตั้งเสร็จ",
+            release.info.latest_version
+        ))
+    } else {
+        Ok(format!(
+            "กำลังอัปเดตเป็นเวอร์ชัน v{} และรีสตาร์ทโปรแกรมอัตโนมัติ...",
+            release.info.latest_version
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_export_destination;
+    use super::{
+        update_config_transactionally, validate_export_destination,
+        validate_export_integrity_fields, validate_update_repo_unchanged, ShutdownGuard,
+        APP_SHUTTING_DOWN,
+    };
+    use crate::config::AppConfig;
+    use crate::db::RecordSignature;
     use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
 
     #[test]
     fn validate_export_destination_blocks_self_overwrite() {
@@ -1393,6 +1528,149 @@ mod tests {
             std::os::unix::fs::symlink(&other, &link).unwrap();
             assert!(validate_export_destination(&src, &link).is_err());
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transactional_config_update_rolls_back_in_memory_on_save_failure() {
+        let dir = std::env::temp_dir().join(format!("packing-cam-cfg-tx-{}", std::process::id()));
+        let initial = AppConfig::load_from_paths(&dir.join("cfg"), &dir.join("data"));
+        let original_retention = initial.retention_days;
+        let original_video_dir = initial.video_dir.clone();
+        let config_mutex = Mutex::new(initial);
+
+        let err = update_config_transactionally(
+            &config_mutex,
+            |cfg| {
+                cfg.retention_days = 3;
+                cfg.video_dir = PathBuf::from("/tmp/new-video-dir");
+                Ok(())
+            },
+            |_cfg| Err("disk full".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(err, "disk full");
+
+        // In-memory config MUST remain unchanged after save failure (R17).
+        let after_fail = config_mutex.lock().unwrap().clone();
+        assert_eq!(after_fail.retention_days, original_retention);
+        assert_eq!(after_fail.video_dir, original_video_dir);
+
+        // Once save succeeds, in-memory config updates atomically.
+        let committed = update_config_transactionally(
+            &config_mutex,
+            |cfg| {
+                cfg.retention_days = 14;
+                Ok(())
+            },
+            |_cfg| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(committed.retention_days, 14);
+        assert_eq!(config_mutex.lock().unwrap().retention_days, 14);
+    }
+
+    #[test]
+    fn update_repo_is_read_only_from_ui() {
+        let current = "Korraphol/Packing-Cam";
+        assert!(validate_update_repo_unchanged(None, current).is_ok());
+        assert!(validate_update_repo_unchanged(Some(""), current).is_ok());
+        assert!(validate_update_repo_unchanged(Some("   "), current).is_ok());
+        assert!(validate_update_repo_unchanged(Some(current), current).is_ok());
+        assert!(validate_update_repo_unchanged(Some("  Korraphol/Packing-Cam  "), current).is_ok());
+        let err = validate_update_repo_unchanged(Some("attacker/evil"), current).unwrap_err();
+        assert!(err.contains("config.json"));
+    }
+
+    #[test]
+    fn export_integrity_blocks_invalid_signature_and_empty_sha256() {
+        let hash = "a".repeat(64);
+        assert!(validate_export_integrity_fields(RecordSignature::Valid, &hash).is_ok());
+        assert!(validate_export_integrity_fields(RecordSignature::Unsigned, &hash).is_ok());
+        assert!(validate_export_integrity_fields(RecordSignature::Invalid, &hash).is_err());
+        assert!(validate_export_integrity_fields(RecordSignature::Valid, "").is_err());
+        assert!(validate_export_integrity_fields(RecordSignature::Unsigned, "   ").is_err());
+    }
+
+    #[test]
+    fn shutdown_guard_resets_on_cancel_and_stays_set_when_disarmed() {
+        use crate::recorder::CameraEngine;
+        use std::sync::Arc;
+
+        APP_SHUTTING_DOWN.store(false, Ordering::Release);
+        let engine = Arc::new(CameraEngine::new());
+        assert!(!engine.is_shutting_down());
+        {
+            let guard = ShutdownGuard::try_acquire(Some(engine.clone())).unwrap();
+            assert!(APP_SHUTTING_DOWN.load(Ordering::Acquire));
+            assert!(engine.is_shutting_down());
+            assert!(ShutdownGuard::try_acquire(Some(engine.clone())).is_err());
+            drop(guard);
+        }
+        assert!(!APP_SHUTTING_DOWN.load(Ordering::Acquire));
+        assert!(!engine.is_shutting_down());
+
+        let mut guard = ShutdownGuard::try_acquire(Some(engine.clone())).unwrap();
+        assert!(engine.is_shutting_down());
+        guard.disarm();
+        drop(guard);
+        assert!(APP_SHUTTING_DOWN.load(Ordering::Acquire));
+        assert!(engine.is_shutting_down());
+
+        engine.set_shutting_down(false);
+        APP_SHUTTING_DOWN.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn recorder_sidecar_roundtrips_into_db_reconcile() {
+        use crate::db::Database;
+        use crate::recorder::{
+            sidecar_path_for_video, write_recording_sidecar, RecordingSidecar,
+        };
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-sidecar-e2e-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let day_dir = dir.join("2026-12_December").join("2026-12-01");
+        fs::create_dir_all(&day_dir).unwrap();
+        let video_path = day_dir.join("ORD-20261201-101500-123-a1b2c3d4.mp4");
+        fs::write(&video_path, b"fake-mp4-bytes").unwrap();
+
+        // Backdate file mtime beyond RECONCILE_MIN_AGE (120s) so reconcile picks it up.
+        let past = std::time::SystemTime::now() - Duration::from_secs(300);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&video_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+
+        let sidecar = RecordingSidecar {
+            order_code: "ออเดอร์/ไทย-001".to_string(),
+            operator: "สมชาย".to_string(),
+            station: "PACK-09".to_string(),
+            started_at: "2026-12-01T03:15:00Z".to_string(),
+        };
+        let sidecar_path = write_recording_sidecar(&video_path, &sidecar).unwrap();
+        assert_eq!(sidecar_path, sidecar_path_for_video(&video_path).unwrap());
+        assert!(sidecar_path.exists());
+
+        let db = Database::open_in_memory().unwrap();
+        let imported = db.reconcile_untracked_videos(&dir).unwrap();
+        assert_eq!(imported, 1);
+
+        let rec = db
+            .find_video_record("2026-12_December/2026-12-01/ORD-20261201-101500-123-a1b2c3d4.mp4")
+            .unwrap();
+        assert_eq!(rec.order, "ออเดอร์/ไทย-001");
+        assert_eq!(rec.operator, "สมชาย");
+        assert_eq!(rec.station, "PACK-09");
+        assert_eq!(rec.created_at, "2026-12-01T03:15:00+00:00");
+        assert!(!sidecar_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

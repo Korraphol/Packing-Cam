@@ -1,9 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { setUpdateSettings, verifyAuditLog } from '../lib/api.js'
 import { formatBytes } from '../lib/format.js'
 import { describeUninstallMethod } from '../lib/maintenance.js'
 import { describeAuditStatus } from '../lib/recordingStatus.js'
-import { describeUpdateProgress, summarizeReleaseNotes } from '../lib/updateStatus.js'
+import {
+  IN_APP_UPDATE_DISABLED_NOTICE,
+  describeUpdateProgress,
+  isSafeReleaseUrl,
+  normalizeUpdateCapabilities,
+  summarizeReleaseNotes,
+} from '../lib/updateStatus.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
 import { FormMessage, SettingRow, SettingsGroup } from './SettingsLayout.jsx'
@@ -26,6 +32,8 @@ export default function AppMaintenanceSettings({
   updateCheckedManually = false,
   updateRepo = '',
   hasUpdateToken = false,
+  inAppUpdateEnabled: runtimeInAppUpdateEnabled,
+  updateRepoReadOnly: runtimeUpdateRepoReadOnly,
   onRuntimeInfo,
   onCheckForUpdate,
   onInstallUpdate,
@@ -35,14 +43,17 @@ export default function AppMaintenanceSettings({
   const [uninstallMessage, setUninstallMessage] = useState(null)
   const [auditChecking, setAuditChecking] = useState(false)
   const [auditResult, setAuditResult] = useState(null)
-  const [repoInput, setRepoInput] = useState(updateRepo || 'Korraphol/Packing-Cam')
   const [tokenInput, setTokenInput] = useState('')
   const [sourceSaving, setSourceSaving] = useState(false)
   const [sourceMessage, setSourceMessage] = useState(null)
+  const [copiedReleaseUrl, setCopiedReleaseUrl] = useState(false)
 
-  useEffect(() => {
-    setRepoInput(updateRepo || 'Korraphol/Packing-Cam')
-  }, [updateRepo])
+  const { inAppUpdateEnabled, updateRepoReadOnly } = normalizeUpdateCapabilities(updateInfo, {
+    inAppUpdateEnabled: runtimeInAppUpdateEnabled,
+    updateRepoReadOnly: runtimeUpdateRepoReadOnly,
+  })
+  const displayedRepo = updateRepo || 'Korraphol/Packing-Cam'
+  const safeReleaseUrl = isSafeReleaseUrl(updateInfo?.releaseUrl)
 
   const busy = recording || saving || uninstalling || updating || sourceSaving
   const progressDisplay = updating ? describeUpdateProgress(updateProgress) : null
@@ -75,24 +86,22 @@ export default function AppMaintenanceSettings({
     }
   }
 
-  async function handleSaveUpdateSource(event) {
+  async function handleSaveUpdateToken(event) {
     event.preventDefault()
+    const cleanToken = tokenInput.trim()
+    if (!cleanToken) return
     setSourceSaving(true)
     setSourceMessage(null)
     try {
       const next = await setUpdateSettings({
-        repo: repoInput.trim(),
-        token: tokenInput.trim() || null,
+        token: cleanToken,
         clearToken: false,
       })
       onRuntimeInfo?.(next)
-      setRepoInput(next.updateRepo || 'Korraphol/Packing-Cam')
       setTokenInput('')
       setSourceMessage({
         tone: 'success',
-        text: next.hasUpdateToken
-          ? 'บันทึกแหล่งอัปเดตและ Token (เข้ารหัส DPAPI) แล้ว'
-          : 'บันทึกแหล่งอัปเดตแล้ว',
+        text: 'บันทึก GitHub Token (เข้ารหัส DPAPI) แล้ว',
       })
     } catch (err) {
       setSourceMessage({ tone: 'error', text: err.message })
@@ -113,6 +122,17 @@ export default function AppMaintenanceSettings({
       setSourceMessage({ tone: 'error', text: err.message })
     } finally {
       setSourceSaving(false)
+    }
+  }
+
+  async function handleCopyReleaseUrl() {
+    if (!safeReleaseUrl) return
+    try {
+      await navigator.clipboard?.writeText(safeReleaseUrl)
+      setCopiedReleaseUrl(true)
+      setTimeout(() => setCopiedReleaseUrl(false), 2500)
+    } catch {
+      // Clipboard may be unavailable; URL remains selectable below.
     }
   }
 
@@ -175,7 +195,11 @@ export default function AppMaintenanceSettings({
         </SettingRow>
         <SettingRow
           title="อัปเดตเวอร์ชัน"
-          description="ตรวจหาเวอร์ชันใหม่จาก GitHub Releases, ตรวจ SHA-256 และติดตั้งทับอัตโนมัติ (ค่าตั้งค่า ไฟล์วิดีโอ และฐานข้อมูลยังอยู่ครบ)"
+          description={
+            inAppUpdateEnabled
+              ? 'ตรวจหาเวอร์ชันใหม่จาก GitHub Releases, ตรวจ SHA-256 และลายเซ็นผู้เผยแพร่ก่อนติดตั้งอัตโนมัติ (ค่าตั้งค่า ไฟล์วิดีโอ และฐานข้อมูลยังอยู่ครบ)'
+              : 'ตรวจหาเวอร์ชันใหม่จาก GitHub Releases · ปิดการติดตั้งอัปเดตในโปรแกรมจนกว่าจะผูกใบรับรองผู้เผยแพร่'
+          }
         >
           <div className="toolbar-group">
             <button
@@ -185,9 +209,9 @@ export default function AppMaintenanceSettings({
               onClick={() => onCheckForUpdate?.()}
             >
               <Icon name="refresh" size={15} />
-              {updateChecking ? 'กำลังตรวจ...' : 'ตรวจหาอัปเดต'}
+              {updateChecking ? 'กำลังตรวจ...' : 'ตรวจสอบอัปเดต'}
             </button>
-            {updateInfo?.updateAvailable && (
+            {updateInfo?.updateAvailable && inAppUpdateEnabled && (
               <button
                 type="button"
                 className="btn btn-accent"
@@ -200,10 +224,23 @@ export default function AppMaintenanceSettings({
                   : `อัปเดตเลย (v${updateInfo.latestVersion})`}
               </button>
             )}
+            {updateInfo?.updateAvailable && !inAppUpdateEnabled && safeReleaseUrl && (
+              <button
+                type="button"
+                className="btn btn-accent"
+                onClick={() => void handleCopyReleaseUrl()}
+              >
+                <Icon name="globe" size={15} />
+                {copiedReleaseUrl ? 'คัดลอกลิงก์แล้ว' : 'คัดลอกลิงก์ GitHub Release'}
+              </button>
+            )}
           </div>
         </SettingRow>
-        {(progressDisplay || updateInfo || updateMessage) && (
+        {(progressDisplay || updateInfo || updateMessage || !inAppUpdateEnabled) && (
           <div className="setting-row-messages">
+            {!updating && !inAppUpdateEnabled && (
+              <InfoBar tone="warning">{IN_APP_UPDATE_DISABLED_NOTICE}</InfoBar>
+            )}
             {progressDisplay && (
               <div className="update-progress">
                 <div className="update-progress-head">
@@ -221,11 +258,29 @@ export default function AppMaintenanceSettings({
               <InfoBar
                 tone="info"
                 title={`พบเวอร์ชันใหม่ v${updateInfo.latestVersion} (${updateInfo.installerKind === 'msi' ? 'MSI' : 'NSIS'} · ${formatBytes(updateInfo.installerSize)})`}
+                action={
+                  safeReleaseUrl ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleCopyReleaseUrl()}
+                    >
+                      {copiedReleaseUrl ? 'คัดลอกแล้ว' : 'คัดลอกลิงก์'}
+                    </button>
+                  ) : null
+                }
               >
                 {notesSummary ? (
                   <pre className="update-notes-preview">{notesSummary}</pre>
-                ) : (
+                ) : inAppUpdateEnabled ? (
                   'กดปุ่ม "อัปเดตเลย" เพื่อดาวน์โหลด ตรวจ SHA-256 และติดตั้งอัตโนมัติ'
+                ) : (
+                  'ดาวน์โหลดตัวติดตั้งเวอร์ชันใหม่ได้จากหน้า GitHub Release'
+                )}
+                {safeReleaseUrl && (
+                  <div className="update-release-url">
+                    <code className="selectable">{safeReleaseUrl}</code>
+                  </div>
                 )}
               </InfoBar>
             )}
@@ -242,25 +297,30 @@ export default function AppMaintenanceSettings({
             <span>แหล่งอัปเดต (สำหรับ GitHub Repo แบบส่วนตัว)</span>
             {hasUpdateToken && <span className="tag">ตั้งค่า Token แล้ว</span>}
           </summary>
-          <form className="update-source-form" onSubmit={(event) => void handleSaveUpdateSource(event)}>
+          <form className="update-source-form" onSubmit={(event) => void handleSaveUpdateToken(event)}>
             <label className="update-source-field" htmlFor="update-repo-input">
-              <span className="update-source-label">GitHub Repository (owner/repo)</span>
+              <span className="update-source-label">
+                GitHub Repository (owner/repo) · อ่านอย่างเดียว
+              </span>
               <input
                 id="update-repo-input"
-                className="input mono"
-                value={repoInput}
-                disabled={busy}
-                onChange={(event) => {
-                  setRepoInput(event.target.value)
-                  setSourceMessage(null)
-                }}
-                placeholder="Korraphol/Packing-Cam"
+                className="input mono input-readonly"
+                value={displayedRepo}
+                readOnly
+                aria-readonly={updateRepoReadOnly ? 'true' : 'true'}
                 autoComplete="off"
                 spellCheck={false}
               />
+              <span className="update-source-hint">
+                ไม่สามารถเปลี่ยนที่อยู่ Repository จากหน้าจอได้ — หากต้องการเปลี่ยน กรุณาแก้ไขค่า{' '}
+                <code>updateRepo</code> ในไฟล์ <code>config.json</code> โดยตรง (เช่นเดียวกับ{' '}
+                <code>allowedWorkHosts</code>)
+              </span>
             </label>
             <label className="update-source-field" htmlFor="update-token-input">
-              <span className="update-source-label">GitHub Token (สิทธิ์ Contents: Read — เฉพาะ Repo ส่วนตัว)</span>
+              <span className="update-source-label">
+                GitHub Token (สิทธิ์ Contents: Read — เฉพาะ Repo ส่วนตัว)
+              </span>
               <input
                 id="update-token-input"
                 type="password"
@@ -281,9 +341,13 @@ export default function AppMaintenanceSettings({
               />
             </label>
             <div className="toolbar-group">
-              <button type="submit" className="btn btn-sm" disabled={busy}>
+              <button
+                type="submit"
+                className="btn btn-sm"
+                disabled={busy || !tokenInput.trim()}
+              >
                 <Icon name="save" size={14} />
-                {sourceSaving ? 'กำลังบันทึก...' : 'บันทึกแหล่งอัปเดต'}
+                {sourceSaving ? 'กำลังบันทึก...' : 'บันทึก Token'}
               </button>
               {hasUpdateToken && (
                 <button

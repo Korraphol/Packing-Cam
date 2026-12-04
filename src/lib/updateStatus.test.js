@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { describeUpdateProgress, summarizeReleaseNotes } from './updateStatus.js'
+import {
+  IN_APP_UPDATE_DISABLED_NOTICE,
+  describeUpdateProgress,
+  isSafeReleaseUrl,
+  normalizeUpdateCapabilities,
+  summarizeReleaseNotes,
+} from './updateStatus.js'
 
 test('describeUpdateProgress formats stages and download sizes', () => {
   assert.match(describeUpdateProgress({ stage: 'checking' }).text, /ตรวจสอบเวอร์ชัน/)
@@ -32,4 +38,46 @@ test('summarizeReleaseNotes strips markdown headings and caps lines', () => {
   assert.equal(lines[0], 'Packing Cam v1.0.14')
   assert.equal(lines[1], '• แก้บั๊กสแกน')
   assert.equal(lines[3], '…')
+})
+
+test('normalizeUpdateCapabilities defaults inAppUpdateEnabled to false and updateRepoReadOnly to true (D1 & D2)', () => {
+  assert.deepEqual(normalizeUpdateCapabilities(null, null), {
+    inAppUpdateEnabled: false,
+    updateRepoReadOnly: true,
+  })
+  assert.deepEqual(normalizeUpdateCapabilities({}, {}), {
+    inAppUpdateEnabled: false,
+    updateRepoReadOnly: true,
+  })
+  assert.deepEqual(
+    normalizeUpdateCapabilities(null, { inAppUpdateEnabled: true, updateRepoReadOnly: true }),
+    {
+      inAppUpdateEnabled: true,
+      updateRepoReadOnly: true,
+    },
+  )
+  assert.deepEqual(
+    normalizeUpdateCapabilities(
+      { inAppUpdateEnabled: false, updateRepoReadOnly: true },
+      { inAppUpdateEnabled: true, updateRepoReadOnly: false },
+    ),
+    {
+      inAppUpdateEnabled: false,
+      updateRepoReadOnly: true,
+    },
+  )
+  assert.match(IN_APP_UPDATE_DISABLED_NOTICE, /ใบรับรอง/)
+})
+
+test('isSafeReleaseUrl allows only HTTPS github.com URLs without credentials', () => {
+  assert.equal(
+    isSafeReleaseUrl('https://github.com/Korraphol/Packing-Cam/releases/tag/v1.0.15'),
+    'https://github.com/Korraphol/Packing-Cam/releases/tag/v1.0.15',
+  )
+  assert.equal(isSafeReleaseUrl('http://github.com/Korraphol/Packing-Cam/releases'), '')
+  assert.equal(isSafeReleaseUrl('https://evil.example/releases'), '')
+  assert.equal(isSafeReleaseUrl('https://user:pass@github.com/Korraphol/Packing-Cam'), '')
+  assert.equal(isSafeReleaseUrl('javascript:alert(1)'), '')
+  assert.equal(isSafeReleaseUrl(''), '')
+  assert.equal(isSafeReleaseUrl(null), '')
 })

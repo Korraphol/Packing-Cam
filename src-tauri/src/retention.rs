@@ -1,9 +1,10 @@
 use crate::config::{
-    disk_free_bytes, rename_with_retry, validate_video_dir, AppConfig, MAX_RETENTION_DAYS,
+    disk_free_bytes, is_same_volume, rename_with_retry, validate_video_dir, AppConfig,
+    MAX_RETENTION_DAYS,
 };
 use crate::db::{record_base_dir, Database, RECOVERED_DIR_NAME};
 use crate::media_server::sanitize_rel_video_path;
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,10 @@ use std::time::{Duration, SystemTime};
 
 const ORPHAN_TEMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 const MAX_TEMP_WALK_DEPTH: usize = 3;
+/// Minimum clip age before low-disk cleanup may delete an unpinned clip (Owner Decision D5).
+pub const LOW_DISK_MIN_AGE_DAYS: i64 = 3;
+/// Hard per-run cap on clips deleted by low-disk cleanup to prevent runaway wipes.
+pub const MAX_LOW_DISK_DELETIONS_PER_RUN: usize = 50;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CleanupReport {
@@ -98,12 +103,13 @@ pub fn cleanup_expired_videos(
         .ok_or_else(|| "คำนวณวันหมดอายุไม่สำเร็จ".to_string())?;
     let cutoff = cutoff_dt.to_rfc3339();
 
-    // Delete the file first and the row only afterwards, so a locked file or an
-    // unplugged drive keeps its row and is retried on the next run.
+    // Mark deleting=1 in an Immediate transaction (verifying pinned=0 and audit MAC)
+    // BEFORE removing the file on disk so set_pinned cannot race with file deletion.
+    // If file deletion fails, reset deleting=0 so the row is not left stuck.
     for expired in db.list_expired_unpinned(&cutoff)? {
-        if db.is_effectively_pinned_in_audit(expired.id)? {
+        if !db.begin_delete_video(expired.id)? {
             tracing::warn!(
-                "skipping expired video id={}: audit log shows it is pinned",
+                "skipping expired video id={}: pinned, untrusted audit pin entry, or already deleting",
                 expired.id
             );
             continue;
@@ -111,24 +117,50 @@ pub fn cleanup_expired_videos(
         let base = record_base_dir(&expired.base_dir, video_dir);
         match remove_video_file(&base, &expired.rel_path) {
             FileRemoval::Removed => {
-                db.delete_video_row(expired.id, "retention_delete", "ลบไฟล์ตามระยะเก็บรักษา")?;
-                report.removed += 1;
+                if db.finish_delete_video_row(
+                    expired.id,
+                    "retention_delete",
+                    "ลบไฟล์ตามระยะเก็บรักษา",
+                )? {
+                    report.removed += 1;
+                } else {
+                    tracing::warn!(
+                        "finish_delete_video_row returned false after deleting file for video id={}",
+                        expired.id
+                    );
+                }
             }
             FileRemoval::Missing => {
-                db.delete_video_row(
+                if !db.finish_delete_video_row(
                     expired.id,
                     "retention_delete",
                     "ไม่พบไฟล์บนดิสก์ ลบเฉพาะข้อมูลในฐานข้อมูล",
-                )?;
+                )? {
+                    tracing::warn!(
+                        "finish_delete_video_row returned false for missing video id={}",
+                        expired.id
+                    );
+                }
             }
             FileRemoval::Unsafe => {
-                db.delete_video_row(
+                if !db.finish_delete_video_row(
                     expired.id,
                     "retention_delete",
                     "เส้นทางไฟล์ไม่ปลอดภัย ลบเฉพาะข้อมูลในฐานข้อมูลโดยไม่แตะไฟล์",
-                )?;
+                )? {
+                    tracing::warn!(
+                        "finish_delete_video_row returned false for unsafe video id={}",
+                        expired.id
+                    );
+                }
             }
             FileRemoval::Failed => {
+                if let Err(err) = db.abort_delete_video(expired.id) {
+                    tracing::warn!(
+                        "failed to clear deleting flag for deferred video id={}: {err}",
+                        expired.id
+                    );
+                }
                 report.deferred += 1;
             }
         }
@@ -138,67 +170,180 @@ pub fn cleanup_expired_videos(
     Ok(report)
 }
 
+fn is_eligible_for_low_disk_deletion(
+    created_at: &str,
+    now_utc: DateTime<Utc>,
+    today_local: NaiveDate,
+) -> bool {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(created_at.trim()) else {
+        return false;
+    };
+    let created_utc = parsed.with_timezone(&Utc);
+    let age = now_utc.signed_duration_since(created_utc);
+    if age < ChronoDuration::days(LOW_DISK_MIN_AGE_DAYS) {
+        return false;
+    }
+    let created_local_date = created_utc.with_timezone(&Local).date_naive();
+    created_local_date != today_local
+}
+
 /// Opt-in cleanup when free disk space drops below `min_free_gb` (0 = disabled).
-/// Deletes the oldest unpinned clips first and never deletes pinned clips.
+/// Enforces four safeguards:
+/// 1. Only deletes clips located on the same drive/volume as `video_dir`.
+/// 2. Only deletes unpinned clips at least 3 days old AND never from today's local date.
+/// 3. Caps deletions per run at [`MAX_LOW_DISK_DELETIONS_PER_RUN`].
+/// 4. Stops immediately if free space does not increase after deleting a clip.
 pub fn cleanup_for_low_disk(
     db: &Database,
     video_dir: &Path,
     min_free_gb: u32,
 ) -> Result<usize, String> {
-    if min_free_gb == 0 {
+    let now = Utc::now();
+    let today_local = Local::now().date_naive();
+    cleanup_for_low_disk_with(
+        db,
+        video_dir,
+        min_free_gb,
+        now,
+        today_local,
+        MAX_LOW_DISK_DELETIONS_PER_RUN,
+        disk_free_bytes,
+        is_same_volume,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cleanup_for_low_disk_with<FDisk, FVol>(
+    db: &Database,
+    video_dir: &Path,
+    min_free_gb: u32,
+    now: DateTime<Utc>,
+    today_local: NaiveDate,
+    max_deletions: usize,
+    mut disk_free_fn: FDisk,
+    mut same_volume_fn: FVol,
+) -> Result<usize, String>
+where
+    FDisk: FnMut(&Path) -> Option<u64>,
+    FVol: FnMut(&Path, &Path) -> bool,
+{
+    if min_free_gb == 0 || max_deletions == 0 {
         return Ok(0);
     }
     let threshold = u64::from(min_free_gb)
         .saturating_mul(1024)
         .saturating_mul(1024)
         .saturating_mul(1024);
-    let mut removed = 0usize;
 
-    while let Some(free) = disk_free_bytes(video_dir) {
-        if free >= threshold {
-            break;
-        }
-        let batch = db.list_oldest_unpinned(20)?;
+    let Some(mut current_free) = disk_free_fn(video_dir) else {
+        return Ok(0);
+    };
+    if current_free >= threshold {
+        return Ok(0);
+    }
+
+    // Generous SQL upper bound (accounts for any RFC3339 timezone offset up to ±14h);
+    // exact age >= 3 days and local-date != today are enforced in Rust below.
+    let sql_cutoff = (now - ChronoDuration::days(LOW_DISK_MIN_AGE_DAYS - 1)).to_rfc3339();
+    let mut removed = 0usize;
+    let mut cursor_created_at: Option<String> = None;
+    let mut cursor_id: i64 = 0;
+
+    while removed < max_deletions && current_free < threshold {
+        let batch = db.list_oldest_unpinned_before(
+            &sql_cutoff,
+            cursor_created_at.as_deref(),
+            cursor_id,
+            20,
+        )?;
         if batch.is_empty() {
             break;
         }
-        let mut progressed = false;
+
         for item in batch {
-            if disk_free_bytes(video_dir)
-                .map(|f| f >= threshold)
-                .unwrap_or(true)
-            {
+            cursor_created_at = Some(item.created_at.clone());
+            cursor_id = item.id;
+
+            if removed >= max_deletions || current_free >= threshold {
                 break;
             }
-            if db.is_effectively_pinned_in_audit(item.id)? {
+            if !is_eligible_for_low_disk_deletion(&item.created_at, now, today_local) {
                 continue;
             }
             let base = record_base_dir(&item.base_dir, video_dir);
+            if !same_volume_fn(&base, video_dir) {
+                continue;
+            }
+            if !db.begin_delete_video(item.id)? {
+                tracing::warn!(
+                    "low-disk cleanup skipping video id={}: pinned, untrusted audit pin entry, or already deleting",
+                    item.id
+                );
+                continue;
+            }
+
+            let free_before = disk_free_fn(video_dir);
             match remove_video_file(&base, &item.rel_path) {
                 FileRemoval::Removed => {
-                    if db.delete_video_row(
+                    if db.finish_delete_video_row(
                         item.id,
                         "disk_pressure_delete",
                         "ลบคลิปเก่าสุดอัตโนมัติเนื่องจากพื้นที่ดิสก์ต่ำกว่าเกณฑ์",
                     )? {
                         removed += 1;
-                        progressed = true;
+                        let free_after = disk_free_fn(video_dir);
+                        match (free_before, free_after) {
+                            (Some(before), Some(after)) => {
+                                current_free = after;
+                                if after >= threshold {
+                                    return Ok(removed);
+                                }
+                                if after <= before {
+                                    tracing::warn!(
+                                        "low-disk cleanup stopping immediately: free space did not increase after deleting video id={} (before={}, after={})",
+                                        item.id,
+                                        before,
+                                        after
+                                    );
+                                    return Ok(removed);
+                                }
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    "low-disk cleanup stopping immediately: could not measure free space after deleting video id={}",
+                                    item.id
+                                );
+                                return Ok(removed);
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            "low-disk cleanup: finish_delete_video_row returned false for video id={}",
+                            item.id
+                        );
                     }
                 }
                 FileRemoval::Missing | FileRemoval::Unsafe => {
-                    if db.delete_video_row(
+                    if !db.finish_delete_video_row(
                         item.id,
                         "disk_pressure_delete",
                         "ลบข้อมูลคลิปที่ไม่มีไฟล์/เส้นทางไม่ปลอดภัยเนื่องจากพื้นที่ดิสก์ต่ำ",
                     )? {
-                        progressed = true;
+                        tracing::warn!(
+                            "low-disk cleanup: finish_delete_video_row returned false for missing/unsafe video id={}",
+                            item.id
+                        );
                     }
                 }
-                FileRemoval::Failed => {}
+                FileRemoval::Failed => {
+                    if let Err(err) = db.abort_delete_video(item.id) {
+                        tracing::warn!(
+                            "low-disk cleanup failed to clear deleting flag for video id={}: {err}",
+                            item.id
+                        );
+                    }
+                }
             }
-        }
-        if !progressed {
-            break;
         }
     }
 
@@ -263,6 +408,12 @@ fn remove_sidecar(canon_base: &Path, clip: &Path) {
     let sidecar = clip.with_extension("json");
     if is_contained_regular_file(canon_base, &sidecar) {
         let _ = fs::remove_file(sidecar);
+    }
+    if let Some(stem) = clip.file_stem().and_then(|s| s.to_str()) {
+        let pcam_sidecar = clip.with_file_name(format!("{stem}.pcam-meta.json"));
+        if is_contained_regular_file(canon_base, &pcam_sidecar) {
+            let _ = fs::remove_file(pcam_sidecar);
+        }
     }
 }
 
@@ -638,6 +789,246 @@ mod tests {
             .join(RECOVERED_DIR_NAME)
             .join("OLD-B.partial.mp4")
             .exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_file_failure_clears_deleting_flag_so_pin_still_works() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-ret-abort-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        fs::create_dir_all(&videos_dir).unwrap();
+        let missing_base = root.join("unplugged-drive");
+
+        let db = Database::open_in_memory().unwrap();
+        let rec = db
+            .insert_video(&new_video(
+                "2020/01/01/away.mp4",
+                &missing_base,
+                "2020-01-01T00:00:00Z",
+            ))
+            .unwrap();
+
+        let report = cleanup_expired_videos(&db, &videos_dir, 30).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.removed, 0);
+        // Because abort_delete_video reset deleting=0, pinning must succeed now!
+        db.set_pinned(rec.id, true).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_expired_refuses_forged_unpin_audit_row() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-ret-forge-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        let day = videos_dir.join("2020").join("01").join("01");
+        fs::create_dir_all(&day).unwrap();
+        let mp4 = day.join("keep.mp4");
+        fs::write(&mp4, b"evidence").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let rec = db
+            .insert_video(&new_video(
+                "2020/01/01/keep.mp4",
+                &videos_dir,
+                "2020-01-01T00:00:00Z",
+            ))
+            .unwrap();
+        db.set_pinned(rec.id, true).unwrap();
+        db.force_unpin_for_test(rec.id);
+        db.insert_forged_audit_unpin_for_test(rec.id, &rec.rel_path);
+
+        let report = cleanup_expired_videos(&db, &videos_dir, 30).unwrap();
+        assert_eq!(report.removed, 0);
+        assert!(mp4.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn low_disk_cleanup_enforces_same_volume_and_min_3_days_and_never_today() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-lowdisk-1-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let drive_d = root.join("drive_d");
+        let drive_e = root.join("drive_e");
+        let day_d = drive_d.join("2026-12_December").join("2026-12-01");
+        let day_e = drive_e.join("2026-11_November").join("2026-11-20");
+        fs::create_dir_all(&day_d).unwrap();
+        fs::create_dir_all(&day_e).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_local = now.with_timezone(&Local).date_naive();
+
+        let db = Database::open_in_memory().unwrap();
+
+        // 25 very old clips on Drive E (different volume) -> MUST ALL BE SKIPPED,
+        // and cursor pagination must move past them to reach Drive D clips!
+        for i in 0..25 {
+            let rel = format!("2026-11_November/2026-11-20/other-{i:02}.mp4");
+            fs::write(drive_e.join(&rel), b"other-drive").unwrap();
+            db.insert_video(&new_video(&rel, &drive_e, "2026-11-20T00:00:00Z"))
+                .unwrap();
+        }
+
+        // Eligible on Drive D: exactly 3 days old (2026-12-01T12:00:00Z).
+        let eligible_rel = "2026-12_December/2026-12-01/eligible-3d.mp4";
+        fs::write(drive_d.join(eligible_rel), b"old-enough").unwrap();
+        db.insert_video(&new_video(eligible_rel, &drive_d, "2026-12-01T12:00:00Z"))
+            .unwrap();
+
+        // Too recent on Drive D: 2 days 23 hours old -> MUST NOT be deleted.
+        let too_new_rel = "2026-12_December/2026-12-01/recent-2d23h.mp4";
+        fs::write(drive_d.join(too_new_rel), b"too-new").unwrap();
+        db.insert_video(&new_video(too_new_rel, &drive_d, "2026-12-01T13:00:00Z"))
+            .unwrap();
+
+        // Today's clip on Drive D -> MUST NOT be deleted.
+        let today_rel = "2026-12_December/2026-12-01/today.mp4";
+        fs::write(drive_d.join(today_rel), b"today").unwrap();
+        db.insert_video(&new_video(today_rel, &drive_d, "2026-12-04T08:00:00Z"))
+            .unwrap();
+
+        let free_bytes = std::cell::Cell::new(10 * 1024 * 1024 * 1024u64); // 10 GB
+        let removed = cleanup_for_low_disk_with(
+            &db,
+            &drive_d,
+            50, // threshold 50 GB
+            now,
+            today_local,
+            MAX_LOW_DISK_DELETIONS_PER_RUN,
+            |_| {
+                let current = free_bytes.get();
+                // Simulate freeing 1 GB whenever a file is actually gone.
+                let expected = if drive_d.join(eligible_rel).exists() {
+                    current
+                } else {
+                    11 * 1024 * 1024 * 1024u64
+                };
+                free_bytes.set(expected);
+                Some(expected)
+            },
+            |base, target| base == target,
+        )
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert!(!drive_d.join(eligible_rel).exists());
+        assert!(drive_d.join(too_new_rel).exists());
+        assert!(drive_d.join(today_rel).exists());
+        // All 25 clips on Drive E are untouched!
+        for i in 0..25 {
+            let rel = format!("2026-11_November/2026-11-20/other-{i:02}.mp4");
+            assert!(drive_e.join(rel).exists());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn low_disk_cleanup_enforces_per_run_cap() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-lowdisk-cap-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let drive_d = root.join("drive_d");
+        let day = drive_d.join("2026-11_November").join("2026-11-01");
+        fs::create_dir_all(&day).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_local = now.with_timezone(&Local).date_naive();
+
+        let db = Database::open_in_memory().unwrap();
+        for i in 0..55 {
+            let rel = format!("2026-11_November/2026-11-01/clip-{i:03}.mp4");
+            fs::write(drive_d.join(&rel), b"data").unwrap();
+            db.insert_video(&new_video(&rel, &drive_d, "2026-11-01T00:00:00Z"))
+                .unwrap();
+        }
+
+        // Simulate free space increasing by 100 MB per deleted file (still below 50 GB).
+        let removed = cleanup_for_low_disk_with(
+            &db,
+            &drive_d,
+            50,
+            now,
+            today_local,
+            MAX_LOW_DISK_DELETIONS_PER_RUN,
+            |_| {
+                let remaining = fs::read_dir(&day).map(|d| d.count()).unwrap_or(0) as u64;
+                let deleted = 55u64.saturating_sub(remaining);
+                Some(1024 * 1024 * 1024 + deleted * 100 * 1024 * 1024)
+            },
+            |_, _| true,
+        )
+        .unwrap();
+
+        assert_eq!(removed, MAX_LOW_DISK_DELETIONS_PER_RUN);
+        assert_eq!(db.list_videos("", 100, 0).unwrap().len(), 5);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn low_disk_cleanup_stops_immediately_when_free_space_does_not_increase() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-lowdisk-stuck-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let drive_d = root.join("drive_d");
+        let day = drive_d.join("2026-11_November").join("2026-11-01");
+        fs::create_dir_all(&day).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-04T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today_local = now.with_timezone(&Local).date_naive();
+
+        let db = Database::open_in_memory().unwrap();
+        for i in 0..5 {
+            let rel = format!("2026-11_November/2026-11-01/clip-{i}.mp4");
+            fs::write(drive_d.join(&rel), b"data").unwrap();
+            db.insert_video(&new_video(&rel, &drive_d, "2026-11-01T00:00:00Z"))
+                .unwrap();
+        }
+
+        // Free space stays stuck at 5 GB even after deleting the first clip -> MUST stop after 1!
+        let removed = cleanup_for_low_disk_with(
+            &db,
+            &drive_d,
+            50,
+            now,
+            today_local,
+            MAX_LOW_DISK_DELETIONS_PER_RUN,
+            |_| Some(5 * 1024 * 1024 * 1024),
+            |_, _| true,
+        )
+        .unwrap();
+
+        assert_eq!(removed, 1);
+        assert_eq!(db.list_videos("", 10, 0).unwrap().len(), 4);
 
         let _ = fs::remove_dir_all(&root);
     }

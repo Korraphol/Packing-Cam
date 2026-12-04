@@ -60,6 +60,53 @@ pub struct AppConfig {
     /// GitHub repository (`owner/repo`) used for in-app updates.
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    /// True when `config.json` existed (or could not be stated/read) due to a read/stat I/O error.
+    /// While degraded, `save()` refuses to overwrite `config.json` to prevent losing user settings.
+    #[serde(skip)]
+    pub load_degraded: bool,
+    /// Details of the read/stat failure when `load_degraded` is true.
+    #[serde(skip)]
+    pub load_error: Option<String>,
+}
+
+const CONFIG_IO_RETRY_ATTEMPTS: u32 = 5;
+const CONFIG_IO_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
+
+pub(crate) fn is_retryable_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+    ) || matches!(err.raw_os_error(), Some(32) | Some(33)) // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+}
+
+pub(crate) fn retry_io<T, F>(
+    attempts: u32,
+    delay: std::time::Duration,
+    mut op: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let attempts = attempts.max(1);
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let retryable = is_retryable_io_error(&err);
+                last_err = Some(err);
+                if !retryable || attempt + 1 == attempts {
+                    break;
+                }
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("io operation failed")))
 }
 
 fn backup_bad_config(config_path: &Path) {
@@ -78,8 +125,22 @@ impl AppConfig {
     }
 
     pub fn load_from_paths(config_dir: &Path, data_dir: &Path) -> Self {
-        let config_path = config_dir.join("config.json");
-        let defaults = Self {
+        Self::load_from(&config_dir.join("config.json"), data_dir)
+    }
+
+    pub fn load_from(config_path: &Path, data_dir: &Path) -> Self {
+        Self::load_from_with_io(
+            config_path,
+            data_dir,
+            CONFIG_IO_RETRY_ATTEMPTS,
+            CONFIG_IO_RETRY_DELAY,
+            |p| fs::symlink_metadata(p).map(|m| (m.file_type().is_symlink(), m.is_file(), m.len())),
+            |p| fs::read(p),
+        )
+    }
+
+    fn defaults_for(data_dir: &Path) -> Self {
+        Self {
             video_dir: data_dir.join("videos"),
             retention_days: default_retention_days(),
             db_file: data_dir.join("packing-cam.db"),
@@ -90,101 +151,150 @@ impl AppConfig {
             max_recording_minutes: DEFAULT_MAX_RECORDING_MINUTES,
             auto_cleanup_min_free_gb: 0,
             update_repo: default_update_repo(),
-        };
+            load_degraded: false,
+            load_error: None,
+        }
+    }
 
-        match fs::symlink_metadata(&config_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+    fn load_from_with_io<FStat, FRead>(
+        config_path: &Path,
+        data_dir: &Path,
+        attempts: u32,
+        delay: std::time::Duration,
+        mut stat_fn: FStat,
+        mut read_fn: FRead,
+    ) -> Self
+    where
+        FStat: FnMut(&Path) -> std::io::Result<(bool, bool, u64)>,
+        FRead: FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    {
+        let mut defaults = Self::defaults_for(data_dir);
+
+        match retry_io(attempts, delay, || stat_fn(config_path)) {
+            Ok((is_symlink, is_file, len)) => {
+                if is_symlink || !is_file || len > MAX_CONFIG_BYTES {
                     tracing::error!(
                         "config.json at {:?} is invalid (symlink={}, file={}, len={}); using defaults",
                         config_path,
-                        meta.file_type().is_symlink(),
-                        meta.is_file(),
-                        meta.len()
+                        is_symlink,
+                        is_file,
+                        len
                     );
-                    if meta.is_file() && !meta.file_type().is_symlink() {
-                        backup_bad_config(&config_path);
+                    if is_file && !is_symlink {
+                        backup_bad_config(config_path);
                     }
                     return defaults;
                 }
 
-                match fs::read_to_string(&config_path) {
-                    Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
-                        Ok(mut parsed) => {
-                            parsed.retention_days = parsed.retention_days.min(MAX_RETENTION_DAYS);
-                            parsed.max_recording_minutes =
-                                parsed.max_recording_minutes.min(MAX_RECORDING_MINUTES_LIMIT);
-                            parsed.auto_cleanup_min_free_gb =
-                                parsed.auto_cleanup_min_free_gb.min(MAX_AUTO_CLEANUP_MIN_FREE_GB);
-                            if parsed.video_dir.as_os_str().is_empty()
-                                || validate_video_dir(&parsed.video_dir).is_err()
-                            {
-                                if !parsed.video_dir.as_os_str().is_empty() {
-                                    tracing::warn!(
-                                        "config.json video_dir {:?} is invalid; falling back to default",
-                                        parsed.video_dir
-                                    );
-                                }
-                                parsed.video_dir = defaults.video_dir.clone();
-                            }
-                            if parsed.db_file.as_os_str().is_empty()
-                                || validate_db_file(&parsed.db_file).is_err()
-                            {
-                                if !parsed.db_file.as_os_str().is_empty() {
-                                    tracing::warn!(
-                                        "config.json db_file {:?} is invalid; falling back to default",
-                                        parsed.db_file
-                                    );
-                                }
-                                parsed.db_file = defaults.db_file.clone();
-                            }
-                            parsed.allowed_work_hosts =
-                                sanitize_allowed_hosts(&parsed.allowed_work_hosts);
-                            if !parsed.work_url.trim().is_empty() {
-                                if let Ok(valid_url) =
-                                    validate_work_url(&parsed.work_url, &parsed.allowed_work_hosts)
+                match retry_io(attempts, delay, || read_fn(config_path)) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                            Ok(mut parsed) => {
+                                parsed.load_degraded = false;
+                                parsed.load_error = None;
+                                parsed.retention_days =
+                                    parsed.retention_days.min(MAX_RETENTION_DAYS);
+                                parsed.max_recording_minutes = parsed
+                                    .max_recording_minutes
+                                    .min(MAX_RECORDING_MINUTES_LIMIT);
+                                parsed.auto_cleanup_min_free_gb = parsed
+                                    .auto_cleanup_min_free_gb
+                                    .min(MAX_AUTO_CLEANUP_MIN_FREE_GB);
+                                if parsed.video_dir.as_os_str().is_empty()
+                                    || validate_video_dir(&parsed.video_dir).is_err()
                                 {
-                                    parsed.work_url = valid_url.to_string();
+                                    if !parsed.video_dir.as_os_str().is_empty() {
+                                        tracing::warn!(
+                                            "config.json video_dir {:?} is invalid; falling back to default",
+                                            parsed.video_dir
+                                        );
+                                    }
+                                    parsed.video_dir = defaults.video_dir.clone();
+                                }
+                                if parsed.db_file.as_os_str().is_empty()
+                                    || validate_db_file(&parsed.db_file).is_err()
+                                {
+                                    if !parsed.db_file.as_os_str().is_empty() {
+                                        tracing::warn!(
+                                            "config.json db_file {:?} is invalid; falling back to default",
+                                            parsed.db_file
+                                        );
+                                    }
+                                    parsed.db_file = defaults.db_file.clone();
+                                }
+                                parsed.allowed_work_hosts =
+                                    sanitize_allowed_hosts(&parsed.allowed_work_hosts);
+                                if !parsed.work_url.trim().is_empty() {
+                                    if let Ok(valid_url) = validate_work_url(
+                                        &parsed.work_url,
+                                        &parsed.allowed_work_hosts,
+                                    ) {
+                                        parsed.work_url = valid_url.to_string();
+                                    } else {
+                                        parsed.work_url = String::new();
+                                    }
                                 } else {
                                     parsed.work_url = String::new();
                                 }
-                            } else {
-                                parsed.work_url = String::new();
-                            }
-                            parsed.camera_source =
-                                match parsed.camera_source.trim().to_ascii_lowercase().as_str() {
+                                parsed.camera_source = match parsed
+                                    .camera_source
+                                    .trim()
+                                    .to_ascii_lowercase()
+                                    .as_str()
+                                {
                                     "cctv" => "cctv".to_string(),
                                     _ => "usb".to_string(),
                                 };
-                            if !parsed.cctv_url.trim().is_empty() {
-                                if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
-                                    parsed.cctv_url = valid_cctv.to_string();
+                                if !parsed.cctv_url.trim().is_empty() {
+                                    if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
+                                        parsed.cctv_url = valid_cctv.to_string();
+                                    } else {
+                                        parsed.cctv_url = String::new();
+                                    }
                                 } else {
                                     parsed.cctv_url = String::new();
                                 }
-                            } else {
-                                parsed.cctv_url = String::new();
+                                parsed.update_repo = validate_github_repo(&parsed.update_repo)
+                                    .unwrap_or_else(|_| default_update_repo());
+                                return parsed;
                             }
-                            parsed.update_repo = validate_github_repo(&parsed.update_repo)
-                                .unwrap_or_else(|_| default_update_repo());
-                            return parsed;
-                        }
+                            Err(err) => {
+                                tracing::error!(
+                                    "failed to parse config.json {:?}: {err}",
+                                    config_path
+                                );
+                                backup_bad_config(config_path);
+                                return defaults;
+                            }
+                        },
                         Err(err) => {
-                            tracing::error!("failed to parse config.json {:?}: {err}", config_path);
-                            backup_bad_config(&config_path);
+                            tracing::error!(
+                                "config.json {:?} contains invalid UTF-8: {err}",
+                                config_path
+                            );
+                            backup_bad_config(config_path);
                             return defaults;
                         }
                     },
                     Err(err) => {
-                        tracing::error!("failed to read config.json {:?}: {err}", config_path);
-                        backup_bad_config(&config_path);
+                        tracing::error!(
+                            "failed to read config.json {:?} after retries: {err}",
+                            config_path
+                        );
+                        defaults.load_degraded = true;
+                        defaults.load_error = Some(format!("อ่านไฟล์ config.json ไม่สำเร็จ: {err}"));
                         return defaults;
                     }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
-                tracing::error!("failed to stat config.json {:?}: {err}", config_path);
+                tracing::error!(
+                    "failed to stat config.json {:?} after retries: {err}",
+                    config_path
+                );
+                defaults.load_degraded = true;
+                defaults.load_error = Some(format!("ตรวจไฟล์ config.json ไม่สำเร็จ: {err}"));
                 return defaults;
             }
         }
@@ -196,7 +306,7 @@ impl AppConfig {
                 {
                     if validate_video_dir(&installer_dir).is_ok() {
                         initial.video_dir = installer_dir;
-                        let _ = initial.save();
+                        let _ = initial.save_to(config_path);
                     }
                 }
             }
@@ -207,9 +317,26 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<(), String> {
         let (config_dir, _) = resolve_app_dirs();
-        fs::create_dir_all(&config_dir)
+        self.save_to(&config_dir.join("config.json"))
+    }
+
+    pub fn save_to(&self, config_path: &Path) -> Result<(), String> {
+        if self.load_degraded {
+            let detail = self
+                .load_error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            return Err(format!(
+                "ไม่สามารถบันทึกการตั้งค่าได้ เนื่องจากอ่านไฟล์ config.json เดิมไม่สำเร็จ{detail} — ระบบบล็อกการบันทึกเพื่อป้องกันการเขียนทับข้อมูลเดิม กรุณาตรวจสอบสิทธิ์ไฟล์แล้วเปิดโปรแกรมใหม่"
+            ));
+        }
+
+        let config_dir = config_path
+            .parent()
+            .ok_or_else(|| "เส้นทางไฟล์ config ไม่ถูกต้อง".to_string())?;
+        fs::create_dir_all(config_dir)
             .map_err(|e| format!("สร้างโฟลเดอร์ config ไม่สำเร็จ: {e}"))?;
-        let config_path = config_dir.join("config.json");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("แปลง config ไม่สำเร็จ: {e}"))?;
         let tmp_path = config_dir.join(format!(
@@ -225,7 +352,7 @@ impl AppConfig {
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            rename_with_retry(&tmp_path, &config_path)?;
+            rename_with_retry(&tmp_path, config_path)?;
             Ok(())
         })();
 
@@ -249,25 +376,7 @@ pub fn rename_with_retry_for(
     attempts: u32,
     delay: std::time::Duration,
 ) -> std::io::Result<()> {
-    let attempts = attempts.max(1);
-    let mut last_err = None;
-    for attempt in 0..attempts {
-        match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let retryable = matches!(
-                    err.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-                ) || err.raw_os_error() == Some(32); // ERROR_SHARING_VIOLATION
-                last_err = Some(err);
-                if !retryable || attempt + 1 == attempts {
-                    break;
-                }
-                std::thread::sleep(delay);
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    retry_io(attempts, delay, || fs::rename(src, dst))
 }
 
 /// Stored `base_dir` values written by older releases may hold a canonical
@@ -298,6 +407,10 @@ pub fn updates_dir() -> PathBuf {
 
 pub fn record_key_path() -> PathBuf {
     app_data_dir().join("record-key.bin")
+}
+
+pub fn record_keyring_path() -> PathBuf {
+    app_data_dir().join("record-keyring.bin")
 }
 
 pub fn update_token_path() -> PathBuf {
@@ -827,7 +940,7 @@ pub fn safe_order(order: &str) -> String {
     }
 }
 
-const MONTH_NAMES: [&str; 12] = [
+pub const MONTH_NAMES: [&str; 12] = [
     "January",
     "February",
     "March",
@@ -858,7 +971,7 @@ pub fn build_video_rel_path(order: &str, now: DateTime<Local>) -> String {
 }
 
 #[cfg(target_os = "windows")]
-pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+pub fn disk_space_bytes(path: &Path) -> Option<(u64, u64)> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -875,24 +988,128 @@ pub fn disk_free_bytes(path: &Path) -> Option<u64> {
         .collect();
 
     let mut free_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
     let res = unsafe {
         GetDiskFreeSpaceExW(
             PCWSTR(wide.as_ptr()),
             Some(&mut free_bytes),
-            None,
+            Some(&mut total_bytes),
             None,
         )
     };
     if res.is_ok() {
-        Some(free_bytes)
+        Some((free_bytes, total_bytes))
     } else {
         None
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    disk_space_bytes(path).map(|(free, _)| free)
+}
+
+#[cfg(target_os = "windows")]
+pub fn disk_total_bytes(path: &Path) -> Option<u64> {
+    disk_space_bytes(path).map(|(_, total)| total)
+}
+
 #[cfg(not(target_os = "windows"))]
 pub fn disk_free_bytes(_path: &Path) -> Option<u64> {
     None
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn disk_total_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(path);
+    while let Some(p) = cursor {
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+        cursor = p.parent();
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_volume_root(path: &Path) -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let target = existing_ancestor(path)?;
+    let wide: Vec<u16> = OsStr::new(&target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = vec![0u16; wide.len().max(260) + 16];
+    let res = unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut buf) };
+    if res.is_ok() {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let root = String::from_utf16_lossy(&buf[..len]);
+        if !root.is_empty() {
+            return Some(root.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_drive_prefix_key(path: &Path) -> Option<String> {
+    let normalized = normalize_stored_base_dir(&path.to_string_lossy());
+    for comp in normalized.components() {
+        if let Component::Prefix(prefix) = comp {
+            return match prefix.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    Some(format!("{}:", (d as char).to_ascii_lowercase()))
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Returns `true` when `a` and `b` reside on the same storage volume/drive.
+/// Fails safe (`false`) when either volume cannot be determined.
+#[cfg(target_os = "windows")]
+pub fn is_same_volume(a: &Path, b: &Path) -> bool {
+    match (windows_volume_root(a), windows_volume_root(b)) {
+        (Some(va), Some(vb)) => va == vb,
+        (None, None) => match (windows_drive_prefix_key(a), windows_drive_prefix_key(b)) {
+            (Some(da), Some(db)) => da == db,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` when `a` and `b` reside on the same storage volume/device.
+/// Fails safe (`false`) when either volume cannot be determined.
+#[cfg(unix)]
+pub fn is_same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(anc_a) = existing_ancestor(a) else {
+        return false;
+    };
+    let Some(anc_b) = existing_ancestor(b) else {
+        return false;
+    };
+    match (fs::metadata(&anc_a), fs::metadata(&anc_b)) {
+        (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
+pub fn is_same_volume(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -1160,5 +1377,165 @@ mod tests {
         assert!(validate_github_repo("owner/..").is_err());
         assert!(validate_github_repo("-owner/repo").is_err());
         assert!(validate_github_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn save_to_and_load_from_roundtrip_and_validate_update_repo() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-rt-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_path = root.join("config").join("config.json");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = AppConfig::load_from(&cfg_path, &data_dir);
+        assert!(!cfg.load_degraded);
+        assert!(cfg.load_error.is_none());
+        cfg.retention_days = 45;
+        cfg.auto_cleanup_min_free_gb = 20;
+        cfg.update_repo = "Org-1/Packing-Cam".to_string();
+        cfg.save_to(&cfg_path).unwrap();
+
+        let loaded = AppConfig::load_from(&cfg_path, &data_dir);
+        assert!(!loaded.load_degraded);
+        assert!(loaded.load_error.is_none());
+        assert_eq!(loaded.retention_days, 45);
+        assert_eq!(loaded.auto_cleanup_min_free_gb, 20);
+        assert_eq!(loaded.update_repo, "Org-1/Packing-Cam");
+
+        // Invalid updateRepo falls back to default on load.
+        fs::write(&cfg_path, r#"{"updateRepo":"https://evil.example/a/b"}"#).unwrap();
+        let sanitized = AppConfig::load_from(&cfg_path, &data_dir);
+        assert!(!sanitized.load_degraded);
+        assert_eq!(sanitized.update_repo, DEFAULT_UPDATE_REPO);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_retries_transient_read_error_and_recovers() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-retry-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg_path = root.join("config.json");
+        let data_dir = root.join("data");
+
+        let mut read_attempts = 0u32;
+        let cfg = AppConfig::load_from_with_io(
+            &cfg_path,
+            &data_dir,
+            5,
+            std::time::Duration::ZERO,
+            |_| Ok((false, true, 64)),
+            |_| {
+                read_attempts += 1;
+                if read_attempts < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "sharing violation",
+                    ))
+                } else {
+                    Ok(br#"{"retentionDays":90,"updateRepo":"MyOrg/MyRepo"}"#.to_vec())
+                }
+            },
+        );
+        assert_eq!(read_attempts, 3);
+        assert!(!cfg.load_degraded);
+        assert!(cfg.load_error.is_none());
+        assert_eq!(cfg.retention_days, 90);
+        assert_eq!(cfg.update_repo, "MyOrg/MyRepo");
+    }
+
+    #[test]
+    fn load_degraded_blocks_save_and_preserves_existing_config_file() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-deg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.json");
+        let data_dir = root.join("data");
+        let original = r#"{"retentionDays":180}"#;
+        fs::write(&cfg_path, original).unwrap();
+
+        let mut read_attempts = 0u32;
+        let mut degraded = AppConfig::load_from_with_io(
+            &cfg_path,
+            &data_dir,
+            4,
+            std::time::Duration::ZERO,
+            |_| Ok((false, true, original.len() as u64)),
+            |_| {
+                read_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked by AV",
+                ))
+            },
+        );
+        assert_eq!(read_attempts, 4);
+        assert!(degraded.load_degraded);
+        assert!(degraded.load_error.is_some());
+        // Must NOT back up as corrupt JSON when read failed.
+        assert!(!root.join("config.json.bad").exists());
+
+        degraded.retention_days = 7;
+        let err = degraded.save_to(&cfg_path).unwrap_err();
+        assert!(err.contains("config.json"));
+        // Original file on disk MUST remain untouched!
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original);
+
+        // Stat error also triggers load_degraded and blocks save.
+        let mut stat_attempts = 0u32;
+        let stat_degraded = AppConfig::load_from_with_io(
+            &cfg_path,
+            &data_dir,
+            3,
+            std::time::Duration::ZERO,
+            |_| {
+                stat_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "stat blocked",
+                ))
+            },
+            |_| unreachable!("read should not be called when stat fails"),
+        );
+        assert_eq!(stat_attempts, 3);
+        assert!(stat_degraded.load_degraded);
+        assert!(stat_degraded.save_to(&cfg_path).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_json_is_backed_up_and_not_degraded() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-bad-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("config.json");
+        let data_dir = root.join("data");
+        fs::write(&cfg_path, "{broken").unwrap();
+
+        let mut cfg = AppConfig::load_from(&cfg_path, &data_dir);
+        assert!(!cfg.load_degraded);
+        assert!(root.join("config.json.bad").exists());
+        cfg.retention_days = 15;
+        cfg.save_to(&cfg_path).unwrap();
+        let reloaded = AppConfig::load_from(&cfg_path, &data_dir);
+        assert_eq!(reloaded.retention_days, 15);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

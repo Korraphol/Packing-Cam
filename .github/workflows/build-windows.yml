@@ -9,15 +9,55 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+
+      - name: Verify tag version matches package manifests
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $tagVersion = $env:TAG_NAME -replace '^v', ''
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          $tauriVersion = (Get-Content -Raw -LiteralPath 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+
+          $inPackage = $false
+          $cargoVersion = ''
+          foreach ($line in (Get-Content -LiteralPath 'src-tauri/Cargo.toml')) {
+            if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($cargoVersion)) {
+            throw 'Could not parse [package] version from src-tauri/Cargo.toml'
+          }
+
+          Write-Host "Tag: $tagVersion | package.json: $pkgVersion | Cargo.toml: $cargoVersion | tauri.conf.json: $tauriVersion"
+          $mismatches = @()
+          if ($pkgVersion -ne $tagVersion) { $mismatches += "package.json ($pkgVersion != $tagVersion)" }
+          if ($cargoVersion -ne $tagVersion) { $mismatches += "src-tauri/Cargo.toml ($cargoVersion != $tagVersion)" }
+          if ($tauriVersion -ne $tagVersion) { $mismatches += "src-tauri/tauri.conf.json ($tauriVersion != $tagVersion)" }
+          if ($mismatches.Count -gt 0) {
+            throw "Version mismatch for tag $($env:TAG_NAME): $($mismatches -join '; ')"
+          }
 
       - name: Setup Node.js 24
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -51,13 +91,20 @@ jobs:
       - name: Audit Rust dependencies
         shell: pwsh
         run: |
-          if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) {
-            cargo install --locked cargo-audit
+          $expectedAuditVersion = '0.22.2'
+          $currentAuditVersion = ''
+          if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
+            $currentAuditVersion = ((cargo audit --version) -replace '^cargo-audit\s+', '').Trim()
           }
-          cargo audit -f src-tauri/Cargo.lock --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2026-0370 --ignore RUSTSEC-2026-0371 --ignore RUSTSEC-2026-0372
+          if ($currentAuditVersion -ne $expectedAuditVersion) {
+            cargo install --locked --force cargo-audit --version "=$expectedAuditVersion"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo audit -f src-tauri/Cargo.lock --deny unsound --deny yanked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Rust Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked
@@ -91,20 +138,27 @@ jobs:
           $root = Get-ChildItem -Path $extractDir -Directory | Select-Object -First 1
           if (-not $root) { throw 'Unexpected FFmpeg archive structure.' }
 
+          $licensePath = Join-Path $root.FullName 'LICENSE.txt'
+          if (-not (Test-Path -LiteralPath $licensePath)) {
+            throw 'FFmpeg archive is missing LICENSE.txt (required for LGPL compliance).'
+          }
+
           New-Item -ItemType Directory -Force -Path $destDir | Out-Null
           Copy-Item -Path (Join-Path $root.FullName 'bin/ffmpeg.exe') -Destination $destDir -Force
           Copy-Item -Path (Join-Path $root.FullName 'bin/*.dll') -Destination $destDir -Force
-          if (Test-Path -LiteralPath (Join-Path $root.FullName 'LICENSE.txt')) {
-            Copy-Item -Path (Join-Path $root.FullName 'LICENSE.txt') -Destination $destDir -Force
-          }
+          Copy-Item -Path $licensePath -Destination $destDir -Force
           Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
           Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Build Windows binary (unbundled, no signing secrets)
-        shell: pwsh
+        shell: bash
+        env:
+          PACKING_CAM_SIGNER_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
         run: |
-          npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if [ -z "${PACKING_CAM_SIGNER_THUMBPRINT:-}" ]; then
+            unset PACKING_CAM_SIGNER_THUMBPRINT
+          fi
+          npx --no-install tauri build --ci --no-bundle --target x86_64-pc-windows-msvc -- --locked
 
       - name: Upload compiled binary, FFmpeg runtime, and dist
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -118,7 +172,10 @@ jobs:
   sign-and-bundle:
     needs: build-windows
     runs-on: windows-latest
+    timeout-minutes: 25
     environment: windows-signing
+    outputs:
+      signed: ${{ steps.sign_binaries.outputs.signed }}
 
     steps:
       - name: Checkout repository
@@ -146,28 +203,133 @@ jobs:
           name: packing-cam-compiled-x64
           path: .
 
-      - name: Sign binary, FFmpeg runtime, build NSIS/MSI installers, sign installers, and compute SHA256SUMS
+      - name: Sign compiled binary and FFmpeg runtime (immediately evict key before bundling)
+        id: sign_binaries
         shell: pwsh
         env:
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          EXPECTED_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
+          REQUIRE_SIGNED_RELEASE: ${{ vars.REQUIRE_SIGNED_RELEASE }}
         run: |
           $appExe = 'src-tauri/target/x86_64-pc-windows-msvc/release/packing-cam.exe'
           if (-not (Test-Path -LiteralPath $appExe)) {
             throw "Missing compiled binary at $appExe"
           }
 
-          $hasCert = -not [string]::IsNullOrWhiteSpace($env:PFX_BASE64) -and -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)
+          $expectedThumb = ''
+          if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_THUMBPRINT)) {
+            $expectedThumb = ($env:EXPECTED_THUMBPRINT -replace '[\s:-]', '').ToLowerInvariant()
+            if ($expectedThumb -notmatch '^([0-9a-f]{40}|[0-9a-f]{64})$') {
+              throw "PACKING_CAM_SIGNER_THUMBPRINT must be a 40-char SHA-1 or 64-char SHA-256 hex thumbprint."
+            }
+          }
+
+          $requireSigned = (-not [string]::IsNullOrWhiteSpace($expectedThumb)) -or ($env:REQUIRE_SIGNED_RELEASE -eq 'true')
+          $hasPfxB64 = -not [string]::IsNullOrWhiteSpace($env:PFX_BASE64)
+          $hasPfxPass = -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)
+          if ($hasPfxB64 -xor $hasPfxPass) {
+            throw "Only one of WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PFX_PASSWORD is set; configure both in GitHub Environment 'windows-signing'."
+          }
+          $hasCert = $hasPfxB64 -and $hasPfxPass
+
+          if ($requireSigned -and -not $hasCert) {
+            throw "Signed release is required (PACKING_CAM_SIGNER_THUMBPRINT or REQUIRE_SIGNED_RELEASE=true is configured), but WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PFX_PASSWORD secrets are missing in Environment 'windows-signing'."
+          }
+
           if (-not $hasCert) {
-            Write-Host 'No WINDOWS_SIGN_PFX_BASE64 secret configured; bundling unsigned installers.'
-            npx --no-install tauri bundle --ci --no-binary-patching --target x86_64-pc-windows-msvc
+            Write-Host '::warning::Neither PACKING_CAM_SIGNER_THUMBPRINT nor WINDOWS_SIGN_PFX_BASE64 is configured; bundling unsigned installers into Draft release (in-app updater is disabled in unsigned builds).'
+            'signed=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) {
+            throw 'signtool.exe not found in Windows Kits 10.'
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'packing-cam-sign.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_BASE64))
+          $securePass = ConvertTo-SecureString -String $env:PFX_PASS -AsPlainText -Force
+          $importedThumbprint = ''
+
+          try {
+            $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation 'Cert:\CurrentUser\My' -Password $securePass
+            $importedThumbprint = $cert.Thumbprint
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+
+            if (-not [string]::IsNullOrWhiteSpace($expectedThumb)) {
+              $actualSha1 = ($cert.Thumbprint -replace '[\s:-]', '').ToLowerInvariant()
+              $sha256Alg = [Security.Cryptography.SHA256]::Create()
+              try {
+                $actualSha256 = ([BitConverter]::ToString($sha256Alg.ComputeHash($cert.RawData)) -replace '-', '').ToLowerInvariant()
+              } finally {
+                $sha256Alg.Dispose()
+              }
+              $matched = (($expectedThumb.Length -eq 40) -and ($actualSha1 -eq $expectedThumb)) -or
+                         (($expectedThumb.Length -eq 64) -and ($actualSha256 -eq $expectedThumb))
+              if (-not $matched) {
+                throw "Imported certificate thumbprint (SHA-1: $actualSha1, SHA-256: $actualSha256) does not match PACKING_CAM_SIGNER_THUMBPRINT ($expectedThumb)."
+              }
+              Write-Host 'Verified signing certificate matches PACKING_CAM_SIGNER_THUMBPRINT.'
+            }
+
+            & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $appExe
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
+
+            $ffmpegBins = @()
+            $ffmpegBins += Get-ChildItem -Path 'src-tauri/resources/ffmpeg/ffmpeg.exe' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+            $ffmpegBins += Get-ChildItem -Path 'src-tauri/resources/ffmpeg/*.dll' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+            foreach ($bin in $ffmpegBins) {
+              & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $bin
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($importedThumbprint)) {
+              $storePath = "Cert:\CurrentUser\My\$importedThumbprint"
+              if (Test-Path -LiteralPath $storePath) {
+                Remove-Item -LiteralPath $storePath -DeleteKey -Force -ErrorAction SilentlyContinue
+              }
+            }
+          }
+
+          'signed=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Bundle NSIS and MSI installers (no signing secrets or keys present)
+        shell: pwsh
+        run: |
+          npx --no-install tauri bundle --ci --no-binary-patching --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign installers and compute SHA256SUMS
+        shell: pwsh
+        env:
+          PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+          EXPECTED_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
+          SIGNED_BINARIES: ${{ steps.sign_binaries.outputs.signed }}
+        run: |
+          $bundles = @()
+          $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue
+          $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue
+          if ($bundles.Count -eq 0) {
+            throw 'No Windows installer bundles (.exe or .msi) were produced.'
+          }
+
+          if ($env:SIGNED_BINARIES -eq 'true') {
             $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
               Sort-Object FullName -Descending |
               Select-Object -First 1 -ExpandProperty FullName
             if (-not $signtool) {
               throw 'signtool.exe not found in Windows Kits 10.'
+            }
+
+            $expectedThumb = ''
+            if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_THUMBPRINT)) {
+              $expectedThumb = ($env:EXPECTED_THUMBPRINT -replace '[\s:-]', '').ToLowerInvariant()
             }
 
             $pfxPath = Join-Path $env:RUNNER_TEMP 'packing-cam-sign.pfx'
@@ -180,25 +342,23 @@ jobs:
               $importedThumbprint = $cert.Thumbprint
               Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
 
-              & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $appExe
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              $ffmpegBins = @()
-              $ffmpegBins += Get-ChildItem -Path 'src-tauri/resources/ffmpeg/ffmpeg.exe' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-              $ffmpegBins += Get-ChildItem -Path 'src-tauri/resources/ffmpeg/*.dll' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-              foreach ($bin in $ffmpegBins) {
-                & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $bin
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not [string]::IsNullOrWhiteSpace($expectedThumb)) {
+                $actualSha1 = ($cert.Thumbprint -replace '[\s:-]', '').ToLowerInvariant()
+                $sha256Alg = [Security.Cryptography.SHA256]::Create()
+                try {
+                  $actualSha256 = ([BitConverter]::ToString($sha256Alg.ComputeHash($cert.RawData)) -replace '-', '').ToLowerInvariant()
+                } finally {
+                  $sha256Alg.Dispose()
+                }
+                $matched = (($expectedThumb.Length -eq 40) -and ($actualSha1 -eq $expectedThumb)) -or
+                           (($expectedThumb.Length -eq 64) -and ($actualSha256 -eq $expectedThumb))
+                if (-not $matched) {
+                  throw "Imported certificate thumbprint (SHA-1: $actualSha1, SHA-256: $actualSha256) does not match PACKING_CAM_SIGNER_THUMBPRINT ($expectedThumb)."
+                }
               }
 
-              npx --no-install tauri bundle --ci --no-binary-patching --target x86_64-pc-windows-msvc
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-              $bundles = @()
-              $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-              $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-              foreach ($file in $bundles) {
-                & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $file
+              foreach ($item in $bundles) {
+                & $signtool sign /sha1 $importedThumbprint /s My /fd SHA256 /tr https://timestamp.digicert.com /td SHA256 $item.FullName
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               }
             } finally {
@@ -214,14 +374,8 @@ jobs:
 
           $outDir = 'release-assets'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $artifacts = @()
-          $artifacts += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue
-          $artifacts += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue
-          if ($artifacts.Count -eq 0) {
-            throw 'No Windows installer bundles (.exe or .msi) were produced.'
-          }
 
-          $checksumLines = foreach ($item in $artifacts) {
+          $checksumLines = foreach ($item in $bundles) {
             Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $outDir $item.Name) -Force
             $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($item.Name)"
@@ -234,10 +388,190 @@ jobs:
           name: packing-cam-windows-x64
           path: release-assets/*
 
-  release:
+  smoke-test-windows:
     needs: sign-and-bundle
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Download Windows installers and checksums
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packing-cam-windows-x64
+          path: artifacts
+
+      - name: Verify SHA256SUMS.txt matches downloaded installers
+        shell: pwsh
+        run: |
+          $sumsPath = 'artifacts/SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $sumsPath)) {
+            throw "Missing $sumsPath"
+          }
+          $lines = Get-Content -LiteralPath $sumsPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+          if ($lines.Count -eq 0) {
+            throw 'SHA256SUMS.txt is empty.'
+          }
+          foreach ($line in $lines) {
+            if ($line -notmatch '^([0-9a-f]{64})\s+\*?(.+)$') {
+              throw "Malformed SHA256SUMS line: $line"
+            }
+            $expected = $Matches[1].ToLowerInvariant()
+            $fileName = $Matches[2].Trim()
+            $filePath = Join-Path 'artifacts' $fileName
+            if (-not (Test-Path -LiteralPath $filePath)) {
+              throw "File listed in SHA256SUMS.txt not found: $fileName"
+            }
+            $actual = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+              throw "SHA-256 mismatch for ${fileName}: expected $expected, got $actual"
+            }
+            Write-Host "SHA-256 verified: $fileName"
+          }
+
+      - name: Smoke test NSIS installer (silent install, launch check, silent uninstall)
+        shell: pwsh
+        run: |
+          $nsisExe = Get-ChildItem -Path 'artifacts' -Filter '*.exe' | Select-Object -First 1
+          if (-not $nsisExe) {
+            throw 'NSIS .exe installer not found in artifacts.'
+          }
+
+          Write-Host "Installing NSIS package silently: $($nsisExe.Name)"
+          $installProc = Start-Process -FilePath $nsisExe.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "NSIS silent install failed with exit code $($installProc.ExitCode)"
+          }
+
+          $candidateDirs = @(
+            (Join-Path $env:ProgramFiles 'Packing Cam'),
+            (Join-Path $env:LOCALAPPDATA 'Packing Cam'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Packing Cam')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+          $installDir = $null
+          $installedExe = $null
+          foreach ($dir in $candidateDirs) {
+            $exePath = Join-Path $dir 'packing-cam.exe'
+            if (Test-Path -LiteralPath $exePath) {
+              $installDir = $dir
+              $installedExe = $exePath
+              break
+            }
+          }
+          if (-not $installedExe) {
+            throw "packing-cam.exe not found after NSIS silent install (checked: $($candidateDirs -join ', '))"
+          }
+          Write-Host "NSIS installed binary found at: $installedExe"
+
+          $ffmpegExe = Join-Path $installDir 'ffmpeg\ffmpeg.exe'
+          $ffmpegLicense = Join-Path $installDir 'ffmpeg\LICENSE.txt'
+          if (-not (Test-Path -LiteralPath $ffmpegExe)) {
+            throw "Bundled FFmpeg binary missing after NSIS install: $ffmpegExe"
+          }
+          if (-not (Test-Path -LiteralPath $ffmpegLicense)) {
+            throw "Bundled FFmpeg LICENSE.txt missing after NSIS install: $ffmpegLicense"
+          }
+
+          Write-Host 'Launching packing-cam.exe briefly to verify startup...'
+          $appProc = Start-Process -FilePath $installedExe -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            $appProc.Refresh()
+            if ($appProc.HasExited) {
+              throw "packing-cam.exe exited unexpectedly during smoke launch with exit code $($appProc.ExitCode)"
+            }
+            Write-Host "packing-cam.exe stayed alive (PID $($appProc.Id)); stopping cleanly..."
+          } finally {
+            if ($appProc -and -not $appProc.HasExited) {
+              $null = $appProc.CloseMainWindow()
+              if (-not $appProc.WaitForExit(5000)) {
+                Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
+              }
+            }
+            Get-Process -Name 'packing-cam' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+          }
+
+          $uninstallExe = Join-Path $installDir 'uninstall.exe'
+          if (-not (Test-Path -LiteralPath $uninstallExe)) {
+            throw "NSIS uninstaller not found at: $uninstallExe"
+          }
+
+          Write-Host "Running NSIS silent uninstall: $uninstallExe /S"
+          $uninstProc = Start-Process -FilePath $uninstallExe -ArgumentList '/S' -Wait -PassThru
+          if ($uninstProc.ExitCode -ne 0) {
+            throw "NSIS silent uninstall failed with exit code $($uninstProc.ExitCode)"
+          }
+
+          # NSIS uninstall.exe copies itself to %TEMP% and runs asynchronously; poll until removed.
+          $deadline = (Get-Date).AddSeconds(30)
+          while ((Test-Path -LiteralPath $installedExe) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 1
+          }
+          if (Test-Path -LiteralPath $installedExe) {
+            throw "packing-cam.exe still exists after NSIS silent uninstall: $installedExe"
+          }
+          Write-Host 'NSIS smoke test passed (install, launch, uninstall verified).'
+
+      - name: Smoke test MSI installer (silent install, verify binary, silent uninstall)
+        shell: pwsh
+        run: |
+          $msiFile = Get-ChildItem -Path 'artifacts' -Filter '*.msi' | Select-Object -First 1
+          if (-not $msiFile) {
+            throw 'WiX .msi installer not found in artifacts.'
+          }
+
+          $msiInstallLog = Join-Path $env:RUNNER_TEMP 'msi-install.log'
+          Write-Host "Installing MSI package silently: $($msiFile.Name)"
+          $msiInstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiFile.FullName, '/qn', '/norestart', '/l*v', $msiInstallLog) -Wait -PassThru
+          if ($msiInstall.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $msiInstallLog) {
+              Get-Content -LiteralPath $msiInstallLog -Tail 80 | Write-Host
+            }
+            throw "MSI silent install failed with exit code $($msiInstall.ExitCode)"
+          }
+
+          $candidateDirs = @(
+            (Join-Path $env:ProgramFiles 'Packing Cam'),
+            (Join-Path $env:LOCALAPPDATA 'Packing Cam'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Packing Cam')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+          $msiInstalledExe = $null
+          foreach ($dir in $candidateDirs) {
+            $exePath = Join-Path $dir 'packing-cam.exe'
+            if (Test-Path -LiteralPath $exePath) {
+              $msiInstalledExe = $exePath
+              break
+            }
+          }
+          if (-not $msiInstalledExe) {
+            throw "packing-cam.exe not found after MSI silent install (checked: $($candidateDirs -join ', '))"
+          }
+          Write-Host "MSI installed binary found at: $msiInstalledExe"
+
+          $msiUninstallLog = Join-Path $env:RUNNER_TEMP 'msi-uninstall.log'
+          Write-Host "Uninstalling MSI package silently: $($msiFile.Name)"
+          $msiUninstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x', $msiFile.FullName, '/qn', '/norestart', '/l*v', $msiUninstallLog) -Wait -PassThru
+          if ($msiUninstall.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $msiUninstallLog) {
+              Get-Content -LiteralPath $msiUninstallLog -Tail 80 | Write-Host
+            }
+            throw "MSI silent uninstall failed with exit code $($msiUninstall.ExitCode)"
+          }
+
+          if (Test-Path -LiteralPath $msiInstalledExe) {
+            throw "packing-cam.exe still exists after MSI silent uninstall: $msiInstalledExe"
+          }
+          Write-Host 'MSI smoke test passed (install, binary check, uninstall verified).'
+
+  release:
+    needs:
+      - sign-and-bundle
+      - smoke-test-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
 
@@ -253,19 +587,35 @@ jobs:
           name: packing-cam-windows-x64
           path: artifacts
 
-      - name: Create or update GitHub Release
+      - name: Create or update Draft GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          RELEASE_SIGNED: ${{ needs.sign-and-bundle.outputs.signed }}
         run: |
           $files = Get-ChildItem -Path artifacts -Recurse -File | ForEach-Object { $_.FullName }
           if (-not $files -or $files.Count -eq 0) {
-            throw "No Windows release assets were found."
+            throw 'No Windows release assets were found.'
+          }
+
+          $isSigned = ($env:RELEASE_SIGNED -eq 'true')
+          $signingBanner = if ($isSigned) {
+            '> **สถานะลายเซ็น:** ตัวติดตั้งนี้เซ็นโค้ดด้วย SHA-256 + Timestamp และผ่าน smoke test บน Windows แล้ว (สร้างเป็น **Draft Release** เพื่อรอทดสอบบนสถานีจริงก่อนเผยแพร่)'
+          } else {
+            '> **คำเตือน (Unsigned Build):** เวอร์ชันนี้ถูกสร้างโดยยังไม่ได้ตั้งค่าใบรับรองเซ็นโค้ด (`PACKING_CAM_SIGNER_THUMBPRINT` / `WINDOWS_SIGN_PFX_BASE64`) — **การติดตั้งอัปเดตในโปรแกรมถูกปิดไว้ชั่วคราวในบิลด์ที่ไม่ได้เซ็น** กรุณาดาวน์โหลดตัวติดตั้งจากหน้า GitHub Release โดยตรงและตรวจ SHA-256 กับ `SHA256SUMS.txt` (สร้างเป็น **Draft Release** เพื่อรอตรวจสอบก่อนเผยแพร่)'
+          }
+
+          $verifyStep = if ($isSigned) {
+            '2. ตรวจว่าไฟล์ติดตั้งมีลายเซ็นดิจิทัลของผู้เผยแพร่ที่คาดไว้ (คลิกขวา -> Properties -> Digital Signatures) และหากใช้งานภายในด้วยใบรับรองขององค์กร ให้ติดตั้ง `.cer` ก่อนตาม `docs/05-self-signed-code-signing.md` — **อย่ากด Run anyway กับไฟล์ที่ไม่มีลายเซ็นหรือ SHA-256 ไม่ตรง**'
+          } else {
+            '2. ยืนยันค่า SHA-256 กับ `SHA256SUMS.txt` ก่อนติดตั้งทุกครั้ง (สำหรับใช้งานจริงในคลังสินค้า แนะนำตั้งค่าใบรับรองตาม `docs/05-self-signed-code-signing.md` เพื่อเซ็นตัวติดตั้งและเปิดใช้ตัวอัปเดตในโปรแกรม)'
           }
 
           $notes = @(
-            "## Packing Cam $env:TAG_NAME (Windows 64-bit)"
+            "## Packing Cam $($env:TAG_NAME) (Windows 64-bit)"
+            ''
+            $signingBanner
             ''
             'ตัวติดตั้งสำหรับ **Windows 10 / Windows 11 (64-bit x86_64)** (Rust + Tauri v2 + Windows Media Foundation — ไม่ต้องลง Node.js หรือ FFmpeg เพิ่ม)'
             ''
@@ -276,13 +626,26 @@ jobs:
             ''
             '### วิธีใช้งานเบื้องต้น'
             '1. ดาวน์โหลดไฟล์ `Packing.Cam_*_x64-setup.exe` และตรวจสอบ SHA-256 กับ `SHA256SUMS.txt`'
-            '2. ตรวจว่าไฟล์ติดตั้งมีลายเซ็นดิจิทัลของผู้เผยแพร่ที่คาดไว้ (คลิกขวา -> Properties -> Digital Signatures) และหากใช้งานภายในด้วยใบรับรองขององค์กร ให้ติดตั้ง `.cer` ก่อนตาม `docs/05-self-signed-code-signing.md` — **อย่ากด Run anyway กับไฟล์ที่ไม่มีลายเซ็นหรือ SHA-256 ไม่ตรง**'
+            $verifyStep
             '3. เปิดโปรแกรม -> ไปที่แท็บ **ตั้งค่า** เพื่อเลือกกล้อง, ความละเอียด, ชื่อสถานี, โฟลเดอร์เก็บวิดีโอ และลิงก์เว็บงาน (HTTPS)'
           ) -join "`n"
 
-          gh release view "$env:TAG_NAME" 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
+          $viewOut = & gh release view "$env:TAG_NAME" --json isDraft 2>&1
+          $viewExit = $LASTEXITCODE
+          if ($viewExit -eq 0) {
+            $existing = ($viewOut -join "`n") | ConvertFrom-Json
+            if (-not $existing.isDraft) {
+              throw "Release $($env:TAG_NAME) already exists and is published. Refusing to overwrite published release assets."
+            }
+            Write-Host "Updating existing Draft release $($env:TAG_NAME)..."
             gh release upload "$env:TAG_NAME" @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit "$env:TAG_NAME" --notes $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif (($viewOut -join "`n") -match 'release not found') {
+            Write-Host "Creating new Draft release $($env:TAG_NAME)..."
+            gh release create "$env:TAG_NAME" @files --draft --title "Packing Cam $($env:TAG_NAME)" --notes $notes --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create "$env:TAG_NAME" @files --title "Packing Cam $env:TAG_NAME" --notes $notes --generate-notes
+            throw "Unexpected error checking existing release $($env:TAG_NAME): $($viewOut -join "`n")"
           }

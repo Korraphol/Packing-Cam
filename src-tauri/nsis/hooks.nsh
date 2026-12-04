@@ -53,6 +53,9 @@ _packing_cam_video_done:
   RMDir "$APPDATA\PackingCam\PackingCam"
   RMDir "$APPDATA\PackingCam"
   RMDir /r "$LOCALAPPDATA\com.packingcam.app"
+  ; R38: Remove update token & cached update installers while preserving SQLite DB, videos, and record keys
+  Delete "$LOCALAPPDATA\PackingCam\PackingCam\data\update-token.bin"
+  RMDir /r "$LOCALAPPDATA\PackingCam\PackingCam\data\updates"
 
 _packing_cam_uninst_done:
 !macroend

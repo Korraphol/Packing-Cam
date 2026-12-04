@@ -467,7 +467,7 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
             #[cfg(target_os = "windows")]
             {
                 let msiexec = win_shell::msiexec_executable();
-                let params = format!("/x {guid}");
+                let params = format!("/x {guid} /norestart");
                 win_shell::launch_with_elevation_fallback(
                     false,
                     &msiexec,

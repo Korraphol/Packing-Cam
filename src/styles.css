@@ -435,6 +435,13 @@ textarea,
 .input.mono {
   font-size: 12.5px;
 }
+.input-readonly {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.input-readonly:hover:not(:disabled) {
+  background: var(--surface-2);
+}
 
 .select {
   appearance: none;
@@ -1204,6 +1211,10 @@ textarea,
   width: 100%;
   margin-top: 10px;
 }
+.scan-cancel-queue {
+  width: 100%;
+  margin-top: 6px;
+}
 .spinner-sm {
   width: 14px;
   height: 14px;
@@ -1580,6 +1591,11 @@ textarea,
   line-height: 1.45;
   white-space: pre-wrap;
   color: inherit;
+}
+.update-release-url {
+  margin-top: 6px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
 }
 
 .pane-message {

@@ -24,8 +24,97 @@ use tauri::{
     Emitter, Manager, WindowEvent,
 };
 
-/// How long app exit waits for an in-progress clip to be finalized and hashed.
+/// How long app exit waits for an in-progress clip to be finalized.
 const EXIT_FINALIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[cfg(target_os = "windows")]
+mod win_shutdown_subclass {
+    use crate::recorder::CameraEngine;
+    use std::ffi::c_void;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use windows::core::w;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Shutdown::ShutdownBlockReasonCreate;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+    };
+
+    const SHUTDOWN_SUBCLASS_ID: usize = 0x5043_414D; // "PCAM"
+    const ENDSESSION_FINALIZE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    unsafe extern "system" fn shutdown_subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid_subclass: usize,
+        dw_ref_data: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_QUERYENDSESSION if dw_ref_data != 0 => {
+                // Borrow without taking ownership; ownership is reclaimed on WM_NCDESTROY.
+                let engine = &*(dw_ref_data as *const CameraEngine);
+                if engine.is_recording_or_finalizing() {
+                    let _ = ShutdownBlockReasonCreate(
+                        hwnd,
+                        w!("กำลังบันทึกวิดีโอการแพ็กสินค้า — กรุณาหยุดคลิปก่อนปิดเครื่อง"),
+                    );
+                    tracing::warn!(
+                        "blocking Windows WM_QUERYENDSESSION while recording/finalizing is active"
+                    );
+                    return LRESULT(0);
+                }
+            }
+            WM_ENDSESSION if wparam.0 != 0 && dw_ref_data != 0 => {
+                // User chose "Shut down anyway" or OS forced session end: flush Finalize + rename
+                // immediately (before hashing) so the MP4 and sidecar survive process termination.
+                let engine = &*(dw_ref_data as *const CameraEngine);
+                engine.set_shutting_down(true);
+                if engine.is_recording_or_finalizing() {
+                    tracing::warn!(
+                        "WM_ENDSESSION received while recording/finalizing; finalizing clip immediately"
+                    );
+                    let _ = engine.shutdown_finalize_only(ENDSESSION_FINALIZE_TIMEOUT);
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(shutdown_subclass_proc), uid_subclass);
+                if dw_ref_data != 0 {
+                    drop(Arc::from_raw(dw_ref_data as *const CameraEngine));
+                }
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    /// Installs a Win32 window subclass on the main window so `WM_QUERYENDSESSION` returns
+    /// `FALSE` while a clip is actively recording or finalizing (R13).
+    pub fn install(hwnd_raw: isize, engine: Arc<CameraEngine>) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        let raw_engine = Arc::into_raw(engine) as usize;
+        let ok = unsafe {
+            SetWindowSubclass(
+                hwnd,
+                Some(shutdown_subclass_proc),
+                SHUTDOWN_SUBCLASS_ID,
+                raw_engine,
+            )
+            .as_bool()
+        };
+        if !ok {
+            tracing::warn!("SetWindowSubclass for WM_QUERYENDSESSION failed");
+            unsafe {
+                drop(Arc::from_raw(raw_engine as *const CameraEngine));
+            }
+        }
+    }
+}
 
 struct SingleInstanceGuard {
     #[cfg(target_os = "windows")]
@@ -206,7 +295,7 @@ pub fn run() {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     let app_state = window.state::<AppState>();
-                    if app_state.engine.is_recording() {
+                    if app_state.engine.is_recording_or_finalizing() {
                         api.prevent_close();
                         let _ = window.emit("recording-close-blocked", ());
                     }
@@ -244,9 +333,9 @@ pub fn run() {
 
             #[cfg(target_os = "windows")]
             if let Ok(hwnd) = window.hwnd() {
-                app.state::<AppState>()
-                    .engine
-                    .attach_main_hwnd(hwnd.0 as isize);
+                let engine = Arc::clone(&app.state::<AppState>().engine);
+                engine.attach_main_hwnd(hwnd.0 as isize);
+                win_shutdown_subclass::install(hwnd.0 as isize, engine);
             }
 
             window.add_child(
@@ -295,6 +384,7 @@ pub fn run() {
                 // Finalize a clip that is still recording (e.g. Windows sign-out or
                 // shutdown) so the evidence file stays playable and is recorded in SQLite.
                 let state = app_handle.state::<AppState>();
+                state.set_shutting_down(true);
                 match state.engine.shutdown_and_wait(EXIT_FINALIZE_TIMEOUT) {
                     Some(Ok(completed)) => {
                         if let Err(err) = commands::persist_completed(&state, completed) {

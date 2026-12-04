@@ -1,8 +1,14 @@
+import { formatFreeSpace } from './format.js'
+
 const AUTO_STOP_REASONS = {
   max_duration: 'คลิปยาวถึงเวลาสูงสุดที่ตั้งไว้ ระบบจึงจบคลิปให้อัตโนมัติ',
   disk_low: 'พื้นที่ดิสก์ใกล้เต็ม ระบบจึงจบคลิปให้อัตโนมัติ',
   camera_disconnected: 'กล้องขาดการเชื่อมต่อ ระบบจึงจบคลิปและเก็บส่วนที่บันทึกได้ไว้',
+  format_changed: 'รูปแบบภาพหรือความละเอียดของกล้องเปลี่ยนระหว่างบันทึก ระบบจึงจบคลิปและเก็บส่วนที่บันทึกได้ไว้',
+  stop_timeout: 'การจบคลิปใช้เวลานานกว่าปกติ ระบบบันทึกคลิปเสร็จในเบื้องหลังและเก็บข้อมูลไว้แล้ว',
 }
+
+export const MIN_AUTO_CLEANUP_CLIP_AGE_DAYS = 3
 
 export function describeAutoStopReason(reason) {
   return AUTO_STOP_REASONS[reason] ?? 'ระบบจบคลิปให้อัตโนมัติ'
@@ -11,19 +17,27 @@ export function describeAutoStopReason(reason) {
 const RECORD_SIGNATURES = {
   valid: {
     ok: true,
+    blocksExport: false,
     tone: 'success',
     text: 'ข้อมูลคลิปในฐานข้อมูลไม่ถูกแก้ไขนอกโปรแกรม (ลายเซ็นถูกต้อง)',
   },
   invalid: {
     ok: false,
+    blocksExport: true,
     tone: 'error',
-    text: 'คำเตือน: ข้อมูลคลิปในฐานข้อมูลถูกแก้ไขนอกโปรแกรม (ลายเซ็นไม่ตรง)',
+    text: 'คำเตือน: ข้อมูลคลิปในฐานข้อมูลถูกแก้ไขนอกโปรแกรมหรือลายเซ็นไม่ถูกต้อง — ระบบไม่อนุญาตให้ส่งออกคลิปนี้',
   },
-  unsigned: { ok: true, tone: 'info', text: 'คลิปรุ่นเก่าที่บันทึกก่อนมีระบบลงนามข้อมูล' },
+  unsigned: {
+    ok: true,
+    blocksExport: false,
+    tone: 'info',
+    text: 'คลิปรุ่นเก่าที่บันทึกก่อนเปิดใช้ระบบลงนามข้อมูล (ก่อนจุดเริ่มลงนาม)',
+  },
   unverifiable: {
     ok: false,
+    blocksExport: false,
     tone: 'warning',
-    text: 'ตรวจลายเซ็นไม่ได้ เพราะกุญแจลงนามถูกเปลี่ยน (ดู audit log หัวข้อ key_rotated)',
+    text: 'ตรวจลายเซ็นไม่ได้ เนื่องจากไม่พบกุญแจเดิมในชุดกุญแจลงนาม (ดู audit log หัวข้อ key_rotated)',
   },
 }
 
@@ -31,6 +45,7 @@ export function describeRecordSignature(status) {
   return (
     RECORD_SIGNATURES[status] ?? {
       ok: false,
+      blocksExport: false,
       tone: 'warning',
       text: 'ไม่ทราบสถานะลายเซ็นของข้อมูลคลิป',
     }
@@ -73,6 +88,45 @@ const BITRATES_BPS = {
   '4k': 12_000_000,
 }
 const DISK_RESERVE_BYTES = 500 * 1024 * 1024
+const GIB = 1024 * 1024 * 1024
+
+export function evaluateAutoCleanupThreshold(
+  minFreeGb,
+  { diskFreeBytes = null, diskTotalBytes = null } = {},
+) {
+  const gb = Number(minFreeGb)
+  if (!Number.isFinite(gb) || gb <= 0) return null
+
+  const thresholdBytes = gb * GIB
+  const hasTotal =
+    typeof diskTotalBytes === 'number' && Number.isFinite(diskTotalBytes) && diskTotalBytes > 0
+  const hasFree =
+    typeof diskFreeBytes === 'number' && Number.isFinite(diskFreeBytes) && diskFreeBytes >= 0
+
+  const exceedsHalfTotal = hasTotal && thresholdBytes > diskTotalBytes * 0.5
+  const exceedsCurrentFree = hasFree && thresholdBytes > diskFreeBytes
+
+  if (!exceedsHalfTotal && !exceedsCurrentFree) return null
+
+  const reasons = []
+  if (exceedsHalfTotal) {
+    reasons.push(
+      `เกณฑ์ ${gb} GB สูงกว่า 50% ของความจุดิสก์ทั้งหมด (${formatFreeSpace(diskTotalBytes)})`,
+    )
+  }
+  if (exceedsCurrentFree) {
+    reasons.push(
+      `เกณฑ์ ${gb} GB สูงกว่าพื้นที่ว่างปัจจุบัน (${formatFreeSpace(diskFreeBytes)}) ระบบจะเริ่มล้างคลิปเก่าทันทีในรอบตรวจถัดไป`,
+    )
+  }
+
+  return {
+    tone: 'warning',
+    exceedsHalfTotal,
+    exceedsCurrentFree,
+    text: `${reasons.join(' และ ')} · หมายเหตุ: ระบบปกป้องคลิปที่อายุน้อยกว่า ${MIN_AUTO_CLEANUP_CLIP_AGE_DAYS} วัน คลิปของวันนี้ และคลิปที่ปักหมุดไว้เสมอ`,
+  }
+}
 
 export function estimateRemainingRecordingHours(freeBytes, resolutionId = '1080p') {
   if (typeof freeBytes !== 'number' || !Number.isFinite(freeBytes) || freeBytes < 0) {

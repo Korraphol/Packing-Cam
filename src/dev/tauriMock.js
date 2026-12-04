@@ -104,6 +104,11 @@ export function installTauriMock() {
     maxRecordingMinutes: 60,
     autoCleanupMinFreeGb: 0,
     diskFreeBytes: 186.4 * GB,
+    diskTotalBytes: 500 * GB,
+    updateRepo: 'Korraphol/Packing-Cam',
+    hasUpdateToken: false,
+    inAppUpdateEnabled: false,
+    updateRepoReadOnly: true,
     recoveredFiles: 0,
     camera: null,
     cameraGen: 0,
@@ -128,12 +133,19 @@ export function installTauriMock() {
       videoDir: state.videoDir,
       retentionDays: state.retentionDays,
       diskFreeBytes: state.diskFreeBytes,
+      diskTotalBytes: state.diskTotalBytes,
       workUrl: state.workUrl,
       allowedWorkHosts: ['cloudapp.eflowsys.com'],
       cameraSource: state.cameraSource,
       cctvUrl: state.cctvUrl,
       maxRecordingMinutes: state.maxRecordingMinutes,
       autoCleanupMinFreeGb: state.autoCleanupMinFreeGb,
+      updateRepo: state.updateRepo,
+      hasUpdateToken: state.hasUpdateToken,
+      inAppUpdateEnabled: state.inAppUpdateEnabled,
+      updateRepoReadOnly: state.updateRepoReadOnly,
+      configLoadDegraded: false,
+      configLoadError: null,
       recoveredFiles: state.recoveredFiles,
       logDir: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\logs',
       activeRecording: state.recording
@@ -251,6 +263,27 @@ export function installTauriMock() {
       return video
     },
     list_videos: (args) => listVideos(args),
+    list_video_dates: () => {
+      const monthMap = new Map()
+      const dayMap = new Map()
+      for (const v of state.videos) {
+        const d = new Date(v.created_at)
+        const month = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`
+        const day = `${month}-${pad(d.getDate())}`
+        const m = monthMap.get(month) ?? { month, count: 0, bytes: 0 }
+        m.count += 1
+        m.bytes += v.bytes
+        monthMap.set(month, m)
+        const dy = dayMap.get(day) ?? { date: day, count: 0, bytes: 0 }
+        dy.count += 1
+        dy.bytes += v.bytes
+        dayMap.set(day, dy)
+      }
+      return {
+        months: [...monthMap.values()].sort((a, b) => b.month.localeCompare(a.month)),
+        days: [...dayMap.values()].sort((a, b) => b.date.localeCompare(a.date)),
+      }
+    },
     toggle_pin_video: (args) => {
       const video = state.videos.find((v) => v.id === args.id)
       if (!video) throw new Error('ไม่พบคลิป')
@@ -306,6 +339,42 @@ export function installTauriMock() {
     },
     sync_work_webview: () => null,
     launch_uninstaller: () => 'กำลังเปิดตัวถอนการติดตั้ง... (mock)',
+    check_for_update: async () => {
+      await sleep(250)
+      return {
+        currentVersion: APP_VERSION,
+        latestVersion: APP_VERSION,
+        updateAvailable: false,
+        releaseUrl: `https://github.com/${state.updateRepo}/releases`,
+        releaseNotes: '',
+        publishedAt: '',
+        installerName: '',
+        installerSize: 0,
+        installerKind: 'nsis',
+        inAppUpdateEnabled: state.inAppUpdateEnabled,
+        updateRepoReadOnly: state.updateRepoReadOnly,
+      }
+    },
+    set_update_settings: (args) => {
+      if (args.repo && String(args.repo).trim() && String(args.repo).trim() !== state.updateRepo) {
+        throw new Error('ไม่สามารถแก้ที่อยู่ repo อัปเดตจากหน้าจอได้ — กรุณาแก้ในไฟล์ config.json โดยตรง')
+      }
+      if (args.clearToken) {
+        state.hasUpdateToken = false
+      } else if (args.token && String(args.token).trim()) {
+        state.hasUpdateToken = true
+      }
+      return runtimeInfo()
+    },
+    install_update: async () => {
+      if (!state.inAppUpdateEnabled) {
+        throw new Error(
+          'ปิดการติดตั้งอัปเดตในโปรแกรมชั่วคราว เนื่องจากเวอร์ชันนี้ยังไม่ได้ผูกใบรับรองผู้เผยแพร่ — กรุณาดาวน์โหลดจากหน้า GitHub Release โดยตรง',
+        )
+      }
+      await sleep(300)
+      return 'กำลังอัปเดตและรีสตาร์ทโปรแกรม... (mock)'
+    },
     'plugin:event|listen': (args) => {
       const eventId = nextEventId
       nextEventId += 1

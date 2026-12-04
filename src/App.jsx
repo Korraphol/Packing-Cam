@@ -25,6 +25,7 @@ import {
   togglePinVideo,
 } from './lib/api.js'
 import { formatElapsed, formatFreeSpace, formatVideoFormat } from './lib/format.js'
+import { normalizeScannedCode } from './lib/kedmanee.js'
 import { describeAutoStopReason, formatMaxRecording } from './lib/recordingStatus.js'
 import {
   createScanController,
@@ -33,6 +34,10 @@ import {
 } from './lib/scanMachine.js'
 import { isTauriRuntime } from './lib/tauri.js'
 import { toggledThemePreference } from './lib/theme.js'
+import {
+  IN_APP_UPDATE_DISABLED_NOTICE,
+  normalizeUpdateCapabilities,
+} from './lib/updateStatus.js'
 import { EFLOW_HOST, clearWorkUrl, loadWorkUrl } from './lib/workUrl.js'
 
 const SETTINGS_STORAGE_KEY = 'packing-cam.settings'
@@ -229,12 +234,13 @@ export default function App() {
   }, [view])
 
   async function refreshRuntimeInfo() {
+    const requestEpoch = controller.getSyncEpoch()
     try {
       const info = await getRuntimeInfo()
       setRuntimeInfo(info)
       setCameraSourceState(info.cameraSource === 'cctv' ? 'cctv' : 'usb')
       setCctvUrl(info.cctvUrl || '')
-      controller.syncFromRuntimeInfo(info)
+      controller.syncActiveRecording(info.activeRecording ?? null, requestEpoch)
       if (info.activeRecording) {
         setActualVideo((prev) =>
           prev ?? {
@@ -627,6 +633,11 @@ export default function App() {
     void controller.stopRecordingNow().finally(() => focusScanInput())
   }
 
+  function cancelQueuedOrder() {
+    controller.cancelQueuedOrder()
+    focusScanInput()
+  }
+
   async function handleCheckForUpdate({ silent = false } = {}) {
     if (!silent) {
       setUpdateChecking(true)
@@ -648,6 +659,11 @@ export default function App() {
   }
 
   async function handleInstallUpdate() {
+    const { inAppUpdateEnabled } = normalizeUpdateCapabilities(updateInfo, runtimeInfo)
+    if (!inAppUpdateEnabled) {
+      setUpdateMessage({ tone: 'warning', text: IN_APP_UPDATE_DISABLED_NOTICE })
+      return
+    }
     setUpdating(true)
     setUpdateMessage(null)
     setUpdateProgress({ stage: 'checking', downloadedBytes: 0, totalBytes: null, percent: null })
@@ -672,10 +688,17 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [])
 
-  function submitScan() {
-    const code = manualCode.trim()
+  function submitScan({ capsLockOn = false } = {}) {
+    const raw = manualCode.trim()
     setManualCode('')
-    if (code) void controller.submitScan(code)
+    if (raw) {
+      const normalized = normalizeScannedCode(raw, { capsLockOn })
+      if (normalized.code) {
+        void controller.submitScan(normalized.code, { notice: normalized.warning })
+      } else if (normalized.warning) {
+        setScanNotice(normalized.warning)
+      }
+    }
     focusScanInput()
   }
 
@@ -806,6 +829,7 @@ export default function App() {
             }}
             phase={scanState.phase}
             ready={ready}
+            queuedOrder={scanState.queuedOrder}
             banner={banner}
             elapsedText={elapsedText}
             maxRecordingText={formatMaxRecording(runtimeInfo?.maxRecordingMinutes)}
@@ -814,6 +838,7 @@ export default function App() {
             onScanSubmit={submitScan}
             scanInputRef={scanInputRef}
             onStop={stopRecording}
+            onCancelQueued={cancelQueuedOrder}
             notice={scanNotice}
             onDismissNotice={() => {
               setScanNotice('')

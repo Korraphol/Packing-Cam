@@ -5,22 +5,43 @@ import {
   describeAutoStopReason,
   describeRecordSignature,
   estimateRemainingRecordingHours,
+  evaluateAutoCleanupThreshold,
   formatMaxRecording,
   formatRemainingHours,
 } from './recordingStatus.js'
+
+const GIB = 1024 * 1024 * 1024
 
 test('describeAutoStopReason explains each backend reason', () => {
   assert.match(describeAutoStopReason('max_duration'), /เวลาสูงสุด/)
   assert.match(describeAutoStopReason('disk_low'), /ดิสก์/)
   assert.match(describeAutoStopReason('camera_disconnected'), /กล้อง/)
+  assert.match(describeAutoStopReason('format_changed'), /รูปแบบภาพ/)
+  assert.match(describeAutoStopReason('stop_timeout'), /เบื้องหลัง/)
   assert.match(describeAutoStopReason('something-new'), /อัตโนมัติ/)
 })
 
-test('describeRecordSignature flags tampered and unverifiable records', () => {
-  assert.equal(describeRecordSignature('valid').ok, true)
-  assert.equal(describeRecordSignature('unsigned').ok, true)
-  assert.equal(describeRecordSignature('invalid').ok, false)
-  assert.equal(describeRecordSignature('unverifiable').ok, false)
+test('describeRecordSignature flags tampered and unverifiable records and marks invalid as blocking export (S55)', () => {
+  const valid = describeRecordSignature('valid')
+  assert.equal(valid.ok, true)
+  assert.equal(valid.blocksExport, false)
+
+  const unsigned = describeRecordSignature('unsigned')
+  assert.equal(unsigned.ok, true)
+  assert.equal(unsigned.blocksExport, false)
+  assert.match(unsigned.text, /ก่อนเปิดใช้ระบบลงนาม/)
+
+  const invalid = describeRecordSignature('invalid')
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.blocksExport, true)
+  assert.equal(invalid.tone, 'error')
+  assert.match(invalid.text, /ไม่อนุญาตให้ส่งออก/)
+
+  const unverifiable = describeRecordSignature('unverifiable')
+  assert.equal(unverifiable.ok, false)
+  assert.equal(unverifiable.blocksExport, false)
+  assert.match(unverifiable.text, /key_rotated/)
+
   assert.equal(describeRecordSignature(undefined).ok, false)
 })
 
@@ -42,6 +63,34 @@ test('formatMaxRecording handles unlimited and invalid values', () => {
   assert.equal(formatMaxRecording('x'), 'ไม่จำกัดเวลา')
   assert.equal(formatMaxRecording(undefined), '')
   assert.equal(formatMaxRecording(null), '')
+})
+
+test('evaluateAutoCleanupThreshold warns when threshold exceeds 50% of total disk or current free space (S52)', () => {
+  assert.equal(evaluateAutoCleanupThreshold(0, { diskFreeBytes: 50 * GIB, diskTotalBytes: 200 * GIB }), null)
+  assert.equal(evaluateAutoCleanupThreshold(20, { diskFreeBytes: 100 * GIB, diskTotalBytes: 500 * GIB }), null)
+
+  // Exceeds 50% of total disk space.
+  const highTotal = evaluateAutoCleanupThreshold(300, {
+    diskFreeBytes: 350 * GIB,
+    diskTotalBytes: 500 * GIB,
+  })
+  assert.ok(highTotal)
+  assert.equal(highTotal.tone, 'warning')
+  assert.equal(highTotal.exceedsHalfTotal, true)
+  assert.equal(highTotal.exceedsCurrentFree, false)
+  assert.match(highTotal.text, /50%/)
+  assert.match(highTotal.text, /3 วัน/)
+
+  // Exceeds current free space even when total disk is unknown.
+  const highFree = evaluateAutoCleanupThreshold(80, {
+    diskFreeBytes: 50 * GIB,
+    diskTotalBytes: null,
+  })
+  assert.ok(highFree)
+  assert.equal(highFree.exceedsHalfTotal, false)
+  assert.equal(highFree.exceedsCurrentFree, true)
+  assert.match(highFree.text, /พื้นที่ว่างปัจจุบัน/)
+  assert.match(highFree.text, /3 วัน/)
 })
 
 test('estimateRemainingRecordingHours and formatRemainingHours calculate capacity after 500 MB reserve', () => {

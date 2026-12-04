@@ -1,0 +1,18 @@
+# Cargo Audit configuration (read automatically from repo root `.cargo/audit.toml`
+# when running `cargo audit -f src-tauri/Cargo.lock`).
+# Moved from `src-tauri/audit.toml` because `cargo audit` ignores `src-tauri/audit.toml`.
+
+[advisories]
+# Active informational `unmaintained` advisories in src-tauri/Cargo.lock (0 CVEs / 0 soundness issues):
+# - RUSTSEC-2026-0543: chrono (unmaintained; planned migration to jiff/time in Phase 3)
+# - RUSTSEC-2026-0370, RUSTSEC-2026-0371, RUSTSEC-2026-0372: Linux-only zbus/zvariant crates (unused on Windows)
+ignore = [
+  "RUSTSEC-2026-0543",
+  "RUSTSEC-2026-0370",
+  "RUSTSEC-2026-0371",
+  "RUSTSEC-2026-0372",
+]
+
+[output]
+# Fail on soundness advisories and yanked crates (also enforced explicitly via CLI flags in CI).
+deny = ["unsound", "yanked"]

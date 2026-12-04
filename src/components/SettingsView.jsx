@@ -9,10 +9,11 @@ import {
 } from '../lib/api.js'
 import { validateCctvUrl } from '../lib/cctvUrl.js'
 import { formatFreeSpace, formatVideoFormat } from '../lib/format.js'
-import { formatRemainingHours } from '../lib/recordingStatus.js'
+import { evaluateAutoCleanupThreshold, formatRemainingHours } from '../lib/recordingStatus.js'
 import AppMaintenanceSettings from './AppMaintenanceSettings.jsx'
 import CameraPreview from './CameraPreview.jsx'
 import Icon from './Icon.jsx'
+import InfoBar from './InfoBar.jsx'
 import { FormMessage, Segmented, SettingRow, SettingsGroup } from './SettingsLayout.jsx'
 import WorkSiteSettings from './WorkSiteSettings.jsx'
 
@@ -425,6 +426,11 @@ function PolicySettings({ runtimeInfo, onRuntimeInfo, locked }) {
     }
   }
 
+  const autoCleanupWarning = evaluateAutoCleanupThreshold(draft.autoCleanupGb, {
+    diskFreeBytes: runtimeInfo?.diskFreeBytes,
+    diskTotalBytes: runtimeInfo?.diskTotalBytes,
+  })
+
   return (
     <SettingsGroup id="policy" icon="clock" title="นโยบายการบันทึก">
       <form onSubmit={submit}>
@@ -468,7 +474,7 @@ function PolicySettings({ runtimeInfo, onRuntimeInfo, locked }) {
         </SettingRow>
         <SettingRow
           title="ลบคลิปเก่าสุดเมื่อพื้นที่เหลือน้อย"
-          description="ลบคลิปเก่าสุดที่ไม่ได้ปักหมุดเมื่อพื้นที่ว่างต่ำกว่าเกณฑ์ · 0 = ปิด"
+          description="ลบคลิปเก่าสุดในไดรฟ์เดียวกันที่ไม่ได้ปักหมุดและมีอายุตั้งแต่ 3 วันขึ้นไป (ไม่ลบคลิปวันนี้) เมื่อพื้นที่ว่างต่ำกว่าเกณฑ์ · 0 = ปิด"
           htmlFor="policy-auto-cleanup"
         >
           <div className="number-field">
@@ -485,6 +491,11 @@ function PolicySettings({ runtimeInfo, onRuntimeInfo, locked }) {
             <span>GB</span>
           </div>
         </SettingRow>
+        {autoCleanupWarning && (
+          <div className="setting-row-messages">
+            <InfoBar tone="warning">{autoCleanupWarning.text}</InfoBar>
+          </div>
+        )}
         <div className="setting-row setting-row-actions">
           <FormMessage message={message} />
           <button className="btn btn-accent" type="submit" disabled={locked}>
@@ -594,6 +605,12 @@ export default function SettingsView({
         onKeyDown={releasePickedSection}
       >
         <div className="settings-content">
+          {runtimeInfo?.configLoadDegraded && (
+            <InfoBar tone="warning" title="อ่านไฟล์ config.json ไม่สำเร็จ — อยู่ในโหมดป้องกันการเขียนทับ">
+              {runtimeInfo.configLoadError ||
+                'โปรแกรมใช้ค่าเริ่มต้นชั่วคราวและบล็อกการบันทึกทับ config.json เพื่อไม่ให้การตั้งค่าเดิมสูญหาย กรุณาปิดโปรแกรม ตรวจสอบไฟล์ config.json หรือสิทธิ์เข้าถึง แล้วเปิดใหม่'}
+            </InfoBar>
+          )}
           <SettingsGroup id="appearance" icon="contrast" title="ลักษณะที่ปรากฏ">
             <SettingRow title="ธีมของโปรแกรม" description="ตามระบบจะเปลี่ยนตามโหมดสีของ Windows อัตโนมัติ">
               <Segmented
@@ -681,6 +698,8 @@ export default function SettingsView({
             updateCheckedManually={updateCheckedManually}
             updateRepo={runtimeInfo?.updateRepo || ''}
             hasUpdateToken={Boolean(runtimeInfo?.hasUpdateToken)}
+            inAppUpdateEnabled={runtimeInfo?.inAppUpdateEnabled}
+            updateRepoReadOnly={runtimeInfo?.updateRepoReadOnly}
             onRuntimeInfo={onRuntimeInfo}
             onCheckForUpdate={onCheckForUpdate}
             onInstallUpdate={onInstallUpdate}
