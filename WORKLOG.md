@@ -756,3 +756,11 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+## [2026-12-04] Antigravity | fix(ci): ครอบ quote ให้ path ของ MSI smoke test และออก v1.0.15 — ผ่าน
+- แก้ `.github/workflows/build-windows.yml` ขั้น `Smoke test MSI installer`: ครอบ `"..."` ให้ `$msiFile.FullName` และ log path ใน `msiexec.exe` (`/i` และ `/x`) เนื่องจากชื่อไฟล์มีช่องว่าง (`Packing Cam_...msi`) และเพิ่ม timeout 180 วินาทีพร้อมพิมพ์ท้าย log เมื่อค้าง
+- ปรับเวอร์ชันกลับมาเป็น `1.0.15` (เรียงต่อจาก `v1.0.14` บน GitHub) ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md` และล้าง tag ที่ยังไม่สำเร็จ (`v1.0.15`, `v1.0.16`, `v1.0.17`) ก่อนออก `v1.0.15` ใหม่
+- ผลตรวจจริง:
+  - `ruby -ryaml` (`build-windows.yml`) — OK
+  - `npm test` — 55 passed, 0 failed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed

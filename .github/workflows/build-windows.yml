@@ -523,7 +523,16 @@ jobs:
 
           $msiInstallLog = Join-Path $env:RUNNER_TEMP 'msi-install.log'
           Write-Host "Installing MSI package silently: $($msiFile.Name)"
-          $msiInstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', $msiFile.FullName, '/qn', '/norestart', '/l*v', $msiInstallLog) -Wait -PassThru
+          $msiInstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$($msiFile.FullName)`" /qn /norestart /l*v `"$msiInstallLog`"" -PassThru
+          $null = $msiInstall.Handle
+          if (-not $msiInstall.WaitForExit(180000)) {
+            Stop-Process -Id $msiInstall.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $msiInstallLog) {
+              Get-Content -LiteralPath $msiInstallLog -Tail 80 | Write-Host
+            }
+            throw 'MSI silent install timed out after 180 seconds'
+          }
+          $msiInstall.WaitForExit()
           if ($msiInstall.ExitCode -ne 0) {
             if (Test-Path -LiteralPath $msiInstallLog) {
               Get-Content -LiteralPath $msiInstallLog -Tail 80 | Write-Host
@@ -552,7 +561,16 @@ jobs:
 
           $msiUninstallLog = Join-Path $env:RUNNER_TEMP 'msi-uninstall.log'
           Write-Host "Uninstalling MSI package silently: $($msiFile.Name)"
-          $msiUninstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/x', $msiFile.FullName, '/qn', '/norestart', '/l*v', $msiUninstallLog) -Wait -PassThru
+          $msiUninstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/x `"$($msiFile.FullName)`" /qn /norestart /l*v `"$msiUninstallLog`"" -PassThru
+          $null = $msiUninstall.Handle
+          if (-not $msiUninstall.WaitForExit(180000)) {
+            Stop-Process -Id $msiUninstall.Id -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $msiUninstallLog) {
+              Get-Content -LiteralPath $msiUninstallLog -Tail 80 | Write-Host
+            }
+            throw 'MSI silent uninstall timed out after 180 seconds'
+          }
+          $msiUninstall.WaitForExit()
           if ($msiUninstall.ExitCode -ne 0) {
             if (Test-Path -LiteralPath $msiUninstallLog) {
               Get-Content -LiteralPath $msiUninstallLog -Tail 80 | Write-Host
