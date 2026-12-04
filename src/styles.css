@@ -258,6 +258,9 @@ textarea,
 
 .truncate {
   min-width: 0;
+  line-height: 1.5;
+  padding-block: 1px;
+  margin-block: -1px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -645,7 +648,9 @@ textarea,
   display: grid;
   grid-template-columns: var(--rail-w) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) auto;
-  height: 100vh;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .app-content {
@@ -655,6 +660,7 @@ textarea,
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
 }
 
 .view {
@@ -667,6 +673,7 @@ textarea,
 .view > * {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
 }
 
 .view-title {
@@ -690,7 +697,10 @@ textarea,
   flex-direction: column;
   align-items: center;
   gap: 4px;
+  min-height: 0;
   padding: 10px 0 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
   border-right: 1px solid var(--border);
   background: var(--bg-rail);
 }
@@ -779,26 +789,37 @@ textarea,
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 26px;
-  padding: 0 8px;
+  min-height: 32px;
+  padding: 4px 10px;
   border-top: 1px solid var(--border);
   background: var(--bg-rail);
   color: var(--text);
   font-size: 12px;
+  line-height: 1.5;
   white-space: nowrap;
-  overflow: hidden;
+  overflow-x: clip;
 }
 .status-item {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: 0 1 auto;
   min-width: 0;
-  padding: 0 8px;
+  padding: 2px 8px;
+  line-height: 1.5;
+}
+.status-item-text {
+  min-width: 0;
+  padding-block: 2px;
+  margin-block: -2px;
+  line-height: 1.55;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .status-item + .status-item:not(.status-credit)::before {
   content: "";
+  flex: 0 0 auto;
   width: 1px;
   height: 12px;
   margin-right: 8px;
@@ -842,11 +863,12 @@ textarea,
 }
 .status-link {
   flex: 0 0 auto;
-  padding: 0 8px;
+  padding: 2px 8px;
   border: 0;
   background: transparent;
   color: var(--text-2);
   font-size: 12px;
+  line-height: 1.5;
   cursor: default;
 }
 .status-link:hover {
@@ -864,6 +886,7 @@ textarea,
 /* ---------- Global bars (recording / error outside the station view) ---------- */
 
 .global-bars {
+  flex: 0 0 auto;
   display: grid;
   gap: 8px;
   padding: 10px 16px;
@@ -908,6 +931,7 @@ textarea,
 
 .pane-toolbar,
 .pane-header {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -978,6 +1002,8 @@ textarea,
 .station-view {
   display: grid;
   grid-template-columns: minmax(0, 1fr) var(--capture-w);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
 }
 
 .browser-panel {
@@ -1318,6 +1344,7 @@ textarea,
 .history-view {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(360px, 40%);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -1326,10 +1353,12 @@ textarea,
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   padding-bottom: 4px;
 }
 
 .view-header {
+  flex: 0 0 auto;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -1338,6 +1367,7 @@ textarea,
 }
 
 .filter-bar {
+  flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1400,6 +1430,9 @@ textarea,
 }
 
 .calendar-browser {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
   margin: 0 16px 12px;
   padding: 10px 12px;
   border: 1px solid var(--border);
@@ -1493,14 +1526,17 @@ textarea,
 }
 
 .status-update-pill {
-  height: 20px;
-  padding: 0 8px;
+  flex: 0 0 auto;
+  min-height: 22px;
+  padding: 2px 10px;
   border: 1px solid var(--accent);
   border-radius: 999px;
   background: rgba(56, 189, 248, 0.14);
   color: var(--accent);
   font-size: 11px;
   font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
   cursor: pointer;
 }
 .status-update-pill:hover {
@@ -1603,6 +1639,7 @@ textarea,
 }
 
 .pane-message {
+  flex: 0 0 auto;
   padding: 0 16px 10px;
 }
 
@@ -1610,7 +1647,7 @@ textarea,
   --cols: minmax(140px, 1.5fr) minmax(118px, 1fr) 70px minmax(80px, 0.9fr) minmax(70px, 0.7fr) 78px;
   display: flex;
   flex-direction: column;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   margin: 0 16px;
   overflow: hidden;
@@ -1680,13 +1717,15 @@ textarea,
 }
 
 .pane-footer {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 42px;
-  padding: 6px 16px;
+  min-height: 44px;
+  padding: 8px 16px;
   font-size: 12.5px;
+  line-height: 1.5;
 }
 
 .history-detail-pane {
@@ -1786,6 +1825,7 @@ textarea,
 .settings-view {
   display: grid;
   grid-template-columns: 228px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-height: 0;
 }
 
@@ -2030,7 +2070,7 @@ textarea,
   flex-direction: column;
   width: 100%;
   max-width: 720px;
-  max-height: 80vh;
+  max-height: min(80vh, 100%);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -2040,6 +2080,7 @@ textarea,
 }
 
 .modal-header {
+  flex: 0 0 auto;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -2058,7 +2099,7 @@ textarea,
 
 .license-text {
   flex: 1 1 auto;
-  min-height: 120px;
+  min-height: 60px;
   margin: 0 22px 18px;
   padding: 14px;
   overflow: auto;
@@ -2074,12 +2115,14 @@ textarea,
 }
 
 .modal-footer {
+  flex: 0 0 auto;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
   padding: 14px 22px;
   border-top: 1px solid var(--border);
   background: var(--surface-2);
+  line-height: 1.5;
 }
 
 /* ---------- Narrow windows (min window size is 960×640) ---------- */
@@ -2107,7 +2150,7 @@ textarea,
 
 .report-dialog {
   max-width: 680px;
-  max-height: 88vh;
+  max-height: min(88vh, 100%);
 }
 .report-dialog:focus {
   outline: none;

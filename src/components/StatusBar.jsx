@@ -24,15 +24,19 @@ export default function StatusBar({
     <footer className="status-bar">
       <div className={`status-item status-camera is-${cameraState}`} title="สถานะกล้อง">
         <span className="status-dot" aria-hidden="true" />
-        <span className="status-text">{statusText}</span>
+        <span className="status-text status-item-text">{statusText}</span>
       </div>
       <div className="status-item status-muted">
-        {cameraSource === 'cctv' ? 'CCTV' : 'USB'}
-        {format ? ` · ${format}` : ''}
+        <span className="status-item-text">
+          {cameraSource === 'cctv' ? 'CCTV' : 'USB'}
+          {format ? ` · ${format}` : ''}
+        </span>
       </div>
       <div className="status-item" title="สถานี · ผู้บันทึก">
-        {station || 'ไม่ระบุสถานี'} ·{' '}
-        {operator ? operator : <span className="text-warning">ยังไม่ระบุผู้บันทึก</span>}
+        <span className="status-item-text">
+          {station || 'ไม่ระบุสถานี'} ·{' '}
+          {operator ? operator : <span className="text-warning">ยังไม่ระบุผู้บันทึก</span>}
+        </span>
       </div>
 
       <div className="status-spacer" />
@@ -42,12 +46,14 @@ export default function StatusBar({
           className={`status-item${lowDisk ? ' text-warning' : ' status-muted'}`}
           title="พื้นที่ว่างในโฟลเดอร์เก็บวิดีโอ"
         >
-          ดิสก์ว่าง {formatFreeSpace(diskFreeBytes)}
-          {remaining ? ` (${remaining})` : ''}
+          <span className="status-item-text">
+            ดิสก์ว่าง {formatFreeSpace(diskFreeBytes)}
+            {remaining ? ` (${remaining})` : ''}
+          </span>
         </div>
       )}
       <div className="status-item status-muted">
-        {appVersion ? `v${appVersion}` : 'Packing Cam'}
+        <span className="status-item-text">{appVersion ? `v${appVersion}` : 'Packing Cam'}</span>
       </div>
       {updateInfo?.updateAvailable && onOpenUpdates && (
         <button
@@ -60,7 +66,9 @@ export default function StatusBar({
         </button>
       )}
       <div className="status-item status-muted status-credit">
-        © 2026 Korraphol Dararattanasilp · All rights reserved
+        <span className="status-item-text">
+          © 2026 Korraphol Dararattanasilp · All rights reserved
+        </span>
       </div>
       <button type="button" className="status-link" onClick={onOpenLicense}>
         License

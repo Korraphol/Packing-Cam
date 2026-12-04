@@ -1,6 +1,6 @@
 [package]
 name = "packing-cam"
-version = "1.0.19"
+version = "1.0.20"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "MIT"

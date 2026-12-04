@@ -901,3 +901,20 @@
 - ผลตรวจจริง (verified):
   - `GET https://packing-cam-issue-relay.packing-cam-relay.workers.dev/health` → `HTTP/2 200` (`{"ok":true,"service":"packing-cam-issue-relay"}`)
   - `POST https://packing-cam-issue-relay.packing-cam-relay.workers.dev/v1/report` → `HTTP/2 201` สร้าง `https://github.com/Korraphol/Packing-Cam/issues/1` (`"warning":null`) และปิด smoke-test issue เรียบร้อยแล้ว (`gh issue close 1 --reason "not planned"`)
+
+
+## [2026-12-05] Antigravity | fix(ui): แก้ปัญหา footer ตกขอบและข้อความภาษาไทยถูกตัด — ผ่าน
+- สาเหตุ:
+  - `.status-bar` ใน `src/styles.css` ใช้ความสูงคงที่ `height: 26px` พร้อม `padding: 0 8px` และ `overflow: hidden` และ `.status-item` ใช้ `overflow: hidden` โดยไม่มีระยะห่างแนวตั้ง ทำให้สระบน/ล่างและวรรณยุกต์ภาษาไทย (`Leelawadee UI` บน Windows WebView2) หรือเมื่อหน้าจอมี scaling ถูกตัดขอบด้านล่าง/เห็นข้อความไม่เต็ม
+  - `.app-shell` ใช้ `height: 100vh` โดยไม่มี `overflow: hidden`, `.nav-rail` และ `.view > *` / `.station-view` ขาด `min-height: 0` และ `grid-template-rows: minmax(0, 1fr)`, และใน `HistoryView` เมื่อหน้าต่างเตี้ย (เช่น 520px พร้อมแถบแจ้งเตือน + ปฏิทินเปิดอยู่) `.history-list-pane` ดัน `<footer className="pane-footer">` ล้นออกนอกกรอบทับ `.status-bar` และตกขอบล่าง
+  - `.modal-header` / `.modal-footer` ใน `LicenseModal` และ `ReportIssueDialog` ขาด `flex: 0 0 auto` ทำให้เสี่ยงถูกบีบเมื่อความสูงหน้าต่างจำกัด รวมถึง `.truncate` ที่ใช้ในปุ่ม `.btn-sm` (`line-height: 1`)
+- การแก้ไข:
+  - `src/components/StatusBar.jsx`: ครอบข้อความในแต่ละช่องด้วย `<span className="status-item-text">` เพื่อรองรับ ellipsis แนวนอนโดยไม่ตัดสระ/วรรณยุกต์แนวตั้ง และคง Strict CSP (ไม่มี inline `style=`)
+  - `src/styles.css`:
+    - เปลี่ยน `.status-bar` จาก `height: 26px; overflow: hidden` เป็น `min-height: 32px; padding: 4px 10px; line-height: 1.5; overflow-x: clip` และปรับ `.status-item` / `.status-item-text` / `.status-link` / `.status-update-pill` ให้มี `line-height` และ `padding` แนวตั้งที่รองรับตัวอักษรภาษาไทยครบถ้วน
+    - ปรับ `.app-shell` เป็น `height: 100%; min-height: 0; overflow: hidden;`, เพิ่ม `min-height: 0` / `overflow: hidden` / `grid-template-rows: minmax(0, 1fr)` ให้ `.nav-rail`, `.app-content`, `.view > *`, `.station-view`, `.history-view`, `.settings-view`
+    - ปรับ `.history-list-pane` (`overflow: hidden`), `.data-table` (`flex: 1 1 0; min-height: 0`), `.calendar-browser` (`flex: 0 1 auto; min-height: 0; overflow-y: auto`), `.pane-footer` (`flex: 0 0 auto; min-height: 44px; padding: 8px 16px`) และ `.modal-card` / `.modal-header` / `.modal-footer` / `.license-text` / `.report-dialog` / `.truncate`
+- ผลตรวจจริง (verified):
+  - `npm test` — 85 passed, 0 failed
+  - `npm run build` (`vite build`) — passed (68 modules, `dist/assets/index-DtgiqTPq.css` 35.68 kB, `dist/assets/index-j_PxmO7U.js` 378.86 kB)
+  - อัปเดตเวอร์ชันเป็น `v1.0.20` (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`) และ push tag `v1.0.20`
