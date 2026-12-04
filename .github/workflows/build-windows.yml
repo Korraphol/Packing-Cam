@@ -91,7 +91,7 @@ jobs:
       - name: Audit Rust dependencies
         shell: pwsh
         run: |
-          $expectedAuditVersion = '0.22.2'
+          $expectedAuditVersion = '0.23.0'
           $currentAuditVersion = ''
           if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
             $currentAuditVersion = ((cargo audit --version) -replace '^cargo-audit\s+', '').Trim()

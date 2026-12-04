@@ -13,6 +13,4 @@ ignore = [
   "RUSTSEC-2026-0372",
 ]
 
-[output]
-# Fail on soundness advisories and yanked crates (also enforced explicitly via CLI flags in CI).
-deny = ["unsound", "yanked"]
+# Note: `--deny unsound --deny yanked` is enforced via CLI flags in CI.

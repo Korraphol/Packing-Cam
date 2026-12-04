@@ -736,3 +736,12 @@
   - `npm run build` — passed (63 modules, `dist/assets/index-DUvR6jvW.css` 32.46 kB, `dist/assets/index-ky_g4KMT.js` 339.45 kB)
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
 - เตรียม commit และ tag `v1.0.15` บน `main` เพื่อสร้าง Draft Release ผ่าน `.github/workflows/build-windows.yml`
+
+## [2026-12-04] Antigravity | fix(ci): แก้ `.cargo/audit.toml` และออก v1.0.16 — ผ่าน
+- แก้ `.cargo/audit.toml`: ลบบล็อก `[output]` (ที่ขาด field `quiet` ทำให้ `cargo-audit` parse error ใน CI) โดยคง `--deny unsound --deny yanked` บน CLI flag ของทั้ง `.github/workflows/ci.yml` และ `build-windows.yml`
+- ปรับเวอร์ชัน `cargo-audit` ที่ pin ใน CI จาก `0.22.2` → `0.23.0` ให้ตรงกับ cache บน Windows runner
+- ปรับเวอร์ชันจาก `1.0.15` → `1.0.16` (ไม่ย้าย tag `v1.0.15` เดิม) ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`
+- ผลตรวจจริง:
+  - `tomllib` (`.cargo/audit.toml`) + `ruby -ryaml` (`ci.yml`, `build-windows.yml`) — OK
+  - `npm test` — 55 passed, 0 failed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 93 passed, 0 failed
