@@ -1,6 +1,6 @@
 [package]
 name = "packing-cam"
-version = "1.0.17"
+version = "1.0.18"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "MIT"
@@ -47,6 +47,7 @@ windows = { version = "0.58", features = [
   "Win32_System_JobObjects",
   "Win32_System_Registry",
   "Win32_System_Shutdown",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",

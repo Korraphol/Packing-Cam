@@ -35,6 +35,14 @@ pub fn default_update_repo() -> String {
     DEFAULT_UPDATE_REPO.to_string()
 }
 
+pub fn default_issue_repo() -> String {
+    DEFAULT_UPDATE_REPO.to_string()
+}
+
+pub fn default_issue_redact() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -61,6 +69,13 @@ pub struct AppConfig {
     /// GitHub repository (`owner/repo`) used for in-app updates.
     #[serde(default = "default_update_repo")]
     pub update_repo: String,
+    /// GitHub repository (`owner/repo`) that receives problem reports (GitHub Issues).
+    #[serde(default = "default_issue_repo")]
+    pub issue_repo: String,
+    /// Mask order codes, operator names and Windows user names before a report leaves the
+    /// station (default on: the default repository is public).
+    #[serde(default = "default_issue_redact")]
+    pub issue_redact: bool,
     /// True when `config.json` existed (or could not be stated/read) due to a read/stat I/O error.
     /// While degraded, `save()` refuses to overwrite `config.json` to prevent losing user settings.
     #[serde(skip)]
@@ -152,6 +167,8 @@ impl AppConfig {
             max_recording_minutes: DEFAULT_MAX_RECORDING_MINUTES,
             auto_cleanup_min_free_gb: 0,
             update_repo: default_update_repo(),
+            issue_repo: default_issue_repo(),
+            issue_redact: default_issue_redact(),
             load_degraded: false,
             load_error: None,
         }
@@ -257,6 +274,8 @@ impl AppConfig {
                                 }
                                 parsed.update_repo = validate_github_repo(&parsed.update_repo)
                                     .unwrap_or_else(|_| default_update_repo());
+                                parsed.issue_repo = validate_github_repo(&parsed.issue_repo)
+                                    .unwrap_or_else(|_| default_issue_repo());
                                 return parsed;
                             }
                             Err(err) => {
@@ -416,6 +435,25 @@ pub fn record_keyring_path() -> PathBuf {
 
 pub fn update_token_path() -> PathBuf {
     app_data_dir().join("update-token.bin")
+}
+
+pub fn issue_token_path() -> PathBuf {
+    app_data_dir().join("issue-token.bin")
+}
+
+/// Pending crash / hang / unclean-exit records waiting to be reported or dismissed.
+pub fn incidents_dir() -> PathBuf {
+    app_data_dir().join("incidents")
+}
+
+/// Local copies of problem reports (always written; the only copy when no token is set).
+pub fn reports_dir() -> PathBuf {
+    app_data_dir().join("reports")
+}
+
+/// Present while the app runs; left behind when the process dies without a clean exit.
+pub fn session_marker_path() -> PathBuf {
+    app_data_dir().join("session.json")
 }
 
 pub fn validate_github_repo(raw: &str) -> Result<String, String> {

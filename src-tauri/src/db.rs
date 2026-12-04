@@ -1577,6 +1577,33 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
 
+    /// Order codes (newest first, at most `max_orders`) and operator names that a problem
+    /// report must mask before it leaves the station.
+    pub fn redaction_values(
+        &self,
+        max_orders: usize,
+        max_operators: usize,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let collect = |sql: &str, limit: usize| -> Result<Vec<String>, String> {
+            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![limit as i64], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        };
+        let orders = collect(
+            "SELECT order_code FROM videos WHERE order_code != '' \
+             GROUP BY order_code ORDER BY MAX(id) DESC LIMIT ?1",
+            max_orders,
+        )?;
+        let operators = collect(
+            "SELECT DISTINCT operator FROM videos WHERE operator != '' LIMIT ?1",
+            max_operators,
+        )?;
+        Ok((orders, operators))
+    }
+
     /// Removes a clip row after its file is gone. Pinned rows (including those pinned in
     /// the audit log or with tampered audit pin entries) are never removed.
     pub fn delete_video_row(&self, id: i64, action: &str, detail: &str) -> Result<bool, String> {

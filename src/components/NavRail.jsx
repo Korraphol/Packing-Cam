@@ -23,7 +23,14 @@ function RailButton({ active = false, icon, label, title, onClick, badge = false
   )
 }
 
-export default function NavRail({ view, onNavigate, recording = false, resolvedTheme, onToggleTheme }) {
+export default function NavRail({
+  view,
+  onNavigate,
+  recording = false,
+  resolvedTheme,
+  onToggleTheme,
+  onOpenReport = null,
+}) {
   const nextThemeLabel = resolvedTheme === 'dark' ? 'โหมดสว่าง' : 'โหมดมืด'
   return (
     <nav className="nav-rail" aria-label="เมนูหลัก">
@@ -44,6 +51,15 @@ export default function NavRail({ view, onNavigate, recording = false, resolvedT
       ))}
 
       <div className="rail-spacer" />
+
+      {onOpenReport && (
+        <RailButton
+          icon="bug"
+          label="รายงาน"
+          title="รายงานปัญหา (ส่งเข้า GitHub Issues พร้อม log)"
+          onClick={onOpenReport}
+        />
+      )}
 
       <RailButton
         icon={resolvedTheme === 'dark' ? 'sun' : 'moon'}

@@ -142,6 +142,13 @@ const PATHS = {
       <path d="M13.5 3.5V8.5h5M9 13h6M9 16.5h6" />
     </>
   ),
+  bug: (
+    <>
+      <rect x="7" y="7.5" width="10" height="12.5" rx="5" />
+      <path d="M9.5 7.5a2.5 2.5 0 0 1 5 0M12 11v9M7 12.5H3.5M20.5 12.5H17M7.5 9 5 6.5M16.5 9 19 6.5M7.2 16.5 4.5 19M16.8 16.5l2.7 2.5" />
+    </>
+  ),
+  send: <path d="M20.5 3.5 10 14M20.5 3.5 14 20.5l-4-6.5-6.5-4z" />,
 }
 
 export default function Icon({ name, size = 16, className = '', strokeWidth = 1.75 }) {

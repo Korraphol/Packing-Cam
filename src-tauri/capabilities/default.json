@@ -30,6 +30,15 @@
     "allow-launch-uninstaller",
     "allow-check-for-update",
     "allow-set-update-settings",
-    "allow-install-update"
+    "allow-install-update",
+    "allow-get-pending-incidents",
+    "allow-dismiss-incidents",
+    "allow-record-ui-error",
+    "allow-ui-heartbeat",
+    "allow-preview-issue-report",
+    "allow-submit-issue-report",
+    "allow-set-issue-report-settings",
+    "allow-open-issue-report-link",
+    "allow-export-logs"
   ]
 }

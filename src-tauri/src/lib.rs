@@ -2,6 +2,7 @@ pub mod commands;
 pub mod config;
 pub mod db;
 pub mod integrity;
+pub mod issue_report;
 pub mod logging;
 pub mod media_server;
 pub mod overlay;
@@ -78,6 +79,8 @@ mod win_shutdown_subclass {
                     );
                     let _ = engine.shutdown_finalize_only(ENDSESSION_FINALIZE_TIMEOUT);
                 }
+                // Windows is ending the session on purpose: not an unexpected exit.
+                crate::issue_report::end_session();
             }
             WM_NCDESTROY => {
                 let _ = RemoveWindowSubclass(hwnd, Some(shutdown_subclass_proc), uid_subclass);
@@ -188,6 +191,7 @@ fn install_panic_hook() {
             "panic".to_string()
         };
         tracing::error!("panic at {location}: {msg}");
+        issue_report::record_panic(&location, &msg);
         default_hook(info);
     }));
 }
@@ -195,6 +199,12 @@ fn install_panic_hook() {
 /// Shows a native error box (the release build has no console) and exits.
 fn fatal_startup_error(message: &str) -> ! {
     tracing::error!("startup failed: {message}");
+    issue_report::record_incident(
+        issue_report::KIND_STARTUP_FAILURE,
+        &format!("เปิดโปรแกรมไม่สำเร็จ: {message}"),
+        message,
+    );
+    issue_report::end_session();
     let _ = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title("Packing Cam")
@@ -234,6 +244,7 @@ pub fn run() {
     logging::init(&logs_dir());
     install_panic_hook();
     let _single_instance = acquire_single_instance();
+    issue_report::begin_session();
     tracing::info!("Packing Cam v{} starting", env!("CARGO_PKG_VERSION"));
 
     let cfg = AppConfig::load();
@@ -312,6 +323,8 @@ pub fn run() {
         .setup(move |app| {
             let app_state = app.state::<AppState>();
             app_state.engine.attach_app_handle(app.handle().clone());
+            issue_report::attach_app_handle(app.handle().clone());
+            issue_report::spawn_hang_watchdog(app.handle().clone());
             app_state
                 .videos_changed
                 .attach_app_handle(app.handle().clone());
@@ -385,6 +398,15 @@ pub fn run() {
             commands::check_for_update,
             commands::set_update_settings,
             commands::install_update,
+            issue_report::get_pending_incidents,
+            issue_report::dismiss_incidents,
+            issue_report::record_ui_error,
+            issue_report::ui_heartbeat,
+            issue_report::preview_issue_report,
+            issue_report::submit_issue_report,
+            issue_report::set_issue_report_settings,
+            issue_report::open_issue_report_link,
+            issue_report::export_logs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -403,6 +425,7 @@ pub fn run() {
                     Some(Err(err)) => tracing::warn!("finalizing clip on exit failed: {err}"),
                     None => {}
                 }
+                issue_report::end_session();
             }
         });
 }

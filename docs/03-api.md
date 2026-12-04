@@ -12,7 +12,7 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `diskTotalBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `updateRepo`, `hasUpdateToken` (boolean เท่านั้น ไม่คืนค่า token), `inAppUpdateEnabled` (`true` เฉพาะเมื่อฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` (Ed25519) และ/หรือ `PACKING_CAM_SIGNER_THUMBPRINT` (Authenticode) ที่ถูกต้องตอน build), `updateRepoReadOnly` (`true` เสมอ — แก้ `updateRepo` ได้เฉพาะใน `config.json`), `configLoadDegraded` (`true` เมื่ออ่าน `config.json` ล้มเหลวชั่วคราวและบล็อกการเขียนทับ), `configLoadError` (`string \| null`), `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `diskTotalBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `updateRepo`, `hasUpdateToken` (boolean เท่านั้น ไม่คืนค่า token), `issueRepo`, `hasIssueToken` (boolean), `issueRedact`, `inAppUpdateEnabled` (`true` เฉพาะเมื่อฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` (Ed25519) และ/หรือ `PACKING_CAM_SIGNER_THUMBPRINT` (Authenticode) ที่ถูกต้องตอน build), `updateRepoReadOnly` (`true` เสมอ — แก้ `updateRepo` ได้เฉพาะใน `config.json`), `configLoadDegraded` (`true` เมื่ออ่าน `config.json` ล้มเหลวชั่วคราวและบล็อกการเขียนทับ), `configLoadError` (`string \| null`), `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
 | `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (รันบน dedicated MTA thread) |
 | `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` (`width`, `height`, `fps`, `deviceLabel`, `deviceFallback`, `formatFallback`, `cameraGen`) | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` (เลือกจาก native mode + fallback) และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
 | `stop_camera` | `{ expectedGen? }` | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง (ข้ามคำสั่งเก่าเมื่อ `expectedGen` ไม่ตรงกับ session ปัจจุบัน) |
@@ -36,6 +36,15 @@
 | `check_for_update` | — | `UpdateCheckResult` | ตรวจเวอร์ชันล่าสุดจาก GitHub Releases (`updateRepo`, รองรับ Token สำหรับ Private Repo, จำกัดขนาดคำตอบ JSON และตัด URL ออกจาก error) โดยบังคับชนิดตัวติดตั้งตรงกับการติดตั้งปัจจุบัน (ไม่ fallback ข้าม NSIS↔MSI) คืน `currentVersion`, `latestVersion`, `updateAvailable`, `releaseUrl`, `releaseNotes`, `publishedAt`, `installerName`, `installerSize`, `installerKind`, `inAppUpdateEnabled`, `updateRepoReadOnly` |
 | `set_update_settings` | `{ repo?, token?, clearToken? }` | `RuntimeInfo` | `updateRepo` เป็นแบบอ่านอย่างเดียวจากหน้าจอ (ปฏิเสธหากส่ง `repo` ที่ต่างจากค่าปัจจุบัน — ต้องแก้ใน `config.json` โดยตรง); รองรับบันทึกหรือล้าง GitHub Token เท่านั้น (เข้ารหัส DPAPI ลง `update-token.bin` หรืออ่านจาก `PACKING_CAM_UPDATE_TOKEN`; ไม่เก็บใน `config.json` และไม่คืนค่า token ให้ UI) |
 | `install_update` | — | `string` | ปฏิเสธทันทีหากเวอร์ชันนี้ไม่ได้ผูก `PACKING_CAM_UPDATE_PUBLIC_KEY` หรือ `PACKING_CAM_SIGNER_THUMBPRINT` หรือกำลังอัดอยู่; ดาวน์โหลด `SHA256SUMS.txt` + `SHA256SUMS.txt.sig` (เมื่อผูก `PACKING_CAM_UPDATE_PUBLIC_KEY`, จำกัดขนาด) และตรวจลายเซ็น Ed25519 ก่อนดาวน์โหลดตัวติดตั้งชนิดเดียวกับที่ติดตั้งอยู่ (ใช้ `connect_timeout`/`read_timeout` แทน total timeout), เปิดล็อกไฟล์แบบ `FILE_SHARE_READ` เท่านั้นตลอดการตรวจ SHA-256 (และ Windows Authenticode ผ่าน `WinVerifyTrust` + ตรวจ leaf cert thumbprint แบบ constant-time เมื่อผูก `PACKING_CAM_SIGNER_THUMBPRINT` เสริม) ไปจนเปิดตัวติดตั้งสำเร็จ (`/P /UPDATE /R` สำหรับ NSIS หรือ `msiexec /i <path> /passive /norestart` สำหรับ MSI — ข้อความแจ้งให้เปิดโปรแกรมใหม่เองสำหรับ MSI), ตั้ง shutdown guard, บันทึก audit `app_update`, และปิดกล้อง/`work-site`/โปรแกรมหลังจากเปิดตัวติดตั้งสำเร็จเท่านั้น |
+| `get_pending_incidents` | — | `Incident[]` | incident ที่ยังไม่ได้รายงาน (`{ id, kind, occurredAt, appVersion, sessionId, summary, details }`) — `kind` = `panic` / `unclean_exit` / `hang` / `ui_error` / `startup_failure` |
+| `dismiss_incidents` | `{ ids }` | `()` | ลบ incident ที่ผู้ใช้กด "ไม่ต้องรายงาน" (ตรวจรูปแบบ id กัน path traversal) |
+| `record_ui_error` | `{ message, stack?, source? }` | `Incident \| null` | บันทึก error ของหน้าจอลง log + incident (`null` เมื่อซ้ำหรือเกิน 10 ครั้งต่อรอบการทำงาน) |
+| `ui_heartbeat` | `{ visible }` | `()` | heartbeat ทุก 5 วินาทีให้ hang watchdog (นับเฉพาะตอนหน้าจอมองเห็นได้) |
+| `preview_issue_report` | `{ request }` | `ReportPreview` (`{ title, text, repo, redact, hasToken, commentCount }`) | สร้างรายงานฉบับเต็มหลังปิดบังข้อมูลให้ผู้ใช้ตรวจก่อนส่ง |
+| `submit_issue_report` | `{ request, mode? }` | `SubmitResult` (`{ method, issueUrl, issueNumber, savedPath, warning }`) | `request` = `{ kind, title, description, includeLogs, incidentIds, context }`; บันทึกสำเนา `reports\report-*.md` เสมอ; `mode` `auto` = ส่งผ่าน GitHub API เมื่อมี Token (retry ไม่ใส่ labels เมื่อ 422, log ส่วนเกินส่งเป็น comment) มิฉะนั้นเปิดหน้า `issues/new` ที่กรอกข้อมูลไว้ + เปิด Explorer ที่ไฟล์รายงาน; `browser` = บังคับวิธีหลัง; จำกัด 1 ครั้งต่อ 15 วินาที; ลบ incident ที่แนบเมื่อสำเร็จ |
+| `set_issue_report_settings` | `{ repo?, token?, clearToken?, redact? }` | `RuntimeInfo` | ตั้ง `issueRepo` (`owner/repo`), `issueRedact` (บันทึกใน `config.json` แบบ transaction) และบันทึก/ล้าง Token (DPAPI ใน `issue-token.bin`; ไม่คืนค่า token ให้ UI) |
+| `open_issue_report_link` | `{ url }` | `()` | เปิดเบราว์เซอร์เฉพาะ `https://github.com/{issueRepo}/issues…` |
+| `export_logs` | `{ description?, context? }` | `{ path, bytes, redacted } \| null` | เปิดหน้าต่าง Save (เริ่มที่ Desktop, ชื่อ `PackingCam-log-<ชื่อเครื่อง>-<เวลา>.txt`) ให้ผู้ใช้เลือกที่บันทึก แล้วเขียนไฟล์ UTF-8 (BOM) ที่มีข้อมูลเครื่อง/สถานะโปรแกรม/incident ที่ค้างอยู่ + log ทั้งหมด (`packing-cam.log` + `.log.1` สูงสุด ~12 MB) ปิดบังข้อมูลตาม `issueRedact`; ไม่ทับ symlink/โฟลเดอร์ เขียนผ่านไฟล์ชั่วคราวแล้ว rename; เปิด Explorer ที่ไฟล์; `null` เมื่อผู้ใช้กดยกเลิก; ไม่ลบ incident |
 
 ## Tauri Events (Backend -> Frontend)
 
@@ -45,6 +54,7 @@
 - `recording-warning` — ส่งครั้งแรกที่ encoder ปฏิเสธเฟรม (`WriteSample` error) หรือฝัง overlay ไม่สำเร็จระหว่างอัด
 - `videos-imported` — ส่งจำนวนคลิปที่นำเข้าจาก background legacy/reconcile import เพื่อให้ UI รีเฟรชประวัติคลิปอัตโนมัติ
 - `videos-changed` — ส่ง payload `{ reason }` (`file_missing` หรือ `retention_cleanup`) เมื่อ backend พบว่าไฟล์ของคลิปในฐานข้อมูลถูกลบ/ย้ายหายไป (จาก local media server 404 แบบ throttle 500ms หรือคำสั่ง `toggle_pin_video` / `open_video_in_explorer` / `export_video_as` / `verify_video_integrity`) หรือเมื่อ retention ลบคลิปในพื้นหลัง เพื่อให้ UI รีเฟรชรายการคลิปและปฏิทินอัตโนมัติ
+- `app-incident` — payload `Incident` เมื่อ backend thread เกิด panic หรือหน้าต่าง/หน้าจอค้างแล้วกลับมาตอบสนอง เพื่อเด้งหน้าต่างรายงานปัญหา (UI เลื่อนไปหลังจบคลิปถ้ากำลังอัด)
 - `update-progress` — ส่งความคืบหน้าการอัปเดต `{ stage, downloadedBytes, totalBytes, percent }` (`checking`, `checksum`, `downloading`, `verifying`, `installing`)
 
 ## โครงสร้าง `VideoItemDto`
@@ -83,3 +93,9 @@
 - `maxRecordingMinutes` (ค่าเริ่มต้น `60`, สูงสุด `480`, `0` = ไม่จำกัด)
 - `autoCleanupMinFreeGb` (ค่าเริ่มต้น `0` = ปิด, สูงสุด `500` GB — ลบคลิปเก่าสุดที่ไม่ได้ปักหมุดเมื่อพื้นที่ว่างต่ำกว่าเกณฑ์)
 - ปรับค่าทั้ง 3 รายการได้ทันทีในหน้า **ตั้งค่า → นโยบายการบันทึก** ผ่าน `set_recording_policy` (หรือแก้ใน `%APPDATA%\PackingCam\PackingCam\config\config.json` แล้วเปิดโปรแกรมใหม่)
+
+## `config.json` ที่เกี่ยวข้องกับการรายงานปัญหา
+
+- `issueRepo` (ค่าเริ่มต้น `Korraphol/Packing-Cam`) — GitHub repository ที่รับรายงาน (ค่าที่ไม่ถูกต้องจะกลับเป็นค่าเริ่มต้นตอนโหลด)
+- `issueRedact` (ค่าเริ่มต้น `true`) — ปิดบังเลขออเดอร์ (รวมส่วนชื่อไฟล์คลิป), ชื่อผู้บันทึก และชื่อผู้ใช้ Windows ใน log/คำอธิบาย/สถานะก่อนส่ง; รหัสผ่านใน URL, GitHub token และ media token ถูกปิดบังเสมอ
+- Token อยู่ใน `%LOCALAPPDATA%\PackingCam\PackingCam\data\issue-token.bin` (DPAPI) ไม่ใช่ `config.json` — ใช้ fine-grained token เฉพาะ repo ปลายทาง สิทธิ์ **Issues: Read and write** อย่างเดียว

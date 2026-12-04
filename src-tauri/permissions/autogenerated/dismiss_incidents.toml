@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-dismiss-incidents"
+description = "Enables the dismiss_incidents command without any pre-configured scope."
+commands.allow = ["dismiss_incidents"]
+
+[[permission]]
+identifier = "deny-dismiss-incidents"
+description = "Denies the dismiss_incidents command without any pre-configured scope."
+commands.deny = ["dismiss_incidents"]

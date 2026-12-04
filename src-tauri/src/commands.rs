@@ -184,6 +184,9 @@ pub struct RuntimeInfo {
     pub auto_cleanup_min_free_gb: u32,
     pub update_repo: String,
     pub has_update_token: bool,
+    pub issue_repo: String,
+    pub has_issue_token: bool,
+    pub issue_redact: bool,
     pub in_app_update_enabled: bool,
     pub update_repo_read_only: bool,
     pub config_load_degraded: bool,
@@ -341,7 +344,7 @@ fn verify_record_on_disk_for_pin(
     Ok(())
 }
 
-fn build_runtime_info(
+pub(crate) fn build_runtime_info(
     cfg: AppConfig,
     uninstall_method: &'static str,
     media_base_url: &str,
@@ -366,6 +369,9 @@ fn build_runtime_info(
         auto_cleanup_min_free_gb: cfg.auto_cleanup_min_free_gb,
         update_repo: cfg.update_repo,
         has_update_token: has_update_token(),
+        issue_repo: cfg.issue_repo,
+        has_issue_token: crate::issue_report::has_issue_token(),
+        issue_redact: cfg.issue_redact,
         in_app_update_enabled: in_app_update_enabled(),
         update_repo_read_only: true,
         config_load_degraded: cfg.load_degraded,
@@ -377,7 +383,7 @@ fn build_runtime_info(
 
 /// Runs blocking work (camera engine round-trips, file hashing, Win32 shell calls) on
 /// Tokio's blocking pool so it never stalls the UI thread or an async worker.
-async fn run_blocking<T, F>(task: F) -> Result<T, String>
+pub(crate) async fn run_blocking<T, F>(task: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -742,7 +748,7 @@ impl Drop for StaComGuard {
 }
 
 #[cfg(target_os = "windows")]
-fn win_open_folder_and_select(target: &std::path::Path) -> Result<(), String> {
+pub(crate) fn win_open_folder_and_select(target: &std::path::Path) -> Result<(), String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -986,11 +992,6 @@ pub async fn pick_video_dir(
 
 #[cfg(target_os = "windows")]
 fn win_open_dir_in_shell(dir: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err("โฟลเดอร์เก็บวิดีโอไม่ถูกต้องหรือเป็น symlink".to_string());
@@ -1000,6 +1001,16 @@ fn win_open_dir_in_shell(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("ไม่พบโฟลเดอร์เก็บวิดีโอ: {e}"))?;
     let display = canon.to_string_lossy();
     let clean_str = display.strip_prefix("\\\\?\\").unwrap_or(&display);
+    win_shell_open(clean_str).map_err(|_| "เปิด Explorer ไม่สำเร็จ".to_string())
+}
+
+/// `ShellExecuteW(open)` on a path or an already-validated `https://` URL.
+#[cfg(target_os = "windows")]
+pub(crate) fn win_shell_open(clean_str: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let verb: Vec<u16> = std::ffi::OsStr::new("open")
         .encode_wide()
@@ -1022,7 +1033,7 @@ fn win_open_dir_in_shell(dir: &Path) -> Result<(), String> {
         )
     };
     if (hinst.0 as isize) <= 32 {
-        return Err("เปิด Explorer ไม่สำเร็จ".to_string());
+        return Err("ShellExecuteW ล้มเหลว".to_string());
     }
     Ok(())
 }
@@ -1052,7 +1063,7 @@ pub async fn open_video_dir(state: State<'_, AppState>) -> Result<(), String> {
 
 /// S59 (R17): Mutates a clone of `AppConfig`, persists it via `save_fn` first,
 /// and commits to the shared in-memory `Mutex<AppConfig>` ONLY after save succeeds.
-fn update_config_transactionally<F, S>(
+pub(crate) fn update_config_transactionally<F, S>(
     config_arc: &Mutex<AppConfig>,
     mutate: F,
     save_fn: S,

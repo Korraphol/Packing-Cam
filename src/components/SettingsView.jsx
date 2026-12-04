@@ -14,6 +14,7 @@ import AppMaintenanceSettings from './AppMaintenanceSettings.jsx'
 import CameraPreview from './CameraPreview.jsx'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
+import IssueReportSettings from './IssueReportSettings.jsx'
 import { FormMessage, Segmented, SettingRow, SettingsGroup } from './SettingsLayout.jsx'
 import WorkSiteSettings from './WorkSiteSettings.jsx'
 
@@ -26,6 +27,7 @@ const SECTIONS = [
   { id: 'policy', label: 'นโยบายการบันทึก', icon: 'clock' },
   { id: 'integrity', label: 'ความถูกต้องของข้อมูล', icon: 'shield' },
   { id: 'about', label: 'เกี่ยวกับโปรแกรม', icon: 'info' },
+  { id: 'report', label: 'รายงานปัญหา', icon: 'bug' },
 ]
 
 const THEME_OPTIONS = [
@@ -537,6 +539,7 @@ export default function SettingsView({
   onVideoDirChanged,
   onOpenedExternal = null,
   onOpenLicense,
+  onOpenReport,
   updateInfo = null,
   updateChecking = false,
   updating = false,
@@ -714,6 +717,12 @@ export default function SettingsView({
             onRuntimeInfo={onRuntimeInfo}
             onCheckForUpdate={onCheckForUpdate}
             onInstallUpdate={onInstallUpdate}
+          />
+
+          <IssueReportSettings
+            runtimeInfo={runtimeInfo}
+            onRuntimeInfo={onRuntimeInfo}
+            onOpenReport={onOpenReport}
           />
         </div>
       </div>

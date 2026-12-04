@@ -148,6 +148,13 @@
 - [ ] S70 อัปเกรด dependency: `axum` 0.8, `windows` 0.62, `directories` 6, pin Tauri `~2.13`, crate `hmac` (R54)
 - [ ] S71 ตัดสินใจเรื่องความเป็นส่วนตัวของ repo สาธารณะ (R55; D7)
 
+## รายงานปัญหาเข้า GitHub Issues (2026-12-04)
+
+- [x] S72 ระบบรายงานปัญหา (`src-tauri/src/issue_report.rs`, `ReportIssueDialog.jsx`, `IssueReportSettings.jsx`, `ErrorBoundary.jsx`, `src/lib/issueReport.js`): ปุ่ม "รายงาน" บน nav rail + หน้าตั้งค่า, แนบ log ล่าสุด + ข้อมูลเครื่อง (ชื่อเครื่อง ยี่ห้อ/รุ่น CPU RAM Windows/build WebView2) + สถานะโปรแกรม/กล้อง, เด้งหน้าต่างอัตโนมัติเมื่อ panic / ค้าง (hang watchdog) / ปิดตัวไม่ปกติ (session marker) / เปิดไม่ขึ้น / UI error (ไม่เด้งระหว่างอัดคลิป), ปิดบังเลขออเดอร์/ผู้บันทึก/ชื่อผู้ใช้ Windows (`issueRedact` ค่าเริ่มต้นเปิด) + secrets เสมอ, Token Issues: write แบบ DPAPI (`issue-token.bin`), fallback บันทึกไฟล์ + เปิดหน้า `issues/new` เมื่อไม่มี Token
+- [ ] S73 ผู้ดูแล: สร้าง fine-grained token (เฉพาะ repo ปลายทาง · Issues: Read and write) แล้วใส่ใน **ตั้งค่า → รายงานปัญหา** บนแต่ละสถานี และพิจารณาใช้ repo ส่วนตัวแยกสำหรับรายงาน (`issueRepo`)
+- [x] S75 ดึง log ออกมาเป็นไฟล์เพื่อส่งเอง (`export_logs`): ปุ่ม "บันทึก log เป็นไฟล์..." ในหน้าต่างรายงานและหน้าตั้งค่า → เลือกที่บันทึกเอง ได้ `.txt` (ข้อมูลเครื่อง + incident ค้าง + log ทั้งหมด, ปิดบังข้อมูลตาม `issueRedact`)
+- [ ] S74 ทดสอบบน Windows 10/11 จริง (รวมหน้าต่าง Save ของ `export_logs` และเปิด Explorer ที่ไฟล์): ส่ง issue ผ่าน API, fallback เปิดเบราว์เซอร์ + Explorer, ข้อมูลเครื่องจาก registry ถูกต้อง (Windows 11 แสดงเป็น 11), ปิดโปรแกรมจาก Task Manager แล้วเปิดใหม่ต้องเด้ง "ปิดตัวเอง", ไม่เด้งผิดหลัง sleep/ปิดเครื่อง/อัปเดต, ลาก/ย่อหน้าต่างนาน ๆ ไม่ถูกนับว่าค้าง
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย

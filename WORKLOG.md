@@ -822,3 +822,54 @@
 - ปรับเวอร์ชันจาก `1.0.16` → `1.0.17` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`
 - รวมการแก้ไขระบบแสดงเฉพาะไฟล์คลิปที่มีอยู่จริงบนดิสก์และซิงก์รายการ/ปฏิทินอัตโนมัติ (fix history disk sync)
 - เตรียม commit, tag `v1.0.17` และ push ขึ้น `origin` เพื่อสร้าง Draft Release ผ่าน `.github/workflows/build-windows.yml`
+
+
+## [2026-12-04] Claude Code | เพิ่มระบบรายงานปัญหาเข้า GitHub Issues พร้อม log และข้อมูลเครื่อง + เด้งรายงานอัตโนมัติเมื่อแครช/ค้าง/ปิดตัวเอง — S72 เสร็จ (รอทดสอบบน Windows จริง S74)
+- ตัดสินใจกับเจ้าของโปรเจกต์: ปลายทางตั้งค่าได้ (ค่าเริ่มต้น `Korraphol/Packing-Cam` ซึ่งเป็น public) + ปิดบังข้อมูลก่อนส่งเป็นค่าเริ่มต้น; Token ให้ผู้ดูแลใส่ในหน้าตั้งค่า (DPAPI) ไม่ฝังใน build
+- Backend `src-tauri/src/issue_report.rs` (ใหม่), `lib.rs`, `commands.rs`, `config.rs`, `db.rs`, `build.rs`, `capabilities/default.json`, `Cargo.toml` (`Win32_System_SystemInformation`), `nsis/hooks.nsh`:
+  - incident store `data\incidents\*.json` (สูงสุด 20), panic hook → incident + backtrace + event `app-incident`, session marker `session.json` ตรวจปิดตัวไม่ปกติ (ไม่ซ้ำกับ panic/hang ของรอบเดียวกัน; `WM_ENDSESSION`/`RunEvent::Exit` = ปิดปกติ), `fatal_startup_error` → incident `startup_failure`
+  - hang watchdog: ping main event loop ทุก 2 วินาที (ค้าง ≥ 20 วินาที) + UI heartbeat ทุก 5 วินาทีเฉพาะตอนมองเห็น (ค้าง ≥ 30 วินาที), ข้ามช่วงเครื่อง sleep, บันทึกทันทีที่เริ่มค้างและอัปเดตเมื่อกลับมาตอบสนอง
+  - ข้อมูลเครื่องจาก registry (`ProductName` แก้เป็น Windows 11 เมื่อ build ≥ 22000, `DisplayVersion`, build.UBR, BIOS manufacturer/model, CPU) + `GlobalMemoryStatusEx` + WebView2 version
+  - `Redactor`: เลขออเดอร์จาก DB (รวมรูปแบบ `safe_order` และส่วนชื่อไฟล์คลิป `-YYYYMMDD-HHMMSS-mmm-hex8`), ชื่อผู้บันทึก, ชื่อผู้ใช้ใน path `\Users\<user>\`; credentials ใน URL / GitHub token / media token ถูกปิดบังเสมอ
+  - รายงาน markdown: body ≤ 60,000 ตัวอักษร (log ใหม่สุด) + comment log เพิ่มสูงสุด 2 ส่วน, กัน `@mention`/code fence, labels (`bug`, `packing-cam-report`, ชนิด) retry ไม่ใส่ labels เมื่อ 422, rate limit 15 วินาที, บันทึกสำเนา `reports\report-*.md` (สูงสุด 30), fallback เปิด `issues/new` ที่กรอกข้อมูล (URL ≤ 7,000) + Explorer ที่ไฟล์รายงาน
+  - 8 commands ใหม่: `get_pending_incidents`, `dismiss_incidents`, `record_ui_error`, `ui_heartbeat`, `preview_issue_report`, `submit_issue_report`, `set_issue_report_settings`, `open_issue_report_link` (เปิดได้เฉพาะ `https://github.com/{issueRepo}/issues…`)
+- Frontend: `ReportIssueDialog.jsx` (ดูตัวอย่างข้อมูลที่จะส่ง, ไม่ต้องรายงาน/ไว้ทีหลัง/ส่ง, fallback ส่งผ่านเบราว์เซอร์), `IssueReportSettings.jsx`, `ErrorBoundary.jsx`, `src/lib/issueReport.js` + test, ปุ่ม "รายงาน" ใน `NavRail`, หน้าตั้งค่าหมวด "รายงานปัญหา", `App.jsx` (pending incidents, `window.onerror`/`unhandledrejection`, heartbeat, ไม่เด้งระหว่างอัด/อัปเดต และ focus ที่กรอบหน้าต่างแทนช่องข้อความเมื่อเด้งเอง เพื่อไม่ให้แย่งรหัสจากเครื่องสแกน), `tauriMock.js` (`__packingCamMock.incident()`)
+- เอกสาร: `README.md`, `docs/02-architecture.md`, `docs/03-api.md`, `TODO.md` (S72–S74)
+- ผลตรวจจริง (verified):
+  - `npm test` — 82 passed, 0 failed (เพิ่ม `src/lib/issueReport.test.js` 9 tests)
+  - `npm run build` — passed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 118 passed, 0 failed (เพิ่ม `issue_report::tests` 14 tests)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` — passed (macOS)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (โค้ด Windows: registry/`GlobalMemoryStatusEx`/`ShellExecuteW`)
+  - ทดสอบ UI ด้วย `npm run dev` + `?mock`: เด้งเมื่อค้าง/UI error/panic, เลื่อนไปหลังจบคลิปขณะอัด, "ไว้ทีหลัง" ไม่เด้งซ้ำ, "ไม่ต้องรายงาน" ลบ incident, ส่งแบบ API และแบบเบราว์เซอร์, ตั้ง Token ในหน้าตั้งค่า
+  - ยังไม่ได้ทดสอบ: ส่งเข้า GitHub จริงด้วย Token และบนเครื่อง Windows จริง (S74)
+
+
+## [2026-12-04] Claude Code | ดึง log ออกมาเป็นไฟล์เพื่อส่งเอง (`export_logs`) — S75 เสร็จ (รอทดสอบบน Windows จริงใน S74)
+- คำขอ: ให้ดึง log ออกมาไว้ในที่ที่เลือกเอง เพื่อส่งแยกแบบง่าย ๆ
+- Backend `issue_report.rs`: command ใหม่ `export_logs` (หน้าต่าง Save ของ `rfd` เริ่มที่ Desktop, ชื่อไฟล์ `PackingCam-log-<COMPUTERNAME>-<YYYYMMDD-HHMMSS>.txt`), เนื้อหา = สรุปเครื่อง/สถานะโปรแกรม/incident ที่ค้าง (ชุดเดียวกับรายงาน GitHub) + log ทั้งหมด (`packing-cam.log.1` + `packing-cam.log`, สูงสุด 12 MB) ผ่าน `Redactor` ตาม `issueRedact`, UTF-8 BOM, ปฏิเสธ symlink/โฟลเดอร์, เขียน temp แล้ว rename, เปิด Explorer ที่ไฟล์, ไม่ลบ incident; ลงทะเบียนใน `build.rs`, `capabilities/default.json` (`allow-export-logs`), `lib.rs`
+- Frontend: `exportLogs()` ใน `api.js`, `describeExportResult()` ใน `issueReport.js` (+ test), ปุ่ม "บันทึก log เป็นไฟล์..." ใน `ReportIssueDialog.jsx` (แนบคำอธิบายและสถานะหน้าจอ) และแถว "ดึง log ออกมาเป็นไฟล์" ใน `IssueReportSettings.jsx`, mock ใน `tauriMock.js`
+- กู้ไฟล์ที่หายไปจาก working tree (`issue_report.rs`, `issueReport.js` + test, `ReportIssueDialog.jsx`, `IssueReportSettings.jsx`, `ErrorBoundary.jsx`) กลับมาครบพร้อมการแก้ไขก่อนหน้า
+- เอกสาร: `docs/03-api.md`, `README.md`, `TODO.md` (S75)
+- ผลตรวจจริง (verified):
+  - `npm test` — 83 passed, 0 failed
+  - `npm run build` — passed
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 122 passed, 0 failed (เพิ่ม test ชื่อไฟล์, เนื้อหาไฟล์ export ที่มี log ทั้งหมดและถูกปิดบัง, การเขียนไฟล์/ปฏิเสธปลายทางที่ไม่ถูกต้อง)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` — passed (macOS)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed
+  - ทดสอบ UI ด้วย `npm run dev` + `?mock`: ปุ่มในหน้าต่างรายงานและหน้าตั้งค่าแสดงตำแหน่งไฟล์ที่บันทึก
+  - ยังไม่ได้ทดสอบ: หน้าต่าง Save จริงและการเปิด Explorer บน Windows (S74)
+
+
+## [2026-12-04] Antigravity | fix(updater/ci): แก้ชื่อไฟล์ใน SHA256SUMS.txt ให้ตรงกับ GitHub Release และออก release v1.0.18 — ผ่าน
+- แก้ปัญหาอัปเดตจาก `v1.0.16` → `v1.0.17` แล้วพบ `"ไม่พบค่า SHA-256 ของ Packing.Cam_... ใน SHA256SUMS.txt"` (เกิดจาก `productName` มีช่องว่างทำให้ไฟล์บน GitHub Releases ถูกแปลงเป็นจุด `.` ขณะที่ `SHA256SUMS.txt` ยังเป็นช่องว่าง):
+  - `.github/workflows/build-windows.yml`: normalize ชื่อไฟล์ตัวติดตั้ง (แทนที่ช่องว่างด้วย `.`, ตรวจรูปแบบ `^[A-Za-z0-9._-]+$`, กันชื่อซ้ำ) ก่อนสร้าง `SHA256SUMS.txt` และเซ็น `SHA256SUMS.txt.sig` เพื่อให้เครื่องที่รัน `v1.0.16` เดิมอัปเดตตรงมา `v1.0.18` ได้ทันที พร้อมเพิ่ม guard ใน `smoke-test-windows`
+  - `src-tauri/src/updater.rs`: เสริม `parse_sha256sums` ให้ตัด UTF-8 BOM, เทียบชื่อตรงตัวก่อน, รองรับ fallback ชื่อแบบ GitHub (ช่องว่าง ↔ จุด) เมื่อไม่กำกวม และปฏิเสธหากพบ hash ขัดแย้ง (+ unit test)
+- ปรับเวอร์ชันจาก `1.0.17` → `1.0.18` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md` (รวมงาน S72 `issue_report`, S75 `export_logs` และแก้ updater SHA-256)
+- ผลตรวจจริง (verified):
+  - `ruby -ryaml -e 'YAML.load_file(".github/workflows/build-windows.yml"); puts "YAML OK"'` — `YAML OK`
+  - `npm test` — 83 passed, 0 failed (`808.85ms`)
+  - `npm run build` — passed (68 modules, `dist/assets/index-DhSzuver.css` 34.95 kB, `dist/assets/index-Xdf7ejc8.js` 374.57 kB)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 122 passed, 0 failed (`0.35s`)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` — 0 warnings / 0 errors
+- เตรียม commit, tag `v1.0.18` และ push ขึ้น `origin`

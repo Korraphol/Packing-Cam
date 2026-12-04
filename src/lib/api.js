@@ -127,3 +127,42 @@ export function setUpdateSettings({ token = null, clearToken = false } = {}) {
 export function installUpdate() {
   return tauriInvoke('install_update')
 }
+
+// Problem reports (GitHub Issues) — see src-tauri/src/issue_report.rs
+export function getPendingIncidents() {
+  return tauriInvoke('get_pending_incidents')
+}
+
+export function dismissIncidents(ids) {
+  return tauriInvoke('dismiss_incidents', { ids })
+}
+
+export function recordUiError(message, stack = '', source = 'window') {
+  return tauriInvoke('record_ui_error', { message, stack, source })
+}
+
+export function sendUiHeartbeat(visible) {
+  return tauriInvoke('ui_heartbeat', { visible })
+}
+
+export function previewIssueReport(request) {
+  return tauriInvoke('preview_issue_report', { request })
+}
+
+export function submitIssueReport(request, mode = 'auto') {
+  return tauriInvoke('submit_issue_report', { request, mode })
+}
+
+export function setIssueReportSettings({ repo = null, token = null, clearToken = false, redact = null } = {}) {
+  return tauriInvoke('set_issue_report_settings', { repo, token, clearToken, redact })
+}
+
+export function openIssueReportLink(url) {
+  return tauriInvoke('open_issue_report_link', { url })
+}
+
+// Save dialog → `.txt` with machine info + the full log, for sending by hand.
+// Resolves `null` when the user cancels the dialog.
+export function exportLogs({ description = '', context = null } = {}) {
+  return tauriInvoke('export_logs', { description, context })
+}

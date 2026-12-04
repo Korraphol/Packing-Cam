@@ -25,6 +25,15 @@ fn main() {
             "check_for_update",
             "set_update_settings",
             "install_update",
+            "get_pending_incidents",
+            "dismiss_incidents",
+            "record_ui_error",
+            "ui_heartbeat",
+            "preview_issue_report",
+            "submit_issue_report",
+            "set_issue_report_settings",
+            "open_issue_report_link",
+            "export_logs",
         ]),
     );
 

@@ -521,11 +521,36 @@ pub fn is_safe_installer_name(name: &str) -> bool {
     lower.ends_with(".exe") || lower.ends_with(".msi")
 }
 
+fn normalize_release_asset_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut in_ws = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_whitespace() {
+            if !in_ws {
+                out.push('.');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    out
+}
+
 pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
     let target = filename.trim();
     if target.is_empty() {
         return None;
     }
+    let normalized_target = normalize_release_asset_name(target);
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+
+    let mut exact_match: Option<String> = None;
+    let mut exact_conflict = false;
+    let mut normalized_match: Option<String> = None;
+    let mut normalized_conflict = false;
+
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -543,11 +568,35 @@ pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
             continue;
         }
         let cleaned_name = name_raw.trim().trim_start_matches('*');
+        if cleaned_name.is_empty() {
+            continue;
+        }
         if cleaned_name == target {
-            return Some(hash);
+            match &exact_match {
+                Some(prev) if prev != &hash => exact_conflict = true,
+                None => exact_match = Some(hash.clone()),
+                _ => {}
+            }
+        }
+        if normalize_release_asset_name(cleaned_name) == normalized_target {
+            match &normalized_match {
+                Some(prev) if prev != &hash => normalized_conflict = true,
+                None => normalized_match = Some(hash),
+                _ => {}
+            }
         }
     }
-    None
+
+    if exact_conflict {
+        return None;
+    }
+    if exact_match.is_some() {
+        return exact_match;
+    }
+    if normalized_conflict {
+        return None;
+    }
+    normalized_match
 }
 
 struct CandidateRelease<'a> {
@@ -1619,6 +1668,61 @@ mod tests {
             Some(hash_msi)
         );
         assert_eq!(parse_sha256sums(&text, "other.exe"), None);
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_bom_github_space_dot_fallback_and_rejects_conflicts() {
+        let hash_exe = "a".repeat(64);
+        let hash_msi = "b".repeat(64);
+        let hash_alt = "c".repeat(64);
+
+        // Leading UTF-8 BOM + spaces in SHA256SUMS.txt vs GitHub-sanitized dot in asset name.
+        let with_bom_and_spaces = format!(
+            "\u{feff}{hash_exe}  Packing Cam_1.0.17_x64-setup.exe\r\n{hash_msi} *Packing  Cam_1.0.17_x64_en-US.msi\r\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&with_bom_and_spaces, "Packing.Cam_1.0.17_x64-setup.exe"),
+            Some(hash_exe.clone())
+        );
+        assert_eq!(
+            parse_sha256sums(&with_bom_and_spaces, "Packing.Cam_1.0.17_x64_en-US.msi"),
+            Some(hash_msi.clone())
+        );
+
+        // Exact match takes precedence even when another normalized variant exists.
+        let exact_plus_space = format!(
+            "{hash_alt}  Packing Cam_1.0.18_x64-setup.exe\n{hash_exe}  Packing.Cam_1.0.18_x64-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&exact_plus_space, "Packing.Cam_1.0.18_x64-setup.exe"),
+            Some(hash_exe.clone())
+        );
+
+        // Duplicate exact entries with identical hash are fine; conflicting hashes MUST be rejected.
+        let dup_same_exact = format!(
+            "{hash_exe}  Packing.Cam_1.0.18_x64-setup.exe\n{hash_exe}  Packing.Cam_1.0.18_x64-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&dup_same_exact, "Packing.Cam_1.0.18_x64-setup.exe"),
+            Some(hash_exe.clone())
+        );
+
+        let dup_conflict_exact = format!(
+            "{hash_exe}  Packing.Cam_1.0.18_x64-setup.exe\n{hash_alt}  Packing.Cam_1.0.18_x64-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&dup_conflict_exact, "Packing.Cam_1.0.18_x64-setup.exe"),
+            None
+        );
+
+        // Conflicting normalized fallback entries MUST be rejected.
+        let dup_conflict_norm = format!(
+            "{hash_exe}  Packing Cam_1.0.18_x64-setup.exe\n{hash_alt}  Packing  Cam_1.0.18_x64-setup.exe\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&dup_conflict_norm, "Packing.Cam_1.0.18_x64-setup.exe"),
+            None
+        );
     }
 
     #[test]

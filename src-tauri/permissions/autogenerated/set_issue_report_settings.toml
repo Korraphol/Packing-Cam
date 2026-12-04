@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-issue-report-settings"
+description = "Enables the set_issue_report_settings command without any pre-configured scope."
+commands.allow = ["set_issue_report_settings"]
+
+[[permission]]
+identifier = "deny-set-issue-report-settings"
+description = "Denies the set_issue_report_settings command without any pre-configured scope."
+commands.deny = ["set_issue_report_settings"]

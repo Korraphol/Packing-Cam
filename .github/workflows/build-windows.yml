@@ -396,10 +396,19 @@ jobs:
           $outDir = 'release-assets'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
+          $seenAssetNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           $checksumLines = foreach ($item in $bundles) {
-            Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $outDir $item.Name) -Force
-            $hash = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($item.Name)"
+            $assetName = $item.Name -replace '\s+', '.'
+            if ($assetName -notmatch '^[A-Za-z0-9._-]+$') {
+              throw "Normalized release asset name '$assetName' (from '$($item.Name)') contains unsupported characters."
+            }
+            if (-not $seenAssetNames.Add($assetName)) {
+              throw "Duplicate normalized release asset name: $assetName"
+            }
+            $destPath = Join-Path $outDir $assetName
+            Copy-Item -LiteralPath $item.FullName -Destination $destPath -Force
+            $hash = (Get-FileHash -LiteralPath $destPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $assetName"
           }
           $sumsPath = Join-Path $outDir 'SHA256SUMS.txt'
           $sumsText = ($checksumLines -join "`n") + "`n"
@@ -477,6 +486,9 @@ jobs:
             }
             $expected = $Matches[1].ToLowerInvariant()
             $fileName = $Matches[2].Trim()
+            if ($fileName -notmatch '^[A-Za-z0-9._-]+$') {
+              throw "Invalid release asset filename in SHA256SUMS.txt (must match ^[A-Za-z0-9._-]+$ with no whitespace so GitHub Releases does not rename it): '$fileName'"
+            }
             $filePath = Join-Path 'artifacts' $fileName
             if (-not (Test-Path -LiteralPath $filePath)) {
               throw "File listed in SHA256SUMS.txt not found: $fileName"

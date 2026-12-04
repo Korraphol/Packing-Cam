@@ -107,6 +107,11 @@ export function installTauriMock() {
     diskTotalBytes: 500 * GB,
     updateRepo: 'Korraphol/Packing-Cam',
     hasUpdateToken: false,
+    issueRepo: 'Korraphol/Packing-Cam',
+    hasIssueToken: false,
+    issueRedact: true,
+    incidents: [],
+    issueCount: 0,
     inAppUpdateEnabled: false,
     updateRepoReadOnly: true,
     recoveredFiles: 0,
@@ -142,6 +147,9 @@ export function installTauriMock() {
       autoCleanupMinFreeGb: state.autoCleanupMinFreeGb,
       updateRepo: state.updateRepo,
       hasUpdateToken: state.hasUpdateToken,
+      issueRepo: state.issueRepo,
+      hasIssueToken: state.hasIssueToken,
+      issueRedact: state.issueRedact,
       inAppUpdateEnabled: state.inAppUpdateEnabled,
       updateRepoReadOnly: state.updateRepoReadOnly,
       configLoadDegraded: false,
@@ -158,6 +166,20 @@ export function installTauriMock() {
             deviceLabel: cameras[0].label,
           }
         : null,
+    }
+  }
+
+  function mockIncident(kind, summary) {
+    const now = new Date()
+    const stamp = now.toISOString().replace(/[-:T]/g, '').slice(0, 14)
+    return {
+      id: `${stamp.slice(0, 8)}-${stamp.slice(8)}-${kind.replace('_', '-')}-${Math.random().toString(16).slice(2, 10)}`,
+      kind,
+      occurredAt: now.toISOString(),
+      appVersion: APP_VERSION,
+      sessionId: 'mock',
+      summary,
+      details: '',
     }
   }
 
@@ -389,6 +411,75 @@ export function installTauriMock() {
       }
       return runtimeInfo()
     },
+    get_pending_incidents: () => [...state.incidents],
+    dismiss_incidents: (args) => {
+      const drop = new Set(args.ids ?? [])
+      state.incidents = state.incidents.filter((item) => !drop.has(item.id))
+      return null
+    },
+    record_ui_error: (args) => {
+      const incident = mockIncident('ui_error', `หน้าจอโปรแกรมเกิดข้อผิดพลาด: ${args.message}`)
+      state.incidents.push(incident)
+      return incident
+    },
+    ui_heartbeat: () => null,
+    preview_issue_report: async (args) => {
+      await sleep(200)
+      const req = args.request ?? {}
+      return {
+        title: `[รายงานปัญหา] ${req.title} · v${APP_VERSION}`,
+        text: `# [รายงานปัญหา] ${req.title}\n\n### รายละเอียดจากผู้ใช้\n\n${req.description || '_ผู้ใช้ไม่ได้ระบุรายละเอียด_'}\n\n### เครื่องที่ใช้งาน\n\n| ชื่อเครื่อง | PACK-PC-01 |\n| ระบบปฏิบัติการ | Windows 11 Pro 23H2 (build 22631.4602) x86_64 |\n\n### สถานะโปรแกรม (ui)\n\n${JSON.stringify(req.context, null, 2)}\n\n${req.includeLogs ? '### Log\n\n2026-12-04T10:00:00 INFO Packing Cam starting (mock)' : '_ผู้ใช้เลือกไม่แนบ log_'}`,
+        repo: state.issueRepo,
+        redact: state.issueRedact,
+        hasToken: state.hasIssueToken,
+        commentCount: 0,
+      }
+    },
+    submit_issue_report: async (args) => {
+      await sleep(400)
+      const ids = new Set(args.request?.incidentIds ?? [])
+      state.incidents = state.incidents.filter((item) => !ids.has(item.id))
+      if (state.hasIssueToken && args.mode !== 'browser') {
+        state.issueCount += 1
+        return {
+          method: 'api',
+          issueUrl: `https://github.com/${state.issueRepo}/issues/${100 + state.issueCount}`,
+          issueNumber: 100 + state.issueCount,
+          savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+          warning: null,
+        }
+      }
+      return {
+        method: 'browser',
+        issueUrl: null,
+        issueNumber: null,
+        savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+        warning: null,
+      }
+    },
+    set_issue_report_settings: (args) => {
+      if (args.repo && !/^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(String(args.repo).trim())) {
+        throw new Error('รูปแบบชื่อ GitHub repository ไม่ถูกต้อง (ต้องเป็น owner/repo เช่น Korraphol/Packing-Cam)')
+      }
+      if (args.repo) state.issueRepo = String(args.repo).trim()
+      if (args.clearToken) state.hasIssueToken = false
+      else if (args.token && String(args.token).trim()) state.hasIssueToken = true
+      if (typeof args.redact === 'boolean') state.issueRedact = args.redact
+      return runtimeInfo()
+    },
+    open_issue_report_link: () => null,
+    export_logs: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      return {
+        path: `C:\\Users\\packer\\Desktop\\PackingCam-log-PACK-PC-01-${new Date()
+          .toISOString()
+          .slice(0, 19)
+          .replace(/[-:]/g, '')
+          .replace('T', '-')}.txt`,
+        bytes: 184_320,
+        redacted: state.issueRedact,
+      }
+    },
     install_update: async () => {
       if (!state.inAppUpdateEnabled) {
         throw new Error(
@@ -462,6 +553,13 @@ export function installTauriMock() {
   window.__packingCamMock = {
     state,
     emit,
+    // __packingCamMock.incident('hang', 'หน้าต่างโปรแกรมค้างประมาณ 25 วินาที แล้วกลับมาทำงานต่อ')
+    incident(kind = 'hang', summary = 'หน้าต่างโปรแกรมค้างประมาณ 25 วินาที แล้วกลับมาทำงานต่อ') {
+      const item = mockIncident(kind, summary)
+      state.incidents.push(item)
+      emit('app-incident', item)
+      return item
+    },
     failNext(cmd, message) {
       failNext.set(cmd, message)
     },

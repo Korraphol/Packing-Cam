@@ -7,11 +7,13 @@ import Icon from './components/Icon.jsx'
 import InfoBar from './components/InfoBar.jsx'
 import LicenseModal from './components/LicenseModal.jsx'
 import NavRail from './components/NavRail.jsx'
+import ReportIssueDialog from './components/ReportIssueDialog.jsx'
 import SettingsView from './components/SettingsView.jsx'
 import StatusBar from './components/StatusBar.jsx'
 import { useTheme } from './hooks/useTheme.js'
 import {
   checkForUpdate,
+  getPendingIncidents,
   getRuntimeInfo,
   installUpdate,
   listNativeCameras,
@@ -22,6 +24,8 @@ import {
   startNativeRecording,
   stopNativeCamera,
   stopNativeRecording,
+  recordUiError,
+  sendUiHeartbeat,
   togglePinVideo,
 } from './lib/api.js'
 import { formatElapsed, formatFreeSpace, formatVideoFormat } from './lib/format.js'
@@ -36,6 +40,17 @@ import {
   reconcileSelectedVideo,
   shouldAutoRefresh,
 } from './lib/historySync.js'
+import {
+  HEARTBEAT_INTERVAL_MS,
+  buildReportContext,
+  canAutoOpenReport,
+  isIgnorableUiError,
+  mergeIncidents,
+  normalizeUiError,
+  primaryIncidentKind,
+  removeIncidents,
+  unsnoozedIncidents,
+} from './lib/issueReport.js'
 import { normalizeScannedCode } from './lib/kedmanee.js'
 import { describeAutoStopReason, formatMaxRecording } from './lib/recordingStatus.js'
 import {
@@ -124,6 +139,9 @@ export default function App() {
   const [cameraSource, setCameraSourceState] = useState('usb')
   const [cctvUrl, setCctvUrl] = useState('')
   const [licenseOpen, setLicenseOpen] = useState(false)
+  const [reportDialog, setReportDialog] = useState({ open: false, kind: 'manual', incidents: [], auto: false })
+  const [pendingIncidents, setPendingIncidents] = useState([])
+  const [snoozedIncidentIds, setSnoozedIncidentIds] = useState(() => new Set())
   const [elapsed, setElapsed] = useState(0)
   const [devices, setDevices] = useState([])
   const [deviceId, setDeviceId] = useState(initialSettings.deviceId)
@@ -161,7 +179,8 @@ export default function App() {
   const dateFromRef = useRef(dateFrom)
   const dateToRef = useRef(dateTo)
   const viewRef = useRef(view)
-  const licenseOpenRef = useRef(licenseOpen)
+  const modalOpenRef = useRef(licenseOpen)
+  const reportContextRef = useRef(() => ({}))
   const historyRef = useRef(history)
   const recentRef = useRef(recent)
   const selectedVideoRef = useRef(selectedVideo)
@@ -242,13 +261,90 @@ export default function App() {
 
   useEffect(() => {
     viewRef.current = view
-    licenseOpenRef.current = licenseOpen
-  }, [view, licenseOpen])
+    modalOpenRef.current = licenseOpen || reportDialog.open
+  }, [view, licenseOpen, reportDialog.open])
+
+  // ---- Problem reports: pending incidents, UI errors and the hang-watchdog heartbeat ----
+  useEffect(() => {
+    if (!isTauriRuntime()) return undefined
+    let cancelled = false
+    getPendingIncidents()
+      .then((items) => {
+        if (!cancelled && Array.isArray(items) && items.length) {
+          setPendingIncidents((prev) => mergeIncidents(prev, items))
+        }
+      })
+      .catch(() => {})
+
+    const reportUiError = (input, source) => {
+      const { message, stack } = normalizeUiError(input)
+      if (isIgnorableUiError(message)) return
+      recordUiError(message, stack, source)
+        .then((incident) => {
+          if (incident) setPendingIncidents((prev) => mergeIncidents(prev, [incident]))
+        })
+        .catch(() => {})
+    }
+    const handleError = (event) => reportUiError(event, 'window.onerror')
+    const handleRejection = (event) => reportUiError(event, 'unhandledrejection')
+    window.addEventListener('error', handleError)
+    window.addEventListener('unhandledrejection', handleRejection)
+
+    const beat = () => {
+      sendUiHeartbeat(document.visibilityState === 'visible').catch(() => {})
+    }
+    beat()
+    const timer = setInterval(beat, HEARTBEAT_INTERVAL_MS)
+    document.addEventListener('visibilitychange', beat)
+
+    return () => {
+      cancelled = true
+      window.removeEventListener('error', handleError)
+      window.removeEventListener('unhandledrejection', handleRejection)
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', beat)
+    }
+  }, [])
+
+  // Pop the report dialog up by itself only when it cannot swallow barcode scans.
+  useEffect(() => {
+    const waiting = unsnoozedIncidents(pendingIncidents, snoozedIncidentIds)
+    if (reportDialog.open && reportDialog.auto) {
+      // New incidents while the auto dialog is up: show them in the same dialog.
+      const signature = (list) => list.map((item) => `${item.id}:${item.summary}`).join('|')
+      if (signature(waiting) !== signature(reportDialog.incidents)) {
+        setReportDialog((prev) => ({ ...prev, kind: primaryIncidentKind(waiting), incidents: waiting }))
+      }
+      return
+    }
+    if (
+      waiting.length > 0 &&
+      canAutoOpenReport({ busy: busyRecording || updating, dialogOpen: reportDialog.open, otherModalOpen: licenseOpen })
+    ) {
+      setReportDialog({ open: true, kind: primaryIncidentKind(waiting), incidents: waiting, auto: true })
+    }
+  }, [pendingIncidents, snoozedIncidentIds, busyRecording, updating, licenseOpen, reportDialog])
+
+  function openManualReport() {
+    setLicenseOpen(false)
+    setReportDialog({ open: true, kind: 'manual', incidents: [], auto: false })
+  }
+
+  function closeReportDialog(outcome) {
+    const ids = reportDialog.incidents.map((item) => item.id)
+    if (outcome === 'later') {
+      setSnoozedIncidentIds((prev) => new Set([...prev, ...ids]))
+    } else if (ids.length) {
+      setPendingIncidents((prev) => removeIncidents(prev, ids))
+    }
+    setReportDialog({ open: false, kind: 'manual', incidents: [], auto: false })
+    focusScanInput()
+  }
 
   function focusScanInput() {
     // Barcode scanners type into whatever has focus; keep the scan field focused.
     requestAnimationFrame(() => {
-      if (viewRef.current === 'station' && !licenseOpenRef.current) {
+      if (viewRef.current === 'station' && !modalOpenRef.current) {
         scanInputRef.current?.focus()
       }
     })
@@ -372,7 +468,7 @@ export default function App() {
 
       if (mod && !event.altKey && !event.shiftKey && VIEW_SHORTCUTS[key]) {
         event.preventDefault()
-        if (!licenseOpenRef.current) navigate(VIEW_SHORTCUTS[key])
+        if (!modalOpenRef.current) navigate(VIEW_SHORTCUTS[key])
         return
       }
 
@@ -380,7 +476,7 @@ export default function App() {
       // "จบคลิป") would otherwise be lost: send printable keys to the scan field.
       if (
         viewRef.current === 'station' &&
-        !licenseOpenRef.current &&
+        !modalOpenRef.current &&
         !mod &&
         !event.altKey &&
         key.length === 1 &&
@@ -428,6 +524,7 @@ export default function App() {
     subscribe('recording-close-blocked', () => {
       setError('กรุณาจบคลิปที่กำลังอัดอยู่ก่อนปิดโปรแกรม เพื่อป้องกันไฟล์เสียหาย')
       setLicenseOpen(false)
+      setReportDialog((prev) => (prev.open ? { ...prev, open: false } : prev))
       navigate('station')
     })
 
@@ -474,6 +571,13 @@ export default function App() {
     subscribe('update-progress', (event) => {
       if (event.payload && typeof event.payload === 'object') {
         setUpdateProgress(event.payload)
+      }
+    })
+
+    // A panic in a backend thread, or a hang that just recovered: offer a report.
+    subscribe('app-incident', (event) => {
+      if (event.payload && typeof event.payload === 'object') {
+        setPendingIncidents((prev) => mergeIncidents(prev, [event.payload]))
       }
     })
 
@@ -1029,6 +1133,32 @@ export default function App() {
     },
   }
 
+  reportContextRef.current = () => {
+    const device = devices.find((item) => item.id === deviceId)
+    return buildReportContext({
+      view,
+      phase: scanState.phase,
+      cameraState,
+      cameraStatus: statusText,
+      cameraSource,
+      cameraDevice: cameraSource === 'usb' ? device?.label || deviceId : '',
+      camerasFound: cameraSource === 'usb' ? devices.length : '',
+      requested: `${resolutionId} @ ${fps} fps`,
+      actualVideo: formatVideoFormat(actualVideo),
+      cameraDisconnected,
+      station,
+      operator,
+      lastError: error,
+      lastNotice: scanNotice,
+      updateAvailable: updateInfo?.updateAvailable ? updateInfo.latestVersion : '',
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+      screen:
+        typeof window !== 'undefined'
+          ? `${window.innerWidth}x${window.innerHeight} @${window.devicePixelRatio || 1}x`
+          : '',
+    })
+  }
+
   return (
     <div className="app-shell">
       <NavRail
@@ -1037,6 +1167,7 @@ export default function App() {
         recording={busyRecording}
         resolvedTheme={theme.resolved}
         onToggleTheme={() => theme.setPreference(toggledThemePreference(theme.resolved))}
+        onOpenReport={openManualReport}
       />
 
       <main className="app-content">
@@ -1079,7 +1210,7 @@ export default function App() {
           <BrowserPanel
             url={workUrl}
             allowedHosts={allowedWorkHosts}
-            hidden={licenseOpen || view !== 'station'}
+            hidden={licenseOpen || reportDialog.open || view !== 'station'}
             onOpenSettings={() => navigate('settings', 'worksite')}
           />
           <CapturePanel
@@ -1193,6 +1324,7 @@ export default function App() {
               onVideoDirChanged={() => refreshAllLists({ silent: false, preserveCount: false })}
               onOpenedExternal={handleOpenedExternal}
               onOpenLicense={() => setLicenseOpen(true)}
+              onOpenReport={openManualReport}
               updateInfo={updateInfo}
               updateChecking={updateChecking}
               updating={updating}
@@ -1223,6 +1355,17 @@ export default function App() {
       />
 
       <LicenseModal open={licenseOpen} onClose={() => setLicenseOpen(false)} />
+      <ReportIssueDialog
+        open={reportDialog.open}
+        kind={reportDialog.kind}
+        incidents={reportDialog.incidents}
+        auto={reportDialog.auto}
+        hasToken={Boolean(runtimeInfo?.hasIssueToken)}
+        repo={runtimeInfo?.issueRepo || ''}
+        redact={runtimeInfo?.issueRedact !== false}
+        getContext={() => reportContextRef.current()}
+        onClose={closeReportDialog}
+      />
     </div>
   )
 }
