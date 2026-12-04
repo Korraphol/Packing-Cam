@@ -16,6 +16,8 @@ export default function HistoryView({
   hasMore,
   loading,
   error,
+  notice = '',
+  onDismissNotice = null,
   search,
   onSearchChange,
   dateFrom,
@@ -26,10 +28,14 @@ export default function HistoryView({
   videoCalendar = { months: [], days: [] },
   onSearch,
   onReset,
+  onRefresh = null,
   onLoadMore,
   selected,
   onSelect,
   onTogglePin,
+  onClipMissing = null,
+  onPlaybackError = null,
+  onOpenedExternal = null,
   retentionDays,
 }) {
   const rowRefs = useRef([])
@@ -94,6 +100,18 @@ export default function HistoryView({
             <h1 className="view-title">คลิปย้อนหลัง</h1>
             <p className="view-subtitle">{retentionText}</p>
           </div>
+          {onRefresh && (
+            <button
+              type="button"
+              className="btn btn-subtle btn-sm"
+              disabled={loading}
+              title="ตรวจสอบไฟล์ในโฟลเดอร์และอัปเดตรายการคลิป"
+              onClick={onRefresh}
+            >
+              <Icon name="refresh" size={14} />
+              {loading ? 'กำลังโหลด...' : 'รีเฟรช'}
+            </button>
+          )}
         </header>
 
         <form
@@ -242,6 +260,13 @@ export default function HistoryView({
             <InfoBar tone="error">{error}</InfoBar>
           </div>
         )}
+        {notice && (
+          <div className="pane-message">
+            <InfoBar tone="info" onDismiss={onDismissNotice}>
+              {notice}
+            </InfoBar>
+          </div>
+        )}
 
         <div className="data-table">
           <div className="data-table-head" aria-hidden="true">
@@ -296,6 +321,11 @@ export default function HistoryView({
                 <p className="empty-state-title">
                   {filtersActive ? 'ไม่พบคลิปที่ตรงกับตัวกรอง' : 'ยังไม่มีคลิป'}
                 </p>
+                {filtersActive && (
+                  <button type="button" className="btn btn-sm" onClick={onReset}>
+                    แสดงคลิปทั้งหมด
+                  </button>
+                )}
               </div>
             )}
             {loading && !history.length && (
@@ -326,7 +356,14 @@ export default function HistoryView({
 
       <section className="history-detail-pane">
         {selected ? (
-          <VideoDetail key={selected.file} video={selected} onTogglePin={onTogglePin} />
+          <VideoDetail
+            key={selected.file}
+            video={selected}
+            onTogglePin={onTogglePin}
+            onClipMissing={onClipMissing}
+            onPlaybackError={onPlaybackError}
+            onOpenedExternal={onOpenedExternal}
+          />
         ) : (
           <div className="empty-state">
             <div className="empty-state-icon">

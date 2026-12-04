@@ -1,3 +1,4 @@
+use crate::commands::VideosChangedNotifier;
 use crate::config::{
     disk_free_bytes, is_same_volume, rename_with_retry, validate_video_dir, AppConfig,
     MAX_RETENTION_DAYS,
@@ -540,7 +541,11 @@ fn cleanup_expired_recovered(video_dir: &Path, cutoff: SystemTime) -> usize {
     removed
 }
 
-pub fn spawn_retention_task(db: Arc<Database>, config: Arc<Mutex<AppConfig>>) {
+pub fn spawn_retention_task(
+    db: Arc<Database>,
+    config: Arc<Mutex<AppConfig>>,
+    videos_changed: Arc<VideosChangedNotifier>,
+) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(6 * 60 * 60));
         loop {
@@ -570,6 +575,9 @@ pub fn spawn_retention_task(db: Arc<Database>, config: Arc<Mutex<AppConfig>>) {
                     tracing::info!(
                         "retention cleanup: {report:?}, low_disk_removed={disk_removed}"
                     );
+                    if report.removed > 0 || disk_removed > 0 {
+                        videos_changed.notify("retention_cleanup");
+                    }
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => tracing::warn!("retention cleanup error: {err}"),

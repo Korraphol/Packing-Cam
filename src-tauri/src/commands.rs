@@ -35,6 +35,78 @@ use tauri::{
 
 const MIN_FREE_DISK_BYTES: u64 = 500 * 1024 * 1024;
 const HANDOFF_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const EVENT_VIDEOS_CHANGED: &str = "videos-changed";
+pub const MISSING_CLIP_PIN_ERROR: &str = "ไม่พบไฟล์วิดีโอในเครื่อง — คลิปอาจถูกลบหรือย้ายออกไปแล้ว";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideosChangedPayload {
+    pub reason: String,
+}
+
+/// Shared emitter for `"videos-changed"` so commands, local media server, and retention
+/// can notify the UI whenever disk state diverges from cached lists (e.g. missing files
+/// or expired clips deleted in background).
+#[derive(Default)]
+pub struct VideosChangedNotifier {
+    app: Mutex<Option<tauri::AppHandle>>,
+    last_throttled_emit: Mutex<Option<std::time::Instant>>,
+    #[cfg(test)]
+    test_emit_count: std::sync::atomic::AtomicUsize,
+}
+
+impl VideosChangedNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attach_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut guard) = self.app.lock() {
+            *guard = Some(handle);
+        }
+    }
+
+    fn emit_now(&self, reason: &str) {
+        #[cfg(test)]
+        self.test_emit_count.fetch_add(1, Ordering::Relaxed);
+
+        let handle = self.app.lock().ok().and_then(|g| g.clone());
+        if let Some(app) = handle {
+            let _ = app.emit(
+                EVENT_VIDEOS_CHANGED,
+                VideosChangedPayload {
+                    reason: reason.to_string(),
+                },
+            );
+        }
+    }
+
+    pub fn notify(&self, reason: &str) {
+        self.emit_now(reason);
+    }
+
+    pub fn notify_throttled(&self, reason: &str, min_interval: std::time::Duration) {
+        let now = std::time::Instant::now();
+        let should_emit = match self.last_throttled_emit.lock() {
+            Ok(mut guard) => match *guard {
+                Some(prev) if now.saturating_duration_since(prev) < min_interval => false,
+                _ => {
+                    *guard = Some(now);
+                    true
+                }
+            },
+            Err(_) => true,
+        };
+        if should_emit {
+            self.emit_now(reason);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_emitted_count(&self) -> usize {
+        self.test_emit_count.load(Ordering::Relaxed)
+    }
+}
 
 /// App-level shutdown guard (R33): once update/uninstall handoff begins, new recordings
 /// and camera starts are rejected until shutdown completes or UAC is cancelled.
@@ -90,6 +162,7 @@ pub struct AppState {
     /// Detected once at startup; scanning the registry on every call is slow.
     pub uninstall_method: &'static str,
     pub update_in_progress: Arc<AtomicBool>,
+    pub videos_changed: Arc<VideosChangedNotifier>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,6 +216,8 @@ pub struct VideoItemDto {
 pub struct VideoListDto {
     pub items: Vec<VideoItemDto>,
     pub retention_days: u32,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -217,18 +292,53 @@ impl AppState {
     }
 
     fn resolve_db_video_path(&self, file: &str) -> Result<(VideoRecord, PathBuf), String> {
-        let rel = file.strip_prefix("videos/").unwrap_or(file);
-        let clean = sanitize_rel_video_path(rel)
-            .ok_or_else(|| "เส้นทางไฟล์ไม่ถูกต้อง".to_string())?;
-        let rel_str = clean.to_string_lossy().replace('\\', "/");
-        let rec = self
-            .db
-            .find_video_record(&rel_str)
-            .ok_or_else(|| "ไม่พบข้อมูลคลิปในฐานข้อมูล".to_string())?;
-        let base_dir = record_base_dir(&rec.base_dir, &self.current_video_dir()?);
-        let safe_path = resolve_safe_video_path(&base_dir, &clean)?;
-        Ok((rec, safe_path))
+        let current_dir = self.current_video_dir()?;
+        resolve_db_video_path_with(&self.db, &current_dir, &self.videos_changed, file)
     }
+}
+
+fn resolve_db_video_path_with(
+    db: &Database,
+    current_video_dir: &Path,
+    notifier: &VideosChangedNotifier,
+    file: &str,
+) -> Result<(VideoRecord, PathBuf), String> {
+    let rel = file.strip_prefix("videos/").unwrap_or(file);
+    let clean = sanitize_rel_video_path(rel)
+        .ok_or_else(|| "เส้นทางไฟล์ไม่ถูกต้อง".to_string())?;
+    let rel_str = clean.to_string_lossy().replace('\\', "/");
+    let rec = db
+        .find_video_record(&rel_str)
+        .ok_or_else(|| "ไม่พบข้อมูลคลิปในฐานข้อมูล".to_string())?;
+    let base_dir = record_base_dir(&rec.base_dir, current_video_dir);
+    match resolve_safe_video_path(&base_dir, &clean) {
+        Ok(safe_path) => Ok((rec, safe_path)),
+        Err(err) => {
+            notifier.notify("file_missing");
+            Err(err)
+        }
+    }
+}
+
+fn verify_record_on_disk_for_pin(
+    db: &Database,
+    id: i64,
+    current_video_dir: &Path,
+    notifier: &VideosChangedNotifier,
+) -> Result<(), String> {
+    let rec = db
+        .find_video_record_by_id(id)
+        .ok_or_else(|| "ไม่พบข้อมูลคลิปในฐานข้อมูล".to_string())?;
+    let Some(clean_rel) = sanitize_rel_video_path(&rec.rel_path) else {
+        notifier.notify("file_missing");
+        return Err(MISSING_CLIP_PIN_ERROR.to_string());
+    };
+    let base_dir = record_base_dir(&rec.base_dir, current_video_dir);
+    if resolve_safe_video_path(&base_dir, &clean_rel).is_err() {
+        notifier.notify("file_missing");
+        return Err(MISSING_CLIP_PIN_ERROR.to_string());
+    }
+    Ok(())
 }
 
 fn build_runtime_info(
@@ -557,6 +667,7 @@ pub async fn list_videos(
     before_id: Option<i64>,
 ) -> Result<VideoListDto, String> {
     let retention_days = state.config_snapshot()?.retention_days;
+    let current_video_dir = state.current_video_dir()?;
     let db = state.db.clone();
     let query = VideoQuery {
         search: order.unwrap_or_default(),
@@ -567,7 +678,8 @@ pub async fn list_videos(
         before_created_at,
         before_id,
     };
-    let records = run_blocking(move || db.query_videos(&query)).await?;
+    let (records, has_more) =
+        run_blocking(move || db.query_existing_videos(&query, &current_video_dir)).await?;
     let items = records
         .into_iter()
         .map(|rec| state.map_record(rec))
@@ -575,13 +687,15 @@ pub async fn list_videos(
     Ok(VideoListDto {
         items,
         retention_days,
+        has_more,
     })
 }
 
 #[tauri::command]
 pub async fn list_video_dates(state: State<'_, AppState>) -> Result<VideoCalendarDto, String> {
+    let current_video_dir = state.current_video_dir()?;
     let db = state.db.clone();
-    run_blocking(move || db.video_calendar()).await
+    run_blocking(move || db.video_calendar_on_disk(&current_video_dir)).await
 }
 
 #[tauri::command]
@@ -591,7 +705,13 @@ pub async fn toggle_pin_video(
     pinned: bool,
 ) -> Result<(), String> {
     let db = state.db.clone();
-    run_blocking(move || db.set_pinned(id, pinned)).await
+    let current_video_dir = state.current_video_dir()?;
+    let notifier = state.videos_changed.clone();
+    run_blocking(move || {
+        verify_record_on_disk_for_pin(&db, id, &current_video_dir, &notifier)?;
+        db.set_pinned(id, pinned)
+    })
+    .await
 }
 
 #[cfg(target_os = "windows")]
@@ -1673,5 +1793,91 @@ mod tests {
         assert!(!sidecar_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_list_dto_serializes_has_more_and_retention_days() {
+        use super::VideoListDto;
+
+        let dto = VideoListDto {
+            items: Vec::new(),
+            retention_days: 30,
+            has_more: true,
+        };
+        let value = serde_json::to_value(&dto).unwrap();
+        assert_eq!(value["retention_days"], 30);
+        assert_eq!(value["hasMore"], true);
+        assert!(value["items"].is_array());
+    }
+
+    #[test]
+    fn missing_clip_helpers_notify_only_for_tracked_records_and_throttle_bursts() {
+        use super::{
+            resolve_db_video_path_with, verify_record_on_disk_for_pin, VideosChangedNotifier,
+            MISSING_CLIP_PIN_ERROR,
+        };
+        use crate::db::{Database, NewVideo};
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cmd-miss-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let day = root.join("2026-12_December").join("2026-12-04");
+        fs::create_dir_all(&day).unwrap();
+        let rel = "2026-12_December/2026-12-04/ORD-1.mp4";
+        let clip_path = root.join(rel);
+        fs::write(&clip_path, b"video").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let rec = db
+            .insert_video(&NewVideo {
+                order: "ORD-1".to_string(),
+                operator: "Ann".to_string(),
+                station: "PACK-01".to_string(),
+                width: 1280,
+                height: 720,
+                fps: 30,
+                duration_ms: 1000,
+                bytes: 5,
+                rel_path: rel.to_string(),
+                base_dir: root.to_string_lossy().to_string(),
+                created_at: "2026-12-04T01:00:00Z".to_string(),
+                ended_at: "2026-12-04T01:00:01Z".to_string(),
+                sha256: "abc".to_string(),
+            })
+            .unwrap();
+
+        let notifier = VideosChangedNotifier::new();
+
+        // Unknown record must NOT emit videos-changed.
+        assert!(resolve_db_video_path_with(&db, &root, &notifier, "videos/2026/01/01/nope.mp4").is_err());
+        assert!(verify_record_on_disk_for_pin(&db, 999_999, &root, &notifier).is_err());
+        assert_eq!(notifier.test_emitted_count(), 0);
+
+        // Existing file succeeds without emitting videos-changed.
+        assert!(resolve_db_video_path_with(&db, &root, &notifier, &format!("videos/{rel}")).is_ok());
+        assert!(verify_record_on_disk_for_pin(&db, rec.id, &root, &notifier).is_ok());
+        assert_eq!(notifier.test_emitted_count(), 0);
+
+        // Delete file -> both helpers fail and notify videos-changed.
+        fs::remove_file(&clip_path).unwrap();
+        assert!(resolve_db_video_path_with(&db, &root, &notifier, &format!("videos/{rel}")).is_err());
+        assert_eq!(notifier.test_emitted_count(), 1);
+
+        let pin_err = verify_record_on_disk_for_pin(&db, rec.id, &root, &notifier).unwrap_err();
+        assert_eq!(pin_err, MISSING_CLIP_PIN_ERROR);
+        assert_eq!(notifier.test_emitted_count(), 2);
+
+        // Throttled notifier coalesces rapid bursts.
+        let throttled = VideosChangedNotifier::new();
+        throttled.notify_throttled("file_missing", Duration::from_secs(60));
+        throttled.notify_throttled("file_missing", Duration::from_secs(60));
+        throttled.notify_throttled("file_missing", Duration::from_secs(60));
+        assert_eq!(throttled.test_emitted_count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

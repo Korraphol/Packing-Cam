@@ -25,6 +25,17 @@ import {
   togglePinVideo,
 } from './lib/api.js'
 import { formatElapsed, formatFreeSpace, formatVideoFormat } from './lib/format.js'
+import {
+  HISTORY_MAX_LIMIT,
+  buildClipPresenceQuery,
+  computeHasMore,
+  computeRefreshLimit,
+  formatClipMissingNotice,
+  isClipMissingFromProbe,
+  reconcileLastVideo,
+  reconcileSelectedVideo,
+  shouldAutoRefresh,
+} from './lib/historySync.js'
 import { normalizeScannedCode } from './lib/kedmanee.js'
 import { describeAutoStopReason, formatMaxRecording } from './lib/recordingStatus.js'
 import {
@@ -133,6 +144,7 @@ export default function App() {
   const [historyHasMore, setHistoryHasMore] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
+  const [historyNotice, setHistoryNotice] = useState('')
   const [recent, setRecent] = useState([])
   const [videoCalendar, setVideoCalendar] = useState({ months: [], days: [] })
   const [selectedVideo, setSelectedVideo] = useState(null)
@@ -150,6 +162,21 @@ export default function App() {
   const dateToRef = useRef(dateTo)
   const viewRef = useRef(view)
   const licenseOpenRef = useRef(licenseOpen)
+  const historyRef = useRef(history)
+  const recentRef = useRef(recent)
+  const selectedVideoRef = useRef(selectedVideo)
+  const historyRequestSeqRef = useRef(0)
+  const recentRequestSeqRef = useRef(0)
+  const calendarRequestSeqRef = useRef(0)
+  const lastAutoRefreshAtRef = useRef(0)
+  const refreshInFlightCountRef = useRef(0)
+  const pendingRefreshRef = useRef(false)
+  const externalOpenedRef = useRef(false)
+  const lastAppliedFilterKeyRef = useRef('||')
+  const hasMountedViewRef = useRef(false)
+  const refreshAllListsRef = useRef(null)
+  const refreshRecentRef = useRef(null)
+  const refreshRuntimeInfoRef = useRef(null)
   const scanInputRef = useRef(null)
   const cameraQueueRef = useRef(Promise.resolve())
   const reconnectAttemptsRef = useRef(0)
@@ -178,7 +205,10 @@ export default function App() {
       getRuntimeInfo: () => getRuntimeInfo(),
       onStateChange: (next) => setScanState(next),
       onClipSaved: async () => {
-        await Promise.all([refreshAllLists(), refreshRuntimeInfo()])
+        await Promise.all([
+          refreshAllListsRef.current?.({ silent: true, preserveCount: true }),
+          refreshRuntimeInfoRef.current?.(),
+        ])
       },
     })
   }
@@ -231,7 +261,45 @@ export default function App() {
 
   useEffect(() => {
     if (view === 'station') focusScanInput()
+    if (!hasMountedViewRef.current) {
+      hasMountedViewRef.current = true
+      return
+    }
+    if (view === 'history') {
+      externalOpenedRef.current = false
+      void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+    } else if (view === 'station') {
+      externalOpenedRef.current = false
+      void refreshRecentRef.current?.()
+    }
   }, [view])
+
+  useEffect(() => {
+    function handleWindowResume() {
+      if (document.visibilityState === 'hidden') return
+      const force = externalOpenedRef.current
+      if (
+        !shouldAutoRefresh({
+          now: Date.now(),
+          lastRefreshAt: lastAutoRefreshAtRef.current,
+          inFlight: refreshInFlightCountRef.current > 0,
+          view: viewRef.current,
+          force,
+        })
+      ) {
+        return
+      }
+      externalOpenedRef.current = false
+      void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+    }
+
+    window.addEventListener('focus', handleWindowResume)
+    document.addEventListener('visibilitychange', handleWindowResume)
+    return () => {
+      window.removeEventListener('focus', handleWindowResume)
+      document.removeEventListener('visibilitychange', handleWindowResume)
+    }
+  }, [])
 
   async function refreshRuntimeInfo() {
     const requestEpoch = controller.getSyncEpoch()
@@ -383,8 +451,8 @@ export default function App() {
         error: payload.error ?? '',
       })
       navigate('station')
-      void refreshAllLists()
-      void refreshRuntimeInfo()
+      void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+      void refreshRuntimeInfoRef.current?.()
     })
 
     subscribe('recording-warning', (event) => {
@@ -394,8 +462,13 @@ export default function App() {
     })
 
     subscribe('videos-imported', () => {
-      void refreshAllLists()
-      void refreshRuntimeInfo()
+      void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+      void refreshRuntimeInfoRef.current?.()
+    })
+
+    subscribe('videos-changed', () => {
+      void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+      void refreshRuntimeInfoRef.current?.()
     })
 
     subscribe('update-progress', (event) => {
@@ -538,51 +611,142 @@ export default function App() {
     return () => clearInterval(timer)
   }, [recording, scanState.phase, scanState.startedAt])
 
+  function selectVideo(video) {
+    selectedVideoRef.current = video
+    setSelectedVideo(video)
+    if (video) setHistoryNotice('')
+  }
+
+  function applySelectedReconciliation(
+    historyRes,
+    recentRes = null,
+    { forceMissingFile = '', missingVideo = null } = {},
+  ) {
+    if (!historyRes) return
+    const prevSelected = selectedVideoRef.current
+    const reconciled = reconcileSelectedVideo(prevSelected, historyRes.items, {
+      hasMore: historyRes.hasMore,
+      filtersActive: historyRes.filtersActive,
+      prevItems: historyRes.prevItems,
+      recent: recentRes ? recentRes.items : null,
+      prevRecent: recentRes ? recentRes.prevRecent : [],
+      recentLimit: RECENT_LIMIT,
+      forceMissingFile,
+    })
+    if (reconciled.selected !== prevSelected) {
+      selectedVideoRef.current = reconciled.selected
+      setSelectedVideo(reconciled.selected)
+    }
+    if (reconciled.removed) {
+      setHistoryNotice(formatClipMissingNotice(missingVideo ?? prevSelected))
+    }
+  }
+
   async function refreshHistory(
     query = '',
     from = '',
     to = '',
     cursor = null,
     append = false,
+    {
+      silent = false,
+      limit = null,
+      forceMissingFile = '',
+      reconcileSelection = true,
+    } = {},
   ) {
-    setHistoryLoading(true)
-    setHistoryError('')
+    const seq = ++historyRequestSeqRef.current
+    const requestedLimit = append
+      ? HISTORY_PAGE_SIZE
+      : (limit ?? HISTORY_PAGE_SIZE)
+    if (!silent) {
+      setHistoryLoading(true)
+      setHistoryError('')
+    }
     try {
       const data = await listVideos({
         order: query,
         dateFrom: from || null,
         dateTo: to || null,
-        limit: HISTORY_PAGE_SIZE,
+        limit: requestedLimit,
         offset: 0,
         beforeCreatedAt: append && cursor ? cursor.created_at : null,
         beforeId: append && cursor ? cursor.id : null,
       })
+      if (seq !== historyRequestSeqRef.current) return null
       const items = data.items ?? []
-      setHistory((prev) => {
-        if (!append) return items
-        const seen = new Set(prev.map((item) => item.id))
-        return [...prev, ...items.filter((item) => !seen.has(item.id))]
-      })
-      setHistoryHasMore(items.length === HISTORY_PAGE_SIZE)
+      const hasMore = computeHasMore(data, requestedLimit)
+      const filterKey = `${query}|${from}|${to}`
+      const sameFilter = !append && lastAppliedFilterKeyRef.current === filterKey
+      const prevItems = sameFilter ? historyRef.current : []
+      lastAppliedFilterKeyRef.current = filterKey
+
+      const nextHistory = append
+        ? (() => {
+            const seen = new Set(historyRef.current.map((item) => item.file))
+            return [...historyRef.current, ...items.filter((item) => !seen.has(item.file))]
+          })()
+        : items
+
+      historyRef.current = nextHistory
+      setHistory(nextHistory)
+      setHistoryHasMore(hasMore)
+      setHistoryError('')
+
+      const result = {
+        items: nextHistory,
+        hasMore,
+        prevItems,
+        filtersActive: Boolean(query || from || to),
+      }
+      if (!append && reconcileSelection) {
+        applySelectedReconciliation(result, null, { forceMissingFile })
+      }
+      return result
     } catch (err) {
-      setHistoryError(err.message)
+      if (seq === historyRequestSeqRef.current && !silent) {
+        setHistoryError(err.message)
+      }
+      return null
     } finally {
-      setHistoryLoading(false)
+      if (seq === historyRequestSeqRef.current && !silent) {
+        setHistoryLoading(false)
+      }
     }
   }
 
-  async function refreshRecent() {
+  async function refreshRecent({ forceMissingFile = '' } = {}) {
+    const seq = ++recentRequestSeqRef.current
+    const prevRecent = recentRef.current
     try {
       const data = await listVideos({ order: '', limit: RECENT_LIMIT, offset: 0 })
-      setRecent(data.items ?? [])
+      if (seq !== recentRequestSeqRef.current) return null
+      const items = data.items ?? []
+      recentRef.current = items
+      setRecent(items)
+
+      const currentLast = controller.getState().lastVideo
+      if (currentLast) {
+        const nextLast = reconcileLastVideo(currentLast, items, {
+          recentLimit: RECENT_LIMIT,
+          forceMissingFile,
+        })
+        if (nextLast !== currentLast) {
+          controller.setLastVideo(nextLast)
+        }
+      }
+      return { items, prevRecent }
     } catch {
       // The history view reports list errors; the recent list just keeps its last state.
+      return null
     }
   }
 
   async function refreshCalendar() {
+    const seq = ++calendarRequestSeqRef.current
     try {
       const cal = await listVideoDates()
+      if (seq !== calendarRequestSeqRef.current) return
       setVideoCalendar({
         months: Array.isArray(cal?.months) ? cal.months : [],
         days: Array.isArray(cal?.days) ? cal.days : [],
@@ -592,31 +756,127 @@ export default function App() {
     }
   }
 
-  function refreshAllLists() {
-    return Promise.all([
-      refreshHistory(searchRef.current, dateFromRef.current, dateToRef.current, null, false),
+  async function refreshAllLists({
+    silent = false,
+    preserveCount = false,
+    forceMissingFile = '',
+    missingVideo = null,
+  } = {}) {
+    if (silent && refreshInFlightCountRef.current > 0) {
+      pendingRefreshRef.current = true
+      return
+    }
+    refreshInFlightCountRef.current += 1
+    lastAutoRefreshAtRef.current = Date.now()
+    const limit = preserveCount
+      ? computeRefreshLimit(historyRef.current.length, HISTORY_PAGE_SIZE, HISTORY_MAX_LIMIT)
+      : HISTORY_PAGE_SIZE
+    try {
+      const [historyRes, recentRes] = await Promise.all([
+        refreshHistory(searchRef.current, dateFromRef.current, dateToRef.current, null, false, {
+          silent,
+          limit,
+          reconcileSelection: false,
+        }),
+        refreshRecent({ forceMissingFile }),
+        refreshCalendar(),
+      ])
+      applySelectedReconciliation(historyRes, recentRes, { forceMissingFile, missingVideo })
+    } finally {
+      refreshInFlightCountRef.current = Math.max(0, refreshInFlightCountRef.current - 1)
+      if (refreshInFlightCountRef.current === 0 && pendingRefreshRef.current) {
+        pendingRefreshRef.current = false
+        void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+      }
+    }
+  }
+
+  async function applyFilterRefresh(nextSearch, nextFrom, nextTo) {
+    searchRef.current = nextSearch
+    dateFromRef.current = nextFrom
+    dateToRef.current = nextTo
+    setHistoryNotice('')
+    const [historyRes, recentRes] = await Promise.all([
+      refreshHistory(nextSearch, nextFrom, nextTo, null, false, {
+        reconcileSelection: false,
+      }),
       refreshRecent(),
       refreshCalendar(),
     ])
+    applySelectedReconciliation(historyRes, recentRes)
   }
+
+  refreshAllListsRef.current = refreshAllLists
+  refreshRecentRef.current = refreshRecent
+  refreshRuntimeInfoRef.current = refreshRuntimeInfo
 
   useEffect(() => {
     void refreshAllLists()
   }, [])
 
+  function handleOpenedExternal() {
+    externalOpenedRef.current = true
+  }
+
+  function handleClipMissing(video) {
+    if (!video?.file) return
+    if (selectedVideoRef.current?.file === video.file) {
+      selectedVideoRef.current = null
+      setSelectedVideo(null)
+    }
+    const last = controller.getState().lastVideo
+    if (last && last.file === video.file) {
+      controller.setLastVideo(null)
+    }
+    setHistoryNotice(formatClipMissingNotice(video))
+    void refreshAllLists({
+      silent: true,
+      preserveCount: true,
+      forceMissingFile: video.file,
+      missingVideo: video,
+    })
+  }
+
+  async function handlePlaybackError(video) {
+    if (!video?.file) return 'present'
+    try {
+      const probe = buildClipPresenceQuery(video)
+      const data = await listVideos(probe)
+      if (isClipMissingFromProbe(video, data, probe.limit)) {
+        handleClipMissing(video)
+        return 'missing'
+      }
+      return 'present'
+    } catch {
+      return 'present'
+    }
+  }
+
   async function handleTogglePin(video) {
     const nextPinned = !video.pinned
     await togglePinVideo(video.id, nextPinned)
     const patch = (item) => (item.id === video.id ? { ...item, pinned: nextPinned } : item)
-    setHistory((prev) => prev.map(patch))
-    setRecent((prev) => prev.map(patch))
-    setSelectedVideo((prev) => (prev && prev.id === video.id ? { ...prev, pinned: nextPinned } : prev))
+    setHistory((prev) => {
+      const next = prev.map(patch)
+      historyRef.current = next
+      return next
+    })
+    setRecent((prev) => {
+      const next = prev.map(patch)
+      recentRef.current = next
+      return next
+    })
+    setSelectedVideo((prev) => {
+      const next = prev && prev.id === video.id ? { ...prev, pinned: nextPinned } : prev
+      selectedVideoRef.current = next
+      return next
+    })
     const last = controller.getState().lastVideo
     if (last && last.id === video.id) controller.setLastVideo({ ...last, pinned: nextPinned })
   }
 
   function openVideo(video) {
-    setSelectedVideo(video)
+    selectVideo(video)
     navigate('history')
   }
 
@@ -871,6 +1131,8 @@ export default function App() {
               hasMore={historyHasMore}
               loading={historyLoading}
               error={historyError}
+              notice={historyNotice}
+              onDismissNotice={() => setHistoryNotice('')}
               search={search}
               onSearchChange={setSearch}
               dateFrom={dateFrom}
@@ -880,22 +1142,29 @@ export default function App() {
               onSelectDateRange={(from, to) => {
                 setDateFrom(from)
                 setDateTo(to)
-                void refreshHistory(search, from, to, null, false)
+                void applyFilterRefresh(search, from, to)
               }}
               videoCalendar={videoCalendar}
-              onSearch={() => void refreshHistory(search, dateFrom, dateTo, null, false)}
+              onSearch={() => void applyFilterRefresh(search, dateFrom, dateTo)}
               onReset={() => {
                 setSearch('')
                 setDateFrom('')
                 setDateTo('')
-                void refreshHistory('', '', '', null, false)
+                void applyFilterRefresh('', '', '')
+              }}
+              onRefresh={() => {
+                setHistoryNotice('')
+                void refreshAllLists({ silent: false, preserveCount: true })
               }}
               onLoadMore={() =>
                 void refreshHistory(search, dateFrom, dateTo, history[history.length - 1] ?? null, true)
               }
               selected={selectedVideo}
-              onSelect={setSelectedVideo}
+              onSelect={selectVideo}
               onTogglePin={handleTogglePin}
+              onClipMissing={handleClipMissing}
+              onPlaybackError={handlePlaybackError}
+              onOpenedExternal={handleOpenedExternal}
               retentionDays={runtimeInfo?.retentionDays}
             />
           </div>
@@ -921,7 +1190,8 @@ export default function App() {
               workUrl={workUrl}
               allowedWorkHosts={allowedWorkHosts}
               onSaveWorkUrl={handleSaveWorkUrl}
-              onVideoDirChanged={refreshAllLists}
+              onVideoDirChanged={() => refreshAllLists({ silent: false, preserveCount: false })}
+              onOpenedExternal={handleOpenedExternal}
               onOpenLicense={() => setLicenseOpen(true)}
               updateInfo={updateInfo}
               updateChecking={updateChecking}

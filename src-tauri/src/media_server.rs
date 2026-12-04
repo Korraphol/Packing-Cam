@@ -1,3 +1,4 @@
+use crate::commands::VideosChangedNotifier;
 use crate::config::resolve_safe_video_path;
 use crate::db::{record_base_dir, Database};
 use axum::{
@@ -17,6 +18,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio_util::io::ReaderStream;
 
 const MAX_MJPEG_STREAMS: usize = 4;
+const MEDIA_MISSING_NOTIFY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Clone)]
 struct MediaState {
@@ -26,6 +28,7 @@ struct MediaState {
     db: Arc<Database>,
     preview_rx: watch::Receiver<Vec<u8>>,
     mjpeg_slots: Arc<Semaphore>,
+    videos_changed: Arc<VideosChangedNotifier>,
 }
 
 pub struct MediaServerHandle {
@@ -57,6 +60,7 @@ pub async fn start_media_server(
     video_dir: Arc<RwLock<PathBuf>>,
     db: Arc<Database>,
     preview_rx: watch::Receiver<Vec<u8>>,
+    videos_changed: Arc<VideosChangedNotifier>,
 ) -> Result<MediaServerHandle, String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -74,6 +78,7 @@ pub async fn start_media_server(
         db,
         preview_rx,
         mjpeg_slots: Arc::new(Semaphore::new(MAX_MJPEG_STREAMS)),
+        videos_changed,
     };
 
     let app = Router::new()
@@ -179,20 +184,12 @@ async fn video_handler(
         Ok(g) => g.clone(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
     let db = state.db.clone();
     let clean_rel_for_lookup = clean_rel.clone();
+    let videos_changed = state.videos_changed.clone();
 
-    let resolved = tokio::task::spawn_blocking(move || -> Option<(std::fs::File, u64)> {
-        let rec = db.find_video_record(&rel_str)?;
-        let base_dir = record_base_dir(&rec.base_dir, &current_dir);
-        let safe_path = resolve_safe_video_path(&base_dir, &clean_rel_for_lookup).ok()?;
-        let file = std::fs::File::open(&safe_path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        Some((file, meta.len()))
+    let resolved = tokio::task::spawn_blocking(move || {
+        open_db_video_for_stream(&db, &current_dir, &clean_rel_for_lookup, &videos_changed)
     })
     .await;
 
@@ -240,6 +237,36 @@ async fn video_handler(
     build_video_headers(StatusCode::OK, content_type, size, None)
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn open_db_video_for_stream(
+    db: &Database,
+    current_dir: &Path,
+    clean_rel: &Path,
+    videos_changed: &VideosChangedNotifier,
+) -> Option<(std::fs::File, u64)> {
+    let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+    let rec = db.find_video_record(&rel_str)?;
+    let base_dir = record_base_dir(&rec.base_dir, current_dir);
+    let Ok(safe_path) = resolve_safe_video_path(&base_dir, clean_rel) else {
+        videos_changed.notify_throttled("file_missing", MEDIA_MISSING_NOTIFY_INTERVAL);
+        return None;
+    };
+    let file = match std::fs::File::open(&safe_path) {
+        Ok(f) => f,
+        Err(err) => {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                videos_changed.notify_throttled("file_missing", MEDIA_MISSING_NOTIFY_INTERVAL);
+            }
+            return None;
+        }
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        videos_changed.notify_throttled("file_missing", MEDIA_MISSING_NOTIFY_INTERVAL);
+        return None;
+    }
+    Some((file, meta.len()))
 }
 
 fn build_video_headers(
@@ -362,5 +389,66 @@ mod tests {
         assert!(!validate_host_header(&headers, "127.0.0.1:9999"));
         headers.insert(header::HOST, HeaderValue::from_static("evil.example"));
         assert!(!validate_host_header(&headers, "127.0.0.1:54321"));
+    }
+
+    #[test]
+    fn open_db_video_for_stream_notifies_only_when_tracked_file_is_missing() {
+        use crate::db::NewVideo;
+
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-media-miss-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = root.join("2026-12_December").join("2026-12-04");
+        std::fs::create_dir_all(&day).unwrap();
+        let rel = "2026-12_December/2026-12-04/ORD-1.mp4";
+        let clip = root.join(rel);
+        std::fs::write(&clip, b"video-data").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        db.insert_video(&NewVideo {
+            order: "ORD-1".to_string(),
+            operator: String::new(),
+            station: String::new(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            duration_ms: 1000,
+            bytes: 10,
+            rel_path: rel.to_string(),
+            base_dir: root.to_string_lossy().to_string(),
+            created_at: "2026-12-04T01:00:00Z".to_string(),
+            ended_at: "2026-12-04T01:00:01Z".to_string(),
+            sha256: "abc".to_string(),
+        })
+        .unwrap();
+
+        let notifier = VideosChangedNotifier::new();
+
+        // Untracked path returns None without notifying.
+        assert!(open_db_video_for_stream(
+            &db,
+            &root,
+            Path::new("2026-12_December/2026-12-04/unknown.mp4"),
+            &notifier,
+        )
+        .is_none());
+        assert_eq!(notifier.test_emitted_count(), 0);
+
+        // Existing tracked file opens cleanly without notifying.
+        let opened = open_db_video_for_stream(&db, &root, Path::new(rel), &notifier);
+        assert!(opened.is_some());
+        assert_eq!(opened.unwrap().1, 10);
+        assert_eq!(notifier.test_emitted_count(), 0);
+
+        // Delete tracked file -> returns None and triggers throttled videos-changed notification.
+        std::fs::remove_file(&clip).unwrap();
+        assert!(open_db_video_for_stream(&db, &root, Path::new(rel), &notifier).is_none());
+        assert!(open_db_video_for_stream(&db, &root, Path::new(rel), &notifier).is_none());
+        assert_eq!(notifier.test_emitted_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -259,11 +259,17 @@ pub fn run() {
     let config = Arc::new(Mutex::new(cfg));
     let engine = Arc::new(CameraEngine::new());
     let preview_rx = engine.preview_receiver();
+    let videos_changed = Arc::new(commands::VideosChangedNotifier::new());
 
     let media_result = tauri::async_runtime::block_on(async {
-        let handle =
-            media_server::start_media_server(video_dir.clone(), db.clone(), preview_rx).await?;
-        retention::spawn_retention_task(db.clone(), config.clone());
+        let handle = media_server::start_media_server(
+            video_dir.clone(),
+            db.clone(),
+            preview_rx,
+            videos_changed.clone(),
+        )
+        .await?;
+        retention::spawn_retention_task(db.clone(), config.clone(), videos_changed.clone());
         Ok::<_, String>(handle)
     });
     let media_handle = media_result
@@ -287,6 +293,7 @@ pub fn run() {
         work_webview_lock: tokio::sync::Mutex::new(()),
         uninstall_method: uninstall::uninstall_method_name(),
         update_in_progress: Arc::new(AtomicBool::new(false)),
+        videos_changed,
     };
 
     tauri::Builder::default()
@@ -303,8 +310,10 @@ pub fn run() {
             }
         })
         .setup(move |app| {
-            app.state::<AppState>()
-                .engine
+            let app_state = app.state::<AppState>();
+            app_state.engine.attach_app_handle(app.handle().clone());
+            app_state
+                .videos_changed
                 .attach_app_handle(app.handle().clone());
 
             // Hashing legacy/untracked clips can take a while; never block the window on it.

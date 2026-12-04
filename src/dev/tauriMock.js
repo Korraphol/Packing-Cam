@@ -191,7 +191,11 @@ export function installTauriMock() {
       )
     }
     const limit = Number(args.limit) || 50
-    return { items: items.slice(0, limit), retention_days: state.retentionDays }
+    return {
+      items: items.slice(0, limit),
+      retention_days: state.retentionDays,
+      hasMore: items.length > limit,
+    }
   }
 
   const handlers = {
@@ -286,23 +290,42 @@ export function installTauriMock() {
     },
     toggle_pin_video: (args) => {
       const video = state.videos.find((v) => v.id === args.id)
-      if (!video) throw new Error('ไม่พบคลิป')
+      if (!video) {
+        emit('videos-changed', null)
+        throw new Error('ไม่พบไฟล์วิดีโอในเครื่อง — คลิปอาจถูกลบหรือย้ายออกไปแล้ว')
+      }
       video.pinned = Boolean(args.pinned)
       return null
     },
-    open_video_in_explorer: () => null,
+    open_video_in_explorer: (args) => {
+      const video = state.videos.find((v) => v.file === args.file)
+      if (!video) {
+        emit('videos-changed', null)
+        throw new Error('ไม่พบไฟล์วิดีโอในเครื่อง')
+      }
+      return null
+    },
     export_video_as: async (args) => {
       await sleep(300)
+      const video = state.videos.find((v) => v.file === args.file)
+      if (!video) {
+        emit('videos-changed', null)
+        throw new Error('ไม่พบไฟล์วิดีโอในเครื่อง')
+      }
       return `C:\\Users\\packer\\Desktop\\${String(args.file).split('/').pop()}`
     },
     verify_video_integrity: async (args) => {
       await sleep(600)
       const video = state.videos.find((v) => v.file === args.file)
+      if (!video) {
+        emit('videos-changed', null)
+        throw new Error('ไม่พบไฟล์วิดีโอในเครื่อง')
+      }
       return {
         valid: true,
-        expected: video?.sha256 ?? '',
-        actual: video?.sha256 ?? '',
-        recordSignature: video && video.id < 5 ? 'unsigned' : 'valid',
+        expected: video.sha256 ?? '',
+        actual: video.sha256 ?? '',
+        recordSignature: video.id < 5 ? 'unsigned' : 'valid',
       }
     },
     verify_audit_log: async () => {
@@ -435,11 +458,19 @@ export function installTauriMock() {
   // Console helpers for manual testing, e.g.
   //   __packingCamMock.emit('camera-disconnected', 'สายกล้องหลุด')
   //   __packingCamMock.failNext('stop_recording', 'ดิสก์เต็ม')
+  //   __packingCamMock.removeVideo(file, { notify: true })
   window.__packingCamMock = {
     state,
     emit,
     failNext(cmd, message) {
       failNext.set(cmd, message)
+    },
+    removeVideo(file, { notify = false } = {}) {
+      const idx = state.videos.findIndex((v) => v.file === file)
+      if (idx < 0) return false
+      state.videos.splice(idx, 1)
+      if (notify) emit('videos-changed', null)
+      return true
     },
   }
 }

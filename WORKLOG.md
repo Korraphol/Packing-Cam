@@ -801,3 +801,24 @@
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — 0 warnings
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — 0 warnings
 - เตรียม commit และย้าย tag `v1.0.16` (ยังไม่มี Draft Release เดิม) เพื่อรัน `.github/workflows/build-windows.yml` ใหม่
+
+
+## [2026-12-04] Antigravity | fix(history): แสดงเฉพาะไฟล์คลิปที่มีอยู่จริงบนดิสก์และซิงก์รายการอัตโนมัติ — ผ่าน
+- ฝั่ง Backend (`src-tauri/src/config.rs`, `db.rs`, `commands.rs`, `media_server.rs`, `retention.rs`, `lib.rs`, `docs/03-api.md`):
+  - เพิ่ม `VideoPathPresence` (cache `base_dir` และโฟลเดอร์แม่ต่อ query พร้อมตรวจ containment และกัน symlink เทียบเท่า `resolve_safe_video_path`) สำหรับตรวจสอบไฟล์จริงบนดิสก์แบบ live โดยไม่ลบแถว SQLite ระหว่างอ่าน (คงความสมบูรณ์ของ HMAC, `audit_log`, คลิปปักหมุด และกู้คืนอัตโนมัติหากย้ายไฟล์กลับหรือเสียบไดรฟ์คืน)
+  - เพิ่ม `query_existing_videos` (ดึงข้อมูลเป็น batch พร้อมปล่อย DB mutex ก่อน stat ดิสก์, รองรับค้นหา/ช่วงวันที่/cursor/timestamp-only cursor/offset และคืน `hasMore` ที่แม่นยำ) และ `video_calendar_on_disk` โดยกรอง `deleting = 0` เสมอ
+  - อัปเดต `toggle_pin_video` ให้ตรวจไฟล์จริงบนดิสก์ก่อนปักหมุด และเพิ่ม Tauri event `videos-changed` เมื่อพบไฟล์ของคลิปในฐานข้อมูลหายจากดิสก์ (`media_server` 404 แบบ throttle 500ms, `toggle_pin_video`, `open_video_in_explorer`, `export_video_as`, `verify_video_integrity`) หรือเมื่อ `retention` ลบคลิปในพื้นหลัง
+- ฝั่ง Frontend (`src/lib/historySync.js`, `src/lib/historySync.test.js`, `src/App.jsx`, `src/components/HistoryView.jsx`, `VideoDetail.jsx`, `SettingsView.jsx`, `src/dev/tauriMock.js`, `src/styles.css`):
+  - รีเฟรชรายการคลิป/คลิปล่าสุด/ปฏิทินอัตโนมัติเมื่อสลับเข้าหน้าประวัติ, รับ event `videos-changed`, กลับมาโฟกัสหน้าต่าง (ข้าม throttle ทันทีหลังเปิด Explorer/โฟลเดอร์), และเพิ่มปุ่ม "รีเฟรช" + ปุ่ม "แสดงคลิปทั้งหมด" เมื่อตัวกรองว่างเปล่า
+  - จัดการ `selectedVideo` และ `lastVideo` ให้หายทันทีเมื่อไฟล์ถูกลบหรือย้ายออกพร้อมแจ้งเตือนภาษาไทย โดยคง reference เดิมขณะเล่นคลิปที่ยังมีอยู่ และรองรับ `<video onError>` แบบ CSP-safe ผ่าน Tauri IPC รวมถึงตรวจ error ไฟล์/โฟลเดอร์หายครบถ้วน
+- ผลตรวจจริง (verified):
+  - `npm test` — 73 passed, 0 failed (`765.7ms`)
+  - `npm run build` — passed (64 modules, `dist/assets/index-CMbKWWlG.css` 32.53 kB, `dist/assets/index-BVe4-JVI.js` 348.69 kB)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 104 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings` — 0 warnings / 0 errors
+
+
+## [2026-12-04] Antigravity | release v1.0.17 — อัปเวอร์ชันและออก tag v1.0.17
+- ปรับเวอร์ชันจาก `1.0.16` → `1.0.17` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`
+- รวมการแก้ไขระบบแสดงเฉพาะไฟล์คลิปที่มีอยู่จริงบนดิสก์และซิงก์รายการ/ปฏิทินอัตโนมัติ (fix history disk sync)
+- เตรียม commit, tag `v1.0.17` และ push ขึ้น `origin` เพื่อสร้าง Draft Release ผ่าน `.github/workflows/build-windows.yml`

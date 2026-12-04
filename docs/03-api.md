@@ -18,12 +18,12 @@
 | `stop_camera` | `{ expectedGen? }` | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง (ข้ามคำสั่งเก่าเมื่อ `expectedGen` ไม่ตรงกับ session ปัจจุบัน) |
 | `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars; เช็กพื้นที่ดิสก์ >= 500 MB; คลิปจะถูกจบอัตโนมัติเมื่อถึง `max_recording_minutes` หรือดิสก์เหลือ < 200 MB |
 | `stop_recording` | — | `VideoItemDto` | Finalize, rename แบบ retry (ไม่ลบไฟล์ที่บันทึกแล้วเมื่อผิดพลาด), คำนวณ `sha256`, บันทึก SQLite แบบลงนาม (`record_mac`) + audit `record` (มี timeout 60 วินาที) |
-| `list_videos` | `{ order?, dateFrom?, dateTo?, limit?, offset?, beforeCreatedAt?, beforeId? }` | `VideoListDto` | ค้นหารายการคลิปจาก `order_code`/`operator`/`station` + กรองวันที่ (`YYYY-MM-DD` หรือ RFC 3339) + cursor pagination (`beforeCreatedAt` + `beforeId`) |
-| `list_video_dates` | — | `VideoCalendarDto` | สรุปจำนวนและขนาดคลิปแยกตามเดือน (`months`: `YYYY-MM`) และวันที่ (`days`: `YYYY-MM-DD`) สำหรับปฏิทินเลือกดูคลิปแบบกล้องวงจรปิด |
-| `toggle_pin_video` | `{ id, pinned }` | `()` | ปักหมุดกันลบอัตโนมัติ + audit `pin`/`unpin` |
-| `open_video_in_explorer` | `{ file }` | `()` | DB lookup + `resolve_safe_video_path` + `SHOpenFolderAndSelectItems` บน Windows |
-| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` + ปฏิเสธเมื่อลายเซ็น record เป็น `invalid` หรือ `sha256` ว่าง + ตรวจ SHA-256 + Save dialog (ผูก parent window) + ปฏิเสธ destination symlink / ทับไฟล์ต้นฉบับ + atomic write & rename + audit `export` |
-| `verify_video_integrity` | `{ file }` | `VerifyIntegrityDto` | DB lookup + `resolve_safe_video_path` + คำนวณและเทียบ SHA-256 (`{ valid, expected, actual, recordSignature }` โดย `recordSignature` = `valid` / `invalid` / `unsigned` / `unverifiable`) |
+| `list_videos` | `{ order?, dateFrom?, dateTo?, limit?, offset?, beforeCreatedAt?, beforeId? }` | `VideoListDto` (`{ items, retention_days, hasMore }`) | ค้นหารายการคลิปจาก `order_code`/`operator`/`station` + กรองวันที่ (`YYYY-MM-DD` หรือ RFC 3339) + cursor/offset pagination โดยตรวจสอบไฟล์บนดิสก์จริงแบบ live (คัดเฉพาะไฟล์ที่มีอยู่จริง ไม่เป็น symlink และไม่อยู่ระหว่างลบ `deleting = 0`) และคืน `hasMore` ที่แม่นยำ |
+| `list_video_dates` | — | `VideoCalendarDto` | สรุปจำนวนและขนาดคลิปแยกตามเดือน (`months`: `YYYY-MM`) และวันที่ (`days`: `YYYY-MM-DD`) เฉพาะไฟล์ที่มีอยู่จริงบนดิสก์ (และ `deleting = 0`) สำหรับปฏิทินเลือกดูคลิปแบบกล้องวงจรปิด |
+| `toggle_pin_video` | `{ id, pinned }` | `()` | ตรวจว่าไฟล์คลิปยังมีอยู่จริงบนดิสก์ก่อนปักหมุดกันลบอัตโนมัติ + audit `pin`/`unpin` (หากไฟล์หายไปจะส่ง event `videos-changed` และคืน error) |
+| `open_video_in_explorer` | `{ file }` | `()` | DB lookup + `resolve_safe_video_path` (หากคลิปใน DB หายจากดิสก์จะส่ง event `videos-changed`) + `SHOpenFolderAndSelectItems` บน Windows |
+| `export_video_as` | `{ file }` | `string \| null` | DB lookup + `resolve_safe_video_path` (หากคลิปใน DB หายจากดิสก์จะส่ง event `videos-changed`) + ปฏิเสธเมื่อลายเซ็น record เป็น `invalid` หรือ `sha256` ว่าง + ตรวจ SHA-256 + Save dialog (ผูก parent window) + ปฏิเสธ destination symlink / ทับไฟล์ต้นฉบับ + atomic write & rename + audit `export` |
+| `verify_video_integrity` | `{ file }` | `VerifyIntegrityDto` | DB lookup + `resolve_safe_video_path` (หากคลิปใน DB หายจากดิสก์จะส่ง event `videos-changed`) + คำนวณและเทียบ SHA-256 (`{ valid, expected, actual, recordSignature }` โดย `recordSignature` = `valid` / `invalid` / `unsigned` / `unverifiable`) |
 | `verify_audit_log` | — | `AuditStatus` | ตรวจ hash chain + MAC ของ `audit_log` ทั้งหมด (`{ entries, valid, firstInvalidId, unverifiableEntries }`) |
 | `pick_video_dir` | — | `string \| null` | เปิด native folder dialog (ผูก parent window) |
 | `open_video_dir` | — | `()` | ตรวจ `validate_video_dir` + non-symlink ก่อนเปิดโฟลเดอร์ผ่าน `ShellExecuteW` |
@@ -44,6 +44,7 @@
 - `recording-auto-stopped` — ส่งเมื่อ backend จบคลิปเอง payload `{ reason, video, error }` โดย `reason` = `max_duration` / `disk_low` / `camera_disconnected` / `format_changed` / `stop_timeout` และ `video` เป็น `VideoItemDto` เมื่อบันทึกสำเร็จ
 - `recording-warning` — ส่งครั้งแรกที่ encoder ปฏิเสธเฟรม (`WriteSample` error) หรือฝัง overlay ไม่สำเร็จระหว่างอัด
 - `videos-imported` — ส่งจำนวนคลิปที่นำเข้าจาก background legacy/reconcile import เพื่อให้ UI รีเฟรชประวัติคลิปอัตโนมัติ
+- `videos-changed` — ส่ง payload `{ reason }` (`file_missing` หรือ `retention_cleanup`) เมื่อ backend พบว่าไฟล์ของคลิปในฐานข้อมูลถูกลบ/ย้ายหายไป (จาก local media server 404 แบบ throttle 500ms หรือคำสั่ง `toggle_pin_video` / `open_video_in_explorer` / `export_video_as` / `verify_video_integrity`) หรือเมื่อ retention ลบคลิปในพื้นหลัง เพื่อให้ UI รีเฟรชรายการคลิปและปฏิทินอัตโนมัติ
 - `update-progress` — ส่งความคืบหน้าการอัปเดต `{ stage, downloadedBytes, totalBytes, percent }` (`checking`, `checksum`, `downloading`, `verifying`, `installing`)
 
 ## โครงสร้าง `VideoItemDto`

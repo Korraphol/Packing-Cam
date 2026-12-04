@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { exportVideoAs, openVideoInExplorer, verifyVideoIntegrity } from '../lib/api.js'
 import {
   formatBytes,
@@ -6,21 +6,58 @@ import {
   formatElapsed,
   formatVideoFormat,
 } from '../lib/format.js'
+import { isMissingClipError } from '../lib/historySync.js'
 import { describeRecordSignature } from '../lib/recordingStatus.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
 
 // Player + properties + actions for one clip. The parent keys it by `video.file`, so
 // verification results and messages never leak from one clip to another.
-export default function VideoDetail({ video, onTogglePin }) {
+export default function VideoDetail({
+  video,
+  onTogglePin,
+  onClipMissing = null,
+  onPlaybackError = null,
+  onOpenedExternal = null,
+}) {
   const [verifyResult, setVerifyResult] = useState(null)
   const [verifying, setVerifying] = useState(false)
   const [pinBusy, setPinBusy] = useState(false)
   const [message, setMessage] = useState(null)
+  const [playbackError, setPlaybackError] = useState('')
+  const [videoReloadKey, setVideoReloadKey] = useState(0)
+  const playbackCheckPendingRef = useRef(false)
 
   const signature = verifyResult?.recordSignature
     ? describeRecordSignature(verifyResult.recordSignature)
     : null
+
+  function handleActionError(err) {
+    if (isMissingClipError(err) && onClipMissing) {
+      onClipMissing(video)
+      return
+    }
+    setMessage({ tone: 'error', text: err.message })
+  }
+
+  async function handleVideoError() {
+    if (playbackCheckPendingRef.current) return
+    playbackCheckPendingRef.current = true
+    try {
+      const status = onPlaybackError ? await onPlaybackError(video) : 'present'
+      if (status !== 'missing') {
+        setPlaybackError(
+          'ไม่สามารถเล่นไฟล์วิดีโอนี้ได้ กรุณาลองโหลดใหม่หรือตรวจสอบไฟล์ด้วยปุ่ม ตรวจ SHA-256',
+        )
+      }
+    } catch {
+      setPlaybackError(
+        'ไม่สามารถเล่นไฟล์วิดีโอนี้ได้ กรุณาลองโหลดใหม่หรือตรวจสอบไฟล์ด้วยปุ่ม ตรวจ SHA-256',
+      )
+    } finally {
+      playbackCheckPendingRef.current = false
+    }
+  }
 
   async function handleExport() {
     setMessage(null)
@@ -30,7 +67,7 @@ export default function VideoDetail({ video, onTogglePin }) {
         setMessage({ tone: 'success', text: `ส่งออกคลิปไปที่ ${savedPath} แล้ว` })
       }
     } catch (err) {
-      setMessage({ tone: 'error', text: err.message })
+      handleActionError(err)
     }
   }
 
@@ -41,7 +78,7 @@ export default function VideoDetail({ video, onTogglePin }) {
       setVerifyResult(await verifyVideoIntegrity(video.file))
     } catch (err) {
       setVerifyResult(null)
-      setMessage({ tone: 'error', text: err.message })
+      handleActionError(err)
     } finally {
       setVerifying(false)
     }
@@ -53,7 +90,7 @@ export default function VideoDetail({ video, onTogglePin }) {
     try {
       await onTogglePin(video)
     } catch (err) {
-      setMessage({ tone: 'error', text: err.message })
+      handleActionError(err)
     } finally {
       setPinBusy(false)
     }
@@ -61,9 +98,9 @@ export default function VideoDetail({ video, onTogglePin }) {
 
   function handleExplorer() {
     setMessage(null)
-    void openVideoInExplorer(video.file).catch((err) =>
-      setMessage({ tone: 'error', text: err.message }),
-    )
+    void openVideoInExplorer(video.file)
+      .then(() => onOpenedExternal?.())
+      .catch((err) => handleActionError(err))
   }
 
   const properties = [
@@ -80,7 +117,15 @@ export default function VideoDetail({ video, onTogglePin }) {
     <div className="video-detail">
       <div className="video-stage">
         {video.url ? (
-          <video key={video.url} src={video.url} controls playsInline preload="metadata" />
+          <video
+            key={`${video.url}#${videoReloadKey}`}
+            src={video.url}
+            controls
+            playsInline
+            preload="metadata"
+            onLoadedMetadata={() => setPlaybackError('')}
+            onError={() => void handleVideoError()}
+          />
         ) : (
           <div className="video-stage-empty">
             <Icon name="play" size={28} />
@@ -137,6 +182,26 @@ export default function VideoDetail({ video, onTogglePin }) {
       )}
 
       <div className="stack-sm">
+        {playbackError && (
+          <InfoBar
+            tone="warning"
+            onDismiss={() => setPlaybackError('')}
+            action={
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  setPlaybackError('')
+                  setVideoReloadKey((k) => k + 1)
+                }}
+              >
+                ลองใหม่
+              </button>
+            }
+          >
+            {playbackError}
+          </InfoBar>
+        )}
         {verifyResult && (
           <InfoBar tone={verifyResult.valid ? 'success' : 'error'}>
             {verifyResult.valid

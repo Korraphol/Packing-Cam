@@ -272,7 +272,14 @@ function CameraSettings({ camera, preview, lockCamera, runtimeInfo, onRuntimeInf
   )
 }
 
-function StorageSettings({ runtimeInfo, onRuntimeInfo, locked, resolutionId, onVideoDirChanged }) {
+function StorageSettings({
+  runtimeInfo,
+  onRuntimeInfo,
+  locked,
+  resolutionId,
+  onVideoDirChanged,
+  onOpenedExternal = null,
+}) {
   const [videoDirInput, setVideoDirInput] = useState(runtimeInfo?.videoDir || '')
   const dirty = useRef(false)
   const [message, setMessage] = useState(null)
@@ -371,7 +378,9 @@ function StorageSettings({ runtimeInfo, onRuntimeInfo, locked, resolutionId, onV
           className="btn"
           type="button"
           onClick={() => {
-            void openNativeVideoDir().catch((err) => setMessage({ tone: 'error', text: err.message }))
+            void openNativeVideoDir()
+              .then(() => onOpenedExternal?.())
+              .catch((err) => setMessage({ tone: 'error', text: err.message }))
           }}
         >
           <Icon name="folder" size={15} />
@@ -526,6 +535,7 @@ export default function SettingsView({
   allowedWorkHosts,
   onSaveWorkUrl,
   onVideoDirChanged,
+  onOpenedExternal = null,
   onOpenLicense,
   updateInfo = null,
   updateChecking = false,
@@ -672,6 +682,7 @@ export default function SettingsView({
             locked={busyRecording}
             resolutionId={camera.resolutionId}
             onVideoDirChanged={onVideoDirChanged}
+            onOpenedExternal={onOpenedExternal}
           />
 
           <PolicySettings

@@ -1,4 +1,4 @@
-use crate::config::{normalize_stored_base_dir, MONTH_NAMES};
+use crate::config::{normalize_stored_base_dir, VideoPathPresence, MONTH_NAMES};
 use crate::integrity::{extract_key_id, MacCheck, RecordSigner};
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::compute_file_sha256;
@@ -1034,13 +1034,12 @@ impl Database {
         })
     }
 
-    pub fn query_videos(&self, q: &VideoQuery) -> Result<Vec<VideoRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+    fn build_video_filter_sql(
+        q: &VideoQuery,
+        cursor: Option<(&str, Option<i64>)>,
+    ) -> (String, Vec<SqlValue>) {
         let trimmed = q.search.trim().to_lowercase();
-        let capped = q.limit.clamp(1, 200) as i64;
-        let capped_offset = q.offset.min(100_000) as i64;
-
-        let mut clauses: Vec<String> = Vec::new();
+        let mut clauses: Vec<String> = vec!["deleting = 0".to_string()];
         let mut args: Vec<SqlValue> = Vec::new();
 
         if !trimmed.is_empty() {
@@ -1065,30 +1064,64 @@ impl Database {
                 args.push(SqlValue::Text(utc_to));
             }
         }
-
-        let use_cursor = q
-            .before_created_at
-            .as_deref()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-            && q.before_id.is_some();
-
-        if use_cursor {
-            let ts = q.before_created_at.as_deref().unwrap().trim().to_string();
-            let id = q.before_id.unwrap();
-            clauses.push("(created_at < ? OR (created_at = ? AND id < ?))".to_string());
-            args.push(SqlValue::Text(ts.clone()));
-            args.push(SqlValue::Text(ts));
-            args.push(SqlValue::Integer(id));
+        match cursor {
+            Some((ts, Some(id))) => {
+                clauses.push("(created_at < ? OR (created_at = ? AND id < ?))".to_string());
+                args.push(SqlValue::Text(ts.to_string()));
+                args.push(SqlValue::Text(ts.to_string()));
+                args.push(SqlValue::Integer(id));
+            }
+            Some((ts, None)) => {
+                let normalized = DateTime::parse_from_rfc3339(ts)
+                    .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
+                    .unwrap_or_else(|_| ts.to_string());
+                clauses.push("created_at < ?".to_string());
+                args.push(SqlValue::Text(normalized));
+            }
+            None => {}
         }
 
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        (format!("WHERE {}", clauses.join(" AND ")), args)
+    }
 
-        let sql = if use_cursor {
+    fn query_videos_batch(
+        &self,
+        q: &VideoQuery,
+        cursor: Option<(&str, Option<i64>)>,
+        batch_limit: usize,
+    ) -> Result<Vec<VideoRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let (where_sql, mut args) = Self::build_video_filter_sql(q, cursor);
+        args.push(SqlValue::Integer(batch_limit.clamp(1, 200) as i64));
+        let sql = format!(
+            "SELECT {VIDEO_COLUMNS} FROM videos {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params_from_iter(args), map_video_row)
+            .map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row.map_err(|e| e.to_string())?);
+        }
+        Ok(records)
+    }
+
+    pub fn query_videos(&self, q: &VideoQuery) -> Result<Vec<VideoRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let capped = q.limit.clamp(1, 200) as i64;
+        let capped_offset = q.offset.min(100_000) as i64;
+
+        let cursor = q
+            .before_created_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ts| (ts, q.before_id));
+
+        let (where_sql, mut args) = Self::build_video_filter_sql(q, cursor);
+
+        let sql = if cursor.is_some() {
             args.push(SqlValue::Integer(capped));
             format!(
                 "SELECT {VIDEO_COLUMNS} FROM videos {where_sql} ORDER BY created_at DESC, id DESC LIMIT ?"
@@ -1112,22 +1145,77 @@ impl Database {
         Ok(records)
     }
 
-    pub fn video_calendar(&self) -> Result<VideoCalendarDto, String> {
-        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT created_at, bytes FROM videos")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
-            })
-            .map_err(|e| e.to_string())?;
+    /// Queries videos matching `q` whose files actually exist on disk, excluding rows with
+    /// `deleting != 0` or missing/moved/unsafe files.
+    ///
+    /// Fetches SQLite in cursor-advancing batches and releases the DB mutex before checking
+    /// the filesystem so live recordings are never blocked by disk stat latency. Returns
+    /// `(items, has_more)` using a `limit + 1` probe over existing files.
+    pub fn query_existing_videos(
+        &self,
+        q: &VideoQuery,
+        fallback_video_dir: &Path,
+    ) -> Result<(Vec<VideoRecord>, bool), String> {
+        let target_limit = q.limit.clamp(1, 200);
+        let input_cursor = q
+            .before_created_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ts| (ts.to_string(), q.before_id));
 
+        let mut skip_remaining = if input_cursor.is_some() {
+            0
+        } else {
+            q.offset.min(100_000)
+        };
+        let mut cursor = input_cursor;
+        let mut checker = VideoPathPresence::new();
+        let mut collected: Vec<VideoRecord> = Vec::with_capacity(target_limit);
+        let mut has_more = false;
+
+        loop {
+            let need = (target_limit - collected.len())
+                .saturating_add(1)
+                .saturating_add(skip_remaining);
+            let batch_size = need.clamp(50, 200);
+            let batch = self.query_videos_batch(
+                q,
+                cursor.as_ref().map(|(ts, id)| (ts.as_str(), *id)),
+                batch_size,
+            )?;
+            let batch_len = batch.len();
+            if batch_len == 0 {
+                break;
+            }
+
+            for rec in batch {
+                cursor = Some((rec.created_at.clone(), Some(rec.id)));
+                if checker.exists_for_record(&rec.base_dir, &rec.rel_path, fallback_video_dir) {
+                    if skip_remaining > 0 {
+                        skip_remaining -= 1;
+                    } else if collected.len() < target_limit {
+                        collected.push(rec);
+                    } else {
+                        has_more = true;
+                        break;
+                    }
+                }
+            }
+
+            if has_more || batch_len < batch_size {
+                break;
+            }
+        }
+
+        Ok((collected, has_more))
+    }
+
+    fn build_calendar_from_rows(rows: impl IntoIterator<Item = (String, u64)>) -> VideoCalendarDto {
         let mut month_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         let mut day_map: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 
-        for row in rows {
-            let (created_at, bytes) = row.map_err(|e| e.to_string())?;
+        for (created_at, bytes) in rows {
             let Ok(dt) = DateTime::parse_from_rfc3339(created_at.trim()) else {
                 continue;
             };
@@ -1167,7 +1255,62 @@ impl Database {
             })
             .collect();
 
-        Ok(VideoCalendarDto { months, days })
+        VideoCalendarDto { months, days }
+    }
+
+    pub fn video_calendar(&self) -> Result<VideoCalendarDto, String> {
+        let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT created_at, bytes FROM videos WHERE deleting = 0")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+            })
+            .map_err(|e| e.to_string())?;
+        let collected: Vec<(String, u64)> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        drop(stmt);
+        drop(conn);
+        Ok(Self::build_calendar_from_rows(collected))
+    }
+
+    /// Aggregates month/day counts and byte totals only for clips that currently exist on
+    /// disk (and have `deleting = 0`). Releases the DB lock before performing filesystem stats.
+    pub fn video_calendar_on_disk(
+        &self,
+        fallback_video_dir: &Path,
+    ) -> Result<VideoCalendarDto, String> {
+        let rows: Vec<(String, u64, String, String)> = {
+            let conn = self.conn.lock().map_err(|_| "DB lock poisoned".to_string())?;
+            let mut stmt = conn
+                .prepare("SELECT created_at, bytes, base_dir, rel_path FROM videos WHERE deleting = 0")
+                .map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+
+        let mut checker = VideoPathPresence::new();
+        let existing = rows.into_iter().filter_map(|(created_at, bytes, base_dir, rel_path)| {
+            if checker.exists_for_record(&base_dir, &rel_path, fallback_video_dir) {
+                Some((created_at, bytes))
+            } else {
+                None
+            }
+        });
+        Ok(Self::build_calendar_from_rows(existing))
     }
 
     pub fn find_video_record(&self, rel_path: &str) -> Option<VideoRecord> {
@@ -1175,6 +1318,16 @@ impl Database {
         conn.query_row(
             &format!("SELECT {VIDEO_COLUMNS} FROM videos WHERE rel_path = ?1 LIMIT 1"),
             params![rel_path],
+            map_video_row,
+        )
+        .ok()
+    }
+
+    pub fn find_video_record_by_id(&self, id: i64) -> Option<VideoRecord> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            &format!("SELECT {VIDEO_COLUMNS} FROM videos WHERE id = ?1 LIMIT 1"),
+            params![id],
             map_video_row,
         )
         .ok()
@@ -2587,5 +2740,349 @@ mod tests {
         assert!(!db
             .delete_video_row(rec.id, "retention_delete", "test")
             .unwrap());
+    }
+
+    #[test]
+    fn query_existing_videos_filters_deleted_moved_pinned_deleting_and_preserves_metadata_on_restore()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-disk-q-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        let day = videos_dir.join("2026-12_December").join("2026-12-04");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let base_str = videos_dir.to_string_lossy().to_string();
+
+        let rel1 = "2026-12_December/2026-12-04/ORD-1.mp4";
+        let rel2 = "2026-12_December/2026-12-04/ORD-2.mp4";
+        let rel3 = "2026-12_December/2026-12-04/ORD-3.mp4";
+        let rel4 = "2026-12_December/2026-12-04/ORD-4.mp4";
+        for rel in [rel1, rel2, rel3, rel4] {
+            fs::write(videos_dir.join(rel), b"clip").unwrap();
+        }
+
+        let r1 = db
+            .insert_video(&sample("ORD-1", rel1, &base_str, "2026-12-04T01:00:00Z", "h1"))
+            .unwrap();
+        let r2 = db
+            .insert_video(&sample("ORD-2", rel2, &base_str, "2026-12-04T02:00:00Z", "h2"))
+            .unwrap();
+        let _r3 = db
+            .insert_video(&sample("ORD-3", rel3, &base_str, "2026-12-04T03:00:00Z", "h3"))
+            .unwrap();
+        // Empty base_dir should fall back to fallback_video_dir.
+        let r4 = db
+            .insert_video(&sample("ORD-4", rel4, "", "2026-12-04T04:00:00Z", "h4"))
+            .unwrap();
+
+        // Pin r2, then move its file away externally.
+        db.set_pinned(r2.id, true).unwrap();
+        fs::rename(videos_dir.join(rel2), elsewhere.join("ORD-2.mp4")).unwrap();
+
+        // Delete r3 externally.
+        fs::remove_file(videos_dir.join(rel3)).unwrap();
+
+        // Mark r1 as deleting=1 (mid-retention).
+        assert!(db.begin_delete_video(r1.id).unwrap());
+
+        let (visible, has_more) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 10,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert!(!has_more);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, r4.id);
+
+        // Abort deleting=1 on r1 -> r1 reappears.
+        db.abort_delete_video(r1.id).unwrap();
+        // Move pinned r2 back -> reappears with original pin, operator, station & valid signature!
+        fs::rename(elsewhere.join("ORD-2.mp4"), videos_dir.join(rel2)).unwrap();
+
+        let (after_restore, has_more_2) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 10,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert!(!has_more_2);
+        let ids: Vec<i64> = after_restore.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![r4.id, r2.id, r1.id]);
+        let restored_r2 = after_restore.iter().find(|r| r.id == r2.id).unwrap();
+        assert!(restored_r2.pinned);
+        assert_eq!(restored_r2.operator, "Ann");
+        assert_eq!(restored_r2.station, "PACK-01");
+        assert_eq!(db.record_signature(restored_r2), RecordSignature::Valid);
+        assert!(db.verify_audit_chain().unwrap().valid);
+
+        // Temporarily unavailable base_dir hides rows without deleting them from SQLite.
+        let moved_base = root.join("videos-unplugged");
+        fs::rename(&videos_dir, &moved_base).unwrap();
+        let (unplugged, _) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 10,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert!(unplugged.is_empty());
+        assert!(db.find_video_record_by_id(r2.id).unwrap().pinned);
+
+        // Reconnect drive -> clips return immediately.
+        fs::rename(&moved_base, &videos_dir).unwrap();
+        let (reconnected, _) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 10,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(reconnected.len(), 3);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_existing_videos_pagination_cursor_offset_search_dates_and_has_more() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-disk-page-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        let day = videos_dir.join("2026-12_December").join("2026-12-04");
+        fs::create_dir_all(&day).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let base_str = videos_dir.to_string_lossy().to_string();
+
+        // Insert 10 clips (1..=10 oldest -> newest); only odd ones exist on disk (5 total: 9, 7, 5, 3, 1).
+        for i in 1..=10u32 {
+            let rel = format!("2026-12_December/2026-12-04/ORD-{i:02}.mp4");
+            if i % 2 == 1 {
+                fs::write(videos_dir.join(&rel), b"ok").unwrap();
+            }
+            let ts = format!("2026-12-04T{:02}:00:00Z", i);
+            db.insert_video(&sample(
+                &format!("ORD-{i:02}"),
+                &rel,
+                &base_str,
+                &ts,
+                &format!("h{i}"),
+            ))
+            .unwrap();
+        }
+
+        // Cursor pagination with page size 2: [9, 7] (has_more=true), [5, 3] (has_more=true), [1] (has_more=false).
+        let (p1, hm1) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 2,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(
+            p1.iter().map(|r| r.order.as_str()).collect::<Vec<_>>(),
+            vec!["ORD-09", "ORD-07"]
+        );
+        assert!(hm1);
+
+        let (p2, hm2) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 2,
+                    before_created_at: Some(p1[1].created_at.clone()),
+                    before_id: Some(p1[1].id),
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(
+            p2.iter().map(|r| r.order.as_str()).collect::<Vec<_>>(),
+            vec!["ORD-05", "ORD-03"]
+        );
+        assert!(hm2);
+
+        let (p3, hm3) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 2,
+                    before_created_at: Some(p2[1].created_at.clone()),
+                    before_id: Some(p2[1].id),
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(
+            p3.iter().map(|r| r.order.as_str()).collect::<Vec<_>>(),
+            vec!["ORD-01"]
+        );
+        assert!(!hm3);
+
+        // Exact page boundary: limit=5 with 5 existing items must report has_more=false!
+        let (exact, exact_more) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 5,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(exact.len(), 5);
+        assert!(!exact_more);
+
+        // Offset pagination skips existing clips (offset=2 -> [5, 3], has_more=true).
+        let (off_page, off_more) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    limit: 2,
+                    offset: 2,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(
+            off_page.iter().map(|r| r.order.as_str()).collect::<Vec<_>>(),
+            vec!["ORD-05", "ORD-03"]
+        );
+        assert!(off_more);
+
+        // Combined search + date filter over existing files.
+        let (filtered, f_more) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    search: "ORD-0".to_string(),
+                    date_from: Some("2026-12-04T04:00:00Z".to_string()),
+                    date_to: Some("2026-12-04T08:00:00Z".to_string()),
+                    limit: 10,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(|r| r.order.as_str()).collect::<Vec<_>>(),
+            vec!["ORD-07", "ORD-05"]
+        );
+        assert!(!f_more);
+
+        // Timestamp-only before_created_at (before_id = None, ISO Z format from JS probe).
+        let (ts_probe, ts_more) = db
+            .query_existing_videos(
+                &VideoQuery {
+                    before_created_at: Some("2026-12-04T05:00:01.000Z".to_string()),
+                    before_id: None,
+                    limit: 2,
+                    ..VideoQuery::default()
+                },
+                &videos_dir,
+            )
+            .unwrap();
+        assert_eq!(
+            ts_probe.iter().map(|r| r.order.as_str()).collect::<Vec<_>>(),
+            vec!["ORD-05", "ORD-03"]
+        );
+        assert!(ts_more);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_calendar_on_disk_excludes_missing_and_updates_when_deleted_or_restored() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-disk-cal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        let nov_day = videos_dir.join("2026-11_November").join("2026-11-20");
+        let dec_day = videos_dir.join("2026-12_December").join("2026-12-01");
+        fs::create_dir_all(&nov_day).unwrap();
+        fs::create_dir_all(&dec_day).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let base_str = videos_dir.to_string_lossy().to_string();
+
+        let d1 = Local
+            .with_ymd_and_hms(2026, 11, 20, 10, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let d2 = Local
+            .with_ymd_and_hms(2026, 12, 1, 9, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+        let d3 = Local
+            .with_ymd_and_hms(2026, 12, 1, 14, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc)
+            .to_rfc3339();
+
+        let rel1 = "2026-11_November/2026-11-20/1.mp4";
+        let rel2 = "2026-12_December/2026-12-01/2.mp4";
+        let rel3 = "2026-12_December/2026-12-01/3.mp4";
+        fs::write(videos_dir.join(rel1), b"a").unwrap();
+        fs::write(videos_dir.join(rel2), b"b").unwrap();
+        fs::write(videos_dir.join(rel3), b"c").unwrap();
+
+        db.insert_video(&sample("ORD-1", rel1, &base_str, &d1, "a1"))
+            .unwrap();
+        db.insert_video(&sample("ORD-2", rel2, &base_str, &d2, "a2"))
+            .unwrap();
+        db.insert_video(&sample("ORD-3", rel3, &base_str, &d3, "a3"))
+            .unwrap();
+
+        let cal_full = db.video_calendar_on_disk(&videos_dir).unwrap();
+        assert_eq!(cal_full.months.len(), 2);
+        assert_eq!(cal_full.months[0].count, 2);
+        assert_eq!(cal_full.months[0].bytes, 2048);
+
+        // Delete the only November clip + one December clip.
+        fs::remove_file(videos_dir.join(rel1)).unwrap();
+        fs::remove_file(videos_dir.join(rel2)).unwrap();
+
+        let cal_after = db.video_calendar_on_disk(&videos_dir).unwrap();
+        assert_eq!(cal_after.months.len(), 1);
+        assert_eq!(cal_after.months[0].month, "2026-12");
+        assert_eq!(cal_after.months[0].count, 1);
+        assert_eq!(cal_after.months[0].bytes, 1024);
+        assert_eq!(cal_after.days.len(), 1);
+        assert_eq!(cal_after.days[0].date, "2026-12-01");
+        assert_eq!(cal_after.days[0].count, 1);
+
+        // Restore November clip -> November returns in calendar.
+        fs::write(videos_dir.join(rel1), b"a").unwrap();
+        let cal_restored = db.video_calendar_on_disk(&videos_dir).unwrap();
+        assert_eq!(cal_restored.months.len(), 2);
+        assert_eq!(cal_restored.days.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

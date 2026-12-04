@@ -1,6 +1,7 @@
 use chrono::{DateTime, Datelike, Local};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
@@ -715,6 +716,110 @@ pub fn resolve_safe_video_path(base_dir: &Path, clean_rel: &Path) -> Result<Path
         return Err("เส้นทางไฟล์อยู่นอกโฟลเดอร์วิดีโอที่อนุญาต".to_string());
     }
     Ok(canon_file)
+}
+
+/// Per-query cached checker verifying that a video file exists on disk while preserving
+/// the same containment and non-symlink invariants as [`resolve_safe_video_path`].
+///
+/// Canonicalizing each distinct `base_dir` and parent date folder once per query avoids
+/// opening file handles per clip (which on Windows avoids triggering Defender AV scans)
+/// while still catching symlink escapes in any ancestor or leaf component.
+#[derive(Debug, Default)]
+pub struct VideoPathPresence {
+    base_cache: HashMap<PathBuf, Option<PathBuf>>,
+    parent_cache: HashMap<(PathBuf, PathBuf), Option<PathBuf>>,
+}
+
+impl VideoPathPresence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn resolve_base(&mut self, base_dir: &Path) -> Option<PathBuf> {
+        if let Some(cached) = self.base_cache.get(base_dir) {
+            return cached.clone();
+        }
+        let resolved = if validate_video_dir(base_dir).is_err() {
+            None
+        } else {
+            fs::canonicalize(base_dir)
+                .ok()
+                .filter(|canon| fs::metadata(canon).map(|m| m.is_dir()).unwrap_or(false))
+        };
+        self.base_cache
+            .insert(base_dir.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn resolve_parent(&mut self, canon_base: &Path, parent_rel: &Path) -> Option<PathBuf> {
+        if parent_rel.as_os_str().is_empty() {
+            return Some(canon_base.to_path_buf());
+        }
+        let key = (canon_base.to_path_buf(), parent_rel.to_path_buf());
+        if let Some(cached) = self.parent_cache.get(&key) {
+            return cached.clone();
+        }
+        let candidate_parent = canon_base.join(parent_rel);
+        let resolved = match fs::symlink_metadata(&candidate_parent) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {
+                fs::canonicalize(&candidate_parent)
+                    .ok()
+                    .filter(|canon_parent| canon_parent.starts_with(canon_base))
+            }
+            _ => None,
+        };
+        self.parent_cache.insert(key, resolved.clone());
+        resolved
+    }
+
+    /// Returns `true` iff `clean_rel` resolves to an existing regular, non-symlink file
+    /// contained inside a validated `base_dir`.
+    pub fn exists(&mut self, base_dir: &Path, clean_rel: &Path) -> bool {
+        let mut has_component = false;
+        for comp in clean_rel.components() {
+            match comp {
+                Component::Normal(_) => has_component = true,
+                _ => return false,
+            }
+        }
+        if !has_component {
+            return false;
+        }
+        let Some(file_name) = clean_rel.file_name() else {
+            return false;
+        };
+        let Some(canon_base) = self.resolve_base(base_dir) else {
+            return false;
+        };
+        let parent_rel = clean_rel.parent().unwrap_or_else(|| Path::new(""));
+        let Some(canon_parent) = self.resolve_parent(&canon_base, parent_rel) else {
+            return false;
+        };
+        let candidate_file = canon_parent.join(file_name);
+        match fs::symlink_metadata(&candidate_file) {
+            Ok(meta) => !meta.file_type().is_symlink() && meta.is_file(),
+            Err(_) => false,
+        }
+    }
+
+    /// Checks a DB record's `(record_base, rel_path)` using `fallback_video_dir` when
+    /// `record_base` is empty, matching `record_base_dir` + `sanitize_rel_video_path`.
+    pub fn exists_for_record(
+        &mut self,
+        record_base: &str,
+        rel_path: &str,
+        fallback_video_dir: &Path,
+    ) -> bool {
+        let Some(clean_rel) = crate::media_server::sanitize_rel_video_path(rel_path) else {
+            return false;
+        };
+        let base_dir = if record_base.trim().is_empty() {
+            fallback_video_dir.to_path_buf()
+        } else {
+            normalize_stored_base_dir(record_base)
+        };
+        self.exists(&base_dir, &clean_rel)
+    }
 }
 
 fn strip_verbatim_prefix(raw: &str) -> &str {
@@ -1535,6 +1640,78 @@ mod tests {
         cfg.save_to(&cfg_path).unwrap();
         let reloaded = AppConfig::load_from(&cfg_path, &data_dir);
         assert_eq!(reloaded.retention_days, 15);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_path_presence_handles_existing_deleted_moved_restored_and_unsafe_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-presence-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let base = root.join("videos");
+        let day = base.join("2026-12_December").join("2026-12-04");
+        let outside = root.join("outside");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let rel = "2026-12_December/2026-12-04/ORD-1.mp4";
+        let clip = base.join(rel);
+        fs::write(&clip, b"mp4-bytes").unwrap();
+
+        // Depth-0 legacy clip directly inside base_dir.
+        let legacy_rel = "legacy.mp4";
+        fs::write(base.join(legacy_rel), b"legacy").unwrap();
+
+        // Directory masquerading as an .mp4 file must be rejected.
+        let dir_as_mp4_rel = "2026-12_December/2026-12-04/fake.mp4";
+        fs::create_dir_all(base.join(dir_as_mp4_rel)).unwrap();
+
+        let outside_clip = outside.join("secret.mp4");
+        fs::write(&outside_clip, b"secret").unwrap();
+
+        let mut checker = VideoPathPresence::new();
+        assert!(checker.exists(&base, Path::new(rel)));
+        assert!(checker.exists(&base, Path::new(legacy_rel)));
+        assert!(checker.exists_for_record("", rel, &base));
+        assert!(checker.exists_for_record(&base.to_string_lossy(), rel, &outside));
+
+        // Reject directory masquerading as .mp4, traversal, non-mp4, and missing base_dir.
+        assert!(!checker.exists(&base, Path::new(dir_as_mp4_rel)));
+        assert!(!checker.exists(&base, Path::new("../outside/secret.mp4")));
+        assert!(!checker.exists_for_record(&base.to_string_lossy(), "../outside/secret.mp4", &base));
+        assert!(!checker.exists_for_record(&base.to_string_lossy(), "2026-12_December/2026-12-04/note.txt", &base));
+        assert!(!checker.exists(&root.join("unplugged-drive"), Path::new(rel)));
+
+        #[cfg(unix)]
+        {
+            let link_file = day.join("link.mp4");
+            std::os::unix::fs::symlink(&outside_clip, &link_file).unwrap();
+            assert!(!checker.exists(&base, Path::new("2026-12_December/2026-12-04/link.mp4")));
+
+            let link_dir = base.join("2026-12_December").join("2026-12-05");
+            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+            assert!(!checker.exists(&base, Path::new("2026-12_December/2026-12-05/secret.mp4")));
+        }
+
+        // Move clip away -> fresh checker reports false.
+        let moved = outside.join("ORD-1.mp4");
+        fs::rename(&clip, &moved).unwrap();
+        let mut after_move = VideoPathPresence::new();
+        assert!(!after_move.exists(&base, Path::new(rel)));
+
+        // Move clip back -> fresh checker reports true again.
+        fs::rename(&moved, &clip).unwrap();
+        let mut after_restore = VideoPathPresence::new();
+        assert!(after_restore.exists(&base, Path::new(rel)));
+
+        // Delete whole day folder -> false.
+        fs::remove_dir_all(&day).unwrap();
+        let mut after_dir_del = VideoPathPresence::new();
+        assert!(!after_dir_del.exists(&base, Path::new(rel)));
 
         let _ = fs::remove_dir_all(&root);
     }
