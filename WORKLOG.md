@@ -1030,3 +1030,20 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 163 passed, 0 failed, 0 ignored (lib); 0 passed, 0 failed (`main.rs` + doc-tests)
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+## [2026-12-06] Claude Code | เคลียไฟล์ temp/ไฟล์ขยะของโปรเจกต์ — ลบเสร็จ, ไม่แตะซอร์สโค้ด
+
+- ลบ: โฟลเดอร์ temp ว่างจาก `cargo test` (`$TMPDIR/pcam-issue-watchdog-*` 2 โฟลเดอร์), `/tmp/pcam-shots` (ว่าง), `.git/.DS_Store`, scratchpad ของ Claude Code เซสชันก่อน ๆ ของโปรเจกต์นี้ (27 โฟลเดอร์ ~124 KB รวมสคริปต์ probe ของรีวิวรอบ 9)
+- ตรวจแล้วไม่พบ: `dist/`, `src-tauri/target/`, `src-tauri/gen/`, `.wrangler/`, ไฟล์ `*.log`/`*.tmp`/`*.bak`/`*.orig` ใน repo และไม่มีไฟล์ใน `src/` ที่ไม่ถูก import
+- คงไว้: `node_modules/` (59 MB, ใช้รัน test/build), `.claude/launch.json` + `settings.local.json`, ประวัติเซสชันใน `~/.claude/projects/` (48 MB), เอกสารรีวิวเก่าใน `docs/`
+- ข้อสังเกต: `Recorder::set_completion_callback` (`src-tauri/src/recorder.rs`) ไม่มีผู้เรียกแล้ว — เป็นโค้ดค้าง ไม่ใช่ไฟล์ จึงไม่ได้ลบ
+
+## [2026-12-06] Antigravity | fix(integrity): แก้เทสต์ `t22` บน Windows (unprotect DPAPI key) และออก release `v1.0.22` — ผ่าน
+
+- **สาเหตุ & การแก้ไข (`src-tauri/src/integrity.rs#L1013`):** ในเทสต์ `t22_transient_io_on_keyring_refuses_overwrite_and_preserves_prior_keys` อ่าน `record-key.bin` ตรง ๆ เพื่อแปลงเป็น `[u8; 32]` ซึ่งบน Windows ไฟล์ถูกเข้ารหัสด้วย DPAPI จึง panic; แก้ให้เรียก `unprotect(&fs::read(&key_path).unwrap())` ก่อนแปลง (สอดคล้องกับ production path)
+- **เวอร์ชัน:** ปรับเวอร์ชันเป็น `1.0.22` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md` (เพราะ tag ruleset `Protect release tags v*` ห้ามแก้/ลบ `v1.0.21`)
+- **ผลตรวจจริง (verified หลังแก้ทั้งหมด):**
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 163 passed, 0 failed, 0 ignored (lib); 0 failed (`main.rs` + doc-tests)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - `npm test` — 101 passed, 0 failed, 0 skipped · `npm run test:relay` — 28 passed, 0 failed

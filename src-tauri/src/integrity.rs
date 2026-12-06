@@ -1010,7 +1010,10 @@ mod tests {
         );
         assert!(matches!(status, KeyringLoadStatus::TransientIo(_)));
 
-        let active_key: [u8; KEY_LEN] = fs::read(&key_path).unwrap().try_into().unwrap();
+        let active_key: [u8; KEY_LEN] = unprotect(&fs::read(&key_path).unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
         let err = RecordSigner::build_with_keyring(active_key, status, &keyring_path, None, false);
         assert!(err.is_err());
         assert_eq!(fs::read(&keyring_path).unwrap(), original_keyring_bytes);
