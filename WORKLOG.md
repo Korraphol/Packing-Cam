@@ -1047,3 +1047,9 @@
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
   - `npm test` — 101 passed, 0 failed, 0 skipped · `npm run test:relay` — 28 passed, 0 failed
+
+## [2026-12-06] Antigravity | fix(ci): ใช้ `/S /UPDATE` พร้อม timeout ใน NSIS smoke test และออก release `v1.0.23` — ผ่าน
+
+- **สาเหตุ (`v1.0.22` `smoke-test-windows`):** `SHA256SUMS.txt` และลายเซ็น Ed25519 รวมถึงการติดตั้งใหม่และตรวจ startup log ผ่านแล้ว แต่ขั้นตอนอัปเกรดใช้ `/P /UPDATE /R` บน Windows CI แบบ headless (โหมด passive GUI + `RunAsUser` ไม่มีหน้าจอโต้ตอบ และ `-Wait` ไม่มี timeout) ทำให้ค้างจนครบ timeout 20 นาที
+- **การแก้ไข (`.github/workflows/build-windows.yml`):** เพิ่ม `Invoke-NsisWithTimeout` (timeout 180 วินาที) ใช้กับการติดตั้ง (`/S`), อัปเกรดแบบ headless (`/S /UPDATE` แล้วค่อยเปิด `packing-cam.exe` ตรวจ startup log), และถอนการติดตั้ง (`/S`)
+- **เวอร์ชัน:** ขยับเวอร์ชันเป็น `1.0.23` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md`

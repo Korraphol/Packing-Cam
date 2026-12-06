@@ -734,16 +734,32 @@ jobs:
             Assert-PackingCamStartupLog -PrevLength $PrevLogLength -Context $Context
           }
 
+          function Invoke-NsisWithTimeout {
+            param(
+              [Parameter(Mandatory = $true)][string]$FilePath,
+              [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+              [Parameter(Mandatory = $true)][string]$Context,
+              [int]$TimeoutMs = 180000
+            )
+            $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru
+            $null = $proc.Handle
+            if (-not $proc.WaitForExit($TimeoutMs)) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              throw "$Context timed out after $($TimeoutMs / 1000) seconds"
+            }
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 0) {
+              throw "$Context failed with exit code $($proc.ExitCode)"
+            }
+          }
+
           $nsisExe = Get-ChildItem -Path 'artifacts' -Filter '*.exe' | Select-Object -First 1
           if (-not $nsisExe) {
             throw 'NSIS .exe installer not found in artifacts.'
           }
 
           Write-Host "Installing NSIS package silently: $($nsisExe.Name)"
-          $installProc = Start-Process -FilePath $nsisExe.FullName -ArgumentList '/S' -Wait -PassThru
-          if ($installProc.ExitCode -ne 0) {
-            throw "NSIS silent install failed with exit code $($installProc.ExitCode)"
-          }
+          Invoke-NsisWithTimeout -FilePath $nsisExe.FullName -ArgumentList @('/S') -Context 'NSIS silent install'
 
           $candidateDirs = @(
             (Join-Path $env:ProgramFiles 'Packing Cam'),
@@ -780,24 +796,13 @@ jobs:
           $appProc = Start-Process -FilePath $installedExe -PassThru
           Wait-PackingCamReadyAndStop -Process $appProc -PrevLogLength $preLen -Context 'NSIS fresh install'
 
-          Write-Host "Running silent NSIS upgrade test (/P /UPDATE /R): $($nsisExe.Name)"
-          $preUpgradeLen = Get-PackingCamLogLength
-          $upgradeProc = Start-Process -FilePath $nsisExe.FullName -ArgumentList '/P /UPDATE /R' -Wait -PassThru
-          if ($upgradeProc.ExitCode -ne 0) {
-            throw "NSIS silent upgrade (/P /UPDATE /R) failed with exit code $($upgradeProc.ExitCode)"
-          }
+          Write-Host "Running headless NSIS upgrade test (/S /UPDATE): $($nsisExe.Name)"
+          Invoke-NsisWithTimeout -FilePath $nsisExe.FullName -ArgumentList @('/S', '/UPDATE') -Context 'NSIS silent upgrade (/S /UPDATE)'
 
-          $relaunchedProc = $null
-          $relaunchDeadline = (Get-Date).AddSeconds(15)
-          while ((Get-Date) -lt $relaunchDeadline) {
-            $relaunchedProc = Get-Process -Name 'packing-cam' -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($relaunchedProc) { break }
-            Start-Sleep -Milliseconds 500
-          }
-          if (-not $relaunchedProc) {
-            throw 'NSIS /P /UPDATE /R did not relaunch packing-cam.exe within 15 seconds.'
-          }
-          Wait-PackingCamReadyAndStop -Process $relaunchedProc -PrevLogLength $preUpgradeLen -Context 'NSIS upgrade (/P /UPDATE /R)'
+          Write-Host 'Launching upgraded packing-cam.exe to verify startup and logs...'
+          $preUpgradeLen = Get-PackingCamLogLength
+          $upgradedProc = Start-Process -FilePath $installedExe -PassThru
+          Wait-PackingCamReadyAndStop -Process $upgradedProc -PrevLogLength $preUpgradeLen -Context 'NSIS upgrade (/S /UPDATE)'
 
           $uninstallExe = Join-Path $installDir 'uninstall.exe'
           if (-not (Test-Path -LiteralPath $uninstallExe)) {
@@ -805,10 +810,7 @@ jobs:
           }
 
           Write-Host "Running NSIS silent uninstall: $uninstallExe /S"
-          $uninstProc = Start-Process -FilePath $uninstallExe -ArgumentList '/S' -Wait -PassThru
-          if ($uninstProc.ExitCode -ne 0) {
-            throw "NSIS silent uninstall failed with exit code $($uninstProc.ExitCode)"
-          }
+          Invoke-NsisWithTimeout -FilePath $uninstallExe -ArgumentList @('/S') -Context 'NSIS silent uninstall'
 
           # NSIS uninstall.exe copies itself to %TEMP% and runs asynchronously; poll until removed.
           $deadline = (Get-Date).AddSeconds(30)
@@ -818,7 +820,7 @@ jobs:
           if (Test-Path -LiteralPath $installedExe) {
             throw "packing-cam.exe still exists after NSIS silent uninstall: $installedExe"
           }
-          Write-Host 'NSIS smoke test passed (install, startup log, upgrade /P /UPDATE /R, uninstall verified).'
+          Write-Host 'NSIS smoke test passed (install, startup log, upgrade /S /UPDATE, uninstall verified).'
 
       - name: Smoke test MSI installer (silent install, launch & log check, silent uninstall)
         shell: pwsh
