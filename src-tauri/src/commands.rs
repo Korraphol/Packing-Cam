@@ -27,7 +27,7 @@ use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tauri::{
     webview::{NewWindowResponse, PermissionResponse},
     Emitter, Manager, State,
@@ -50,6 +50,7 @@ pub struct VideosChangedPayload {
 #[derive(Default)]
 pub struct VideosChangedNotifier {
     app: Mutex<Option<tauri::AppHandle>>,
+    db: Mutex<Option<Weak<Database>>>,
     last_throttled_emit: Mutex<Option<std::time::Instant>>,
     #[cfg(test)]
     test_emit_count: std::sync::atomic::AtomicUsize,
@@ -66,7 +67,22 @@ impl VideosChangedNotifier {
         }
     }
 
+    pub fn attach_db(&self, db: &Arc<Database>) {
+        if let Ok(mut guard) = self.db.lock() {
+            *guard = Some(Arc::downgrade(db));
+        }
+    }
+
     fn emit_now(&self, reason: &str) {
+        if let Some(db) = self
+            .db
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+        {
+            db.invalidate_calendar_cache();
+        }
+
         #[cfg(test)]
         self.test_emit_count.fetch_add(1, Ordering::Relaxed);
 
@@ -217,6 +233,8 @@ pub struct VideoItemDto {
     pub ended_at: String,
     pub pinned: bool,
     pub sha256: String,
+    pub origin: String,
+    pub missing: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -272,6 +290,8 @@ impl AppState {
             ended_at: rec.ended_at,
             pinned: rec.pinned,
             sha256: rec.sha256,
+            origin: rec.origin,
+            missing: rec.missing,
         }
     }
 
@@ -359,6 +379,8 @@ pub(crate) fn build_runtime_info(
     let resolved_relay = crate::issue_report::resolve_issue_endpoint(&cfg.issue_endpoint);
     let has_issue_relay = !resolved_relay.url.is_empty();
     let can_submit_directly = has_issue_token || has_issue_relay;
+    let config_load_degraded = cfg.is_load_degraded();
+    let config_load_error = cfg.load_degraded_error().map(str::to_string);
     RuntimeInfo {
         mode: "tauri-windows-mf",
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -386,8 +408,8 @@ pub(crate) fn build_runtime_info(
         can_submit_directly,
         in_app_update_enabled: in_app_update_enabled(),
         update_repo_read_only: true,
-        config_load_degraded: cfg.load_degraded,
-        config_load_error: cfg.load_error,
+        config_load_degraded,
+        config_load_error,
         log_dir: logs_dir().to_string_lossy().to_string(),
         active_recording,
     }
@@ -456,6 +478,7 @@ pub fn handle_auto_stopped(
     result: Result<CompletedRecording, String>,
 ) {
     let state = app.state::<AppState>();
+    let _persist_guard = state.engine.begin_pending_persist();
     let (video, error) = match result.and_then(|completed| persist_completed(&state, completed)) {
         Ok(video) => (Some(video), None),
         Err(err) => (None, Some(err)),
@@ -609,6 +632,21 @@ pub async fn stop_camera(
     run_blocking(move || engine.stop_camera(expected_gen)).await
 }
 
+/// T30: Blocks new recordings when `config.json` failed to load on startup so clips are not
+/// misrouted to default directories or policies.
+pub fn ensure_config_ready_for_recording(cfg: &AppConfig) -> Result<(), String> {
+    if cfg.is_load_degraded() {
+        let detail = cfg
+            .load_degraded_error()
+            .map(|e| format!(" ({e})"))
+            .unwrap_or_default();
+        return Err(format!(
+            "ไม่สามารถเริ่มบันทึกคลิปได้: อ่านไฟล์ config.json ไม่สำเร็จ{detail} กรุณาตรวจสอบไฟล์ config.json แล้วเปิดโปรแกรมใหม่"
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn start_recording(
     state: State<'_, AppState>,
@@ -633,6 +671,7 @@ pub async fn start_recording(
     }
 
     let cfg = state.config_snapshot()?;
+    ensure_config_ready_for_recording(&cfg)?;
     let engine = state.engine.clone();
     run_blocking(move || {
         if APP_SHUTTING_DOWN.load(Ordering::Acquire) {
@@ -667,6 +706,7 @@ pub async fn start_recording(
 
 #[tauri::command]
 pub async fn stop_recording(state: State<'_, AppState>) -> Result<VideoItemDto, String> {
+    let _persist_guard = state.engine.begin_pending_persist();
     let engine = state.engine.clone();
     let completed = run_blocking(move || engine.stop_recording()).await?;
     persist_completed(&state, completed)
@@ -855,7 +895,9 @@ pub fn validate_export_destination(source_path: &Path, dest: &Path) -> Result<()
     Ok(())
 }
 
-/// R5: Blocks export if record signature is `Invalid` or if `sha256` is missing/empty.
+/// R5 / T23: Blocks export if record signature is `Invalid` or if `sha256` is missing/empty.
+/// `RecordSignature::Unverifiable` (key rotated out of local keyring but anchored in audit log)
+/// is permitted here so `export_video_as` can still allow export if on-disk SHA-256 matches.
 pub fn validate_export_integrity_fields(sig: RecordSignature, sha256: &str) -> Result<(), String> {
     if sig == RecordSignature::Invalid {
         return Err(
@@ -1731,9 +1773,60 @@ mod tests {
         let hash = "a".repeat(64);
         assert!(validate_export_integrity_fields(RecordSignature::Valid, &hash).is_ok());
         assert!(validate_export_integrity_fields(RecordSignature::Unsigned, &hash).is_ok());
+        assert!(validate_export_integrity_fields(RecordSignature::Unverifiable, &hash).is_ok());
         assert!(validate_export_integrity_fields(RecordSignature::Invalid, &hash).is_err());
         assert!(validate_export_integrity_fields(RecordSignature::Valid, "").is_err());
         assert!(validate_export_integrity_fields(RecordSignature::Unsigned, "   ").is_err());
+        assert!(validate_export_integrity_fields(RecordSignature::Unverifiable, "").is_err());
+    }
+
+    #[test]
+    fn degraded_config_blocks_recording() {
+        use super::ensure_config_ready_for_recording;
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-degraded-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ok_cfg = AppConfig::load_from_paths(&dir.join("cfg"), &dir.join("data"));
+        assert!(ensure_config_ready_for_recording(&ok_cfg).is_ok());
+
+        let mut bad_cfg = ok_cfg.clone();
+        bad_cfg.load_degraded = true;
+        bad_cfg.load_error = Some("invalid json".to_string());
+        let err = ensure_config_ready_for_recording(&bad_cfg).unwrap_err();
+        assert!(err.contains("config.json"));
+        assert!(err.contains("invalid json"));
+    }
+
+    #[test]
+    fn videos_changed_notifier_invalidates_db_calendar_cache() {
+        use super::VideosChangedNotifier;
+        use crate::db::Database;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-cal-inv-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let day = dir.join("2026-12_December").join("2026-12-05");
+        fs::create_dir_all(&day).unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+
+        let notifier = VideosChangedNotifier::new();
+        notifier.attach_db(&db);
+        // Prime calendar cache.
+        let cal1 = db.video_calendar_on_disk(&dir).unwrap();
+        assert!(cal1.days.is_empty());
+
+        // Notifying invalidates the cache without panicking.
+        notifier.notify("file_missing");
+        assert_eq!(notifier.test_emitted_count(), 1);
+        let cal2 = db.video_calendar_on_disk(&dir).unwrap();
+        assert!(cal2.days.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

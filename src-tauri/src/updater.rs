@@ -36,13 +36,13 @@ pub enum PinnedThumbprint {
 }
 
 /// Normalizes and validates a certificate thumbprint string.
-/// Strips ASCII whitespace and colons, lowercases hex digits, and accepts only
-/// 40-char (SHA-1) or 64-char (SHA-256) hex thumbprints.
+/// Strips ASCII whitespace, colons, and hyphens, lowercases hex digits, and accepts
+/// only 40-char (SHA-1) or 64-char (SHA-256) hex thumbprints.
 pub fn parse_pinned_thumbprint(raw: &str) -> Option<PinnedThumbprint> {
     let cleaned: String = raw
         .trim()
         .chars()
-        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':' && *c != '-')
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if !cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -105,28 +105,74 @@ pub fn parse_ed25519_public_key(raw: &str) -> Option<ed25519_dalek::VerifyingKey
     Some(vk)
 }
 
-/// Returns the compile-time pinned Ed25519 release manifest public key if
-/// configured via `PACKING_CAM_UPDATE_PUBLIC_KEY` and valid.
+/// Parses one or more comma/semicolon-separated Ed25519 public keys encoded as
+/// 64 hex characters each, ignoring invalid/weak keys and deduplicating while
+/// preserving order.
+pub fn parse_ed25519_public_keys(raw: &str) -> Vec<ed25519_dalek::VerifyingKey> {
+    let mut keys = Vec::new();
+    for segment in raw.split([',', ';']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(vk) = parse_ed25519_public_key(trimmed) {
+            if !keys.iter().any(|existing: &ed25519_dalek::VerifyingKey| existing.as_bytes() == vk.as_bytes()) {
+                keys.push(vk);
+            }
+        }
+    }
+    keys
+}
+
+/// Collects deduplicated Ed25519 verifying keys from optional primary and backup
+/// configuration strings (each accepting comma/semicolon-separated hex keys).
+pub fn collect_pinned_update_public_keys(
+    primary: Option<&str>,
+    backup: Option<&str>,
+) -> Vec<ed25519_dalek::VerifyingKey> {
+    let mut keys = Vec::new();
+    for source in [primary, backup].into_iter().flatten() {
+        for vk in parse_ed25519_public_keys(source) {
+            if !keys.iter().any(|existing: &ed25519_dalek::VerifyingKey| existing.as_bytes() == vk.as_bytes()) {
+                keys.push(vk);
+            }
+        }
+    }
+    keys
+}
+
+/// Returns all compile-time pinned Ed25519 release manifest public keys from
+/// `PACKING_CAM_UPDATE_PUBLIC_KEY` (comma/semicolon-separated) and optional
+/// `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`.
+pub fn pinned_update_public_keys() -> Vec<ed25519_dalek::VerifyingKey> {
+    collect_pinned_update_public_keys(
+        option_env!("PACKING_CAM_UPDATE_PUBLIC_KEY"),
+        option_env!("PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY"),
+    )
+}
+
+/// Returns the primary compile-time pinned Ed25519 release manifest public key
+/// if at least one valid key was configured.
 pub fn pinned_update_public_key() -> Option<ed25519_dalek::VerifyingKey> {
-    option_env!("PACKING_CAM_UPDATE_PUBLIC_KEY").and_then(parse_ed25519_public_key)
+    pinned_update_public_keys().into_iter().next()
 }
 
 #[derive(Debug, Clone)]
 pub struct UpdateTrustPolicy {
-    pub ed25519_key: Option<ed25519_dalek::VerifyingKey>,
+    pub ed25519_keys: Vec<ed25519_dalek::VerifyingKey>,
     pub authenticode_thumbprint: Option<PinnedThumbprint>,
 }
 
 /// Returns the active compile-time trust policy if at least one verification
 /// anchor (Ed25519 manifest key or Authenticode thumbprint) is pinned.
 pub fn current_update_trust_policy() -> Option<UpdateTrustPolicy> {
-    let ed25519_key = pinned_update_public_key();
+    let ed25519_keys = pinned_update_public_keys();
     let authenticode_thumbprint = pinned_signer_thumbprint();
-    if ed25519_key.is_none() && authenticode_thumbprint.is_none() {
+    if ed25519_keys.is_empty() && authenticode_thumbprint.is_none() {
         None
     } else {
         Some(UpdateTrustPolicy {
-            ed25519_key,
+            ed25519_keys,
             authenticode_thumbprint,
         })
     }
@@ -176,13 +222,17 @@ pub fn parse_ed25519_signature_hex(raw: &str) -> Option<ed25519_dalek::Signature
 }
 
 /// Verifies `SHA256SUMS.txt` against `SHA256SUMS.txt.sig` using strict Ed25519
-/// verification and the canonical `packing-cam-release-v1` payload.
-pub fn verify_manifest_signature(
-    verifying_key: &ed25519_dalek::VerifyingKey,
+/// verification and the canonical `packing-cam-release-v1` payload, accepting a
+/// valid signature from ANY key in `verifying_keys`.
+pub fn verify_manifest_signature_any(
+    verifying_keys: &[ed25519_dalek::VerifyingKey],
     version: &str,
     sums_bytes: &[u8],
     sig_bytes: &[u8],
 ) -> Result<(), String> {
+    if verifying_keys.is_empty() {
+        return Err(IN_APP_UPDATE_DISABLED_ERR.to_string());
+    }
     if sig_bytes.len() > MAX_SIGNATURE_BYTES {
         return Err("ไฟล์ลายเซ็น SHA256SUMS.txt.sig มีขนาดใหญ่เกินกำหนด".to_string());
     }
@@ -193,10 +243,33 @@ pub fn verify_manifest_signature(
             .to_string()
     })?;
     let payload = build_manifest_signing_payload(version, sums_bytes)?;
-    verifying_key.verify_strict(&payload, &sig).map_err(|_| {
-        "ลายเซ็นดิจิทัลของ SHA256SUMS.txt ไม่ถูกต้อง — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
-            .to_string()
-    })
+    if verifying_keys
+        .iter()
+        .any(|vk| vk.verify_strict(&payload, &sig).is_ok())
+    {
+        Ok(())
+    } else {
+        Err(
+            "ลายเซ็นดิจิทัลของ SHA256SUMS.txt ไม่ถูกต้อง — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                .to_string(),
+        )
+    }
+}
+
+/// Verifies `SHA256SUMS.txt` against `SHA256SUMS.txt.sig` using strict Ed25519
+/// verification and the canonical `packing-cam-release-v1` payload.
+pub fn verify_manifest_signature(
+    verifying_key: &ed25519_dalek::VerifyingKey,
+    version: &str,
+    sums_bytes: &[u8],
+    sig_bytes: &[u8],
+) -> Result<(), String> {
+    verify_manifest_signature_any(
+        std::slice::from_ref(verifying_key),
+        version,
+        sums_bytes,
+        sig_bytes,
+    )
 }
 
 /// Pure verification helper comparing an extracted signer certificate thumbprint
@@ -260,21 +333,26 @@ fn bytes_to_lower_hex(bytes: &[u8]) -> String {
 }
 
 /// Ensures an installer kind (`nsis` or `msi`) matches the currently installed
-/// distribution type so NSIS and MSI installations are never mixed (R37).
+/// distribution type so NSIS and MSI installations are never mixed (R37), and
+/// refuses unknown installation methods instead of falling back to NSIS (T40).
 pub fn ensure_matching_installer_kind(
     uninstall_method: &str,
     installer_kind: &str,
 ) -> Result<(), String> {
     match (uninstall_method, installer_kind) {
-        ("nsis", k) if k != "nsis" => Err(
+        ("nsis", "nsis") | ("msi", "msi") => Ok(()),
+        ("nsis", _) => Err(
             "ไม่อนุญาตให้ติดตั้งตัวติดตั้งแบบ MSI ทับโปรแกรมที่ติดตั้งแบบ NSIS — เพื่อป้องกันการติดตั้งซ้ำซ้อน"
                 .to_string(),
         ),
-        ("msi", k) if k != "msi" => Err(
+        ("msi", _) => Err(
             "ไม่อนุญาตให้ติดตั้งตัวติดตั้งแบบ NSIS ทับโปรแกรมที่ติดตั้งแบบ MSI — เพื่อป้องกันการติดตั้งซ้ำซ้อน"
                 .to_string(),
         ),
-        _ => Ok(()),
+        _ => Err(
+            "ไม่สามารถระบุรูปแบบการติดตั้งปัจจุบันของโปรแกรม (NSIS หรือ MSI) ได้ — ปฏิเสธการติดตั้งอัปเดตอัตโนมัติเพื่อป้องกันการติดตั้งซ้ำซ้อน"
+                .to_string(),
+        ),
     }
 }
 
@@ -712,16 +790,12 @@ pub fn select_best_release_for_method(
                 ));
             }
         },
-        _ => match (nsis_asset, msi_asset) {
-            (Some(n), _) => (n, "nsis"),
-            (None, Some(m)) => (m, "msi"),
-            (None, None) => {
-                return Err(
-                    "ไม่พบเวอร์ชันที่มีตัวติดตั้งและ SHA256SUMS.txt ที่รองรับบน GitHub Releases"
-                        .to_string(),
-                );
-            }
-        },
+        _ => {
+            return Err(
+                "ไม่สามารถระบุรูปแบบการติดตั้งปัจจุบันของโปรแกรม (NSIS หรือ MSI) ได้ — ปฏิเสธการติดตั้งอัปเดตอัตโนมัติเพื่อป้องกันการติดตั้งซ้ำซ้อน"
+                    .to_string(),
+            );
+        }
     };
 
     let installer_api_url = if is_allowed_update_url(&installer_asset.url) {
@@ -1276,7 +1350,7 @@ where
     F: FnMut(UpdateProgressEvent),
 {
     let trust = require_update_trust_policy()?;
-    if trust.ed25519_key.is_some() && release.checksums_sig_url.is_none() {
+    if !trust.ed25519_keys.is_empty() && release.checksums_sig_url.is_none() {
         return Err(
             "ไม่พบไฟล์ลายเซ็น SHA256SUMS.txt.sig ใน Release นี้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
                 .to_string(),
@@ -1318,7 +1392,7 @@ where
     )
     .await?;
 
-    if let Some(ref verifying_key) = trust.ed25519_key {
+    if !trust.ed25519_keys.is_empty() {
         let sig_url = release.checksums_sig_url.as_deref().ok_or_else(|| {
             "ไม่พบไฟล์ลายเซ็น SHA256SUMS.txt.sig ใน Release นี้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
                 .to_string()
@@ -1346,8 +1420,8 @@ where
             "อ่าน SHA256SUMS.txt.sig ไม่สำเร็จ",
         )
         .await?;
-        verify_manifest_signature(
-            verifying_key,
+        verify_manifest_signature_any(
+            &trust.ed25519_keys,
             &release.info.latest_version,
             &sums_bytes,
             &sig_bytes,
@@ -1532,7 +1606,8 @@ pub fn spawn_update_installer(
     installer_kind: &str,
 ) -> Result<(), String> {
     use crate::uninstall::win_shell::{
-        is_dir_writable, launch_with_elevation_fallback, msiexec_executable,
+        is_dir_writable, launch_with_elevation_capturing, launch_with_elevation_fallback,
+        msiexec_executable,
     };
 
     // Defense-in-depth: refuse to launch if this binary has no pinned trust anchor.
@@ -1549,34 +1624,81 @@ pub fn spawn_update_installer(
     let display = canon.to_string_lossy();
     let clean_path = display.strip_prefix("\\\\?\\").unwrap_or(&display);
 
-    let (exe_str, params_str, prefer_runas) = if installer_kind == "msi" {
-        (
-            msiexec_executable(),
-            format!("/i \"{clean_path}\" /passive /norestart"),
-            false,
-        )
-    } else {
-        let prefer_runas = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(is_dir_writable))
-            .map(|writable| !writable)
-            .unwrap_or(false);
-        (
-            clean_path.to_string(),
-            "/P /UPDATE /R".to_string(),
-            prefer_runas,
-        )
-    };
+    match installer_kind {
+        "msi" => {
+            // T20 / R18: Clone the FILE_SHARE_READ-only lock handle, elevate msiexec
+            // synchronously at ShellExecuteExW ("runas") time so UAC happens while
+            // the lock is held, then keep the lock alive until msiexec finishes.
+            const ERROR_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
+            const MSI_STARTUP_WAIT_MS: u32 = 1500;
 
-    // installer._read_lock remains held open across launch_with_elevation_fallback so the
-    // verified binary cannot be swapped on disk before Windows launches it (R18).
-    launch_with_elevation_fallback(
-        prefer_runas,
-        &exe_str,
-        Some(&params_str),
-        "เปิดตัวติดตั้งอัปเดต",
-        "ยกเลิกการอัปเดต (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
-    )
+            let lock_clone = installer
+                ._read_lock
+                .try_clone()
+                .map_err(|e| format!("ไม่สามารถคงล็อกไฟล์ตัวติดตั้ง MSI: {e}"))?;
+            let msiexec = msiexec_executable();
+            let params_str = format!("/i \"{clean_path}\" /passive /norestart");
+
+            let proc_opt = launch_with_elevation_capturing(
+                true,
+                &msiexec,
+                Some(&params_str),
+                "เปิดตัวติดตั้งอัปเดต",
+                "ยกเลิกการอัปเดต (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
+            )?;
+
+            if let Some(proc_handle) = proc_opt {
+                match proc_handle.wait_with_timeout(MSI_STARTUP_WAIT_MS)? {
+                    Some(code) => {
+                        drop(proc_handle);
+                        drop(lock_clone);
+                        if code != 0 && code != ERROR_SUCCESS_REBOOT_REQUIRED {
+                            return Err(format!(
+                                "ตัวติดตั้ง Windows Installer (MSI) ปิดตัวลงผิดพลาด (รหัส {code})"
+                            ));
+                        }
+                    }
+                    None => {
+                        if let Err(err) = std::thread::Builder::new()
+                            .name("msi-lock-guard".to_string())
+                            .spawn(move || {
+                                proc_handle.wait_forever();
+                                drop(lock_clone);
+                            })
+                        {
+                            tracing::warn!(
+                                "failed to spawn msi-lock-guard thread ({err}); holding lock briefly"
+                            );
+                        }
+                    }
+                }
+            } else {
+                drop(lock_clone);
+            }
+            Ok(())
+        }
+        "nsis" => {
+            let prefer_runas = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(is_dir_writable))
+                .map(|writable| !writable)
+                .unwrap_or(false);
+
+            // installer._read_lock remains held open across launch_with_elevation_fallback so the
+            // verified binary cannot be swapped on disk before Windows launches it (R18).
+            launch_with_elevation_fallback(
+                prefer_runas,
+                clean_path,
+                Some("/P /UPDATE /R"),
+                "เปิดตัวติดตั้งอัปเดต",
+                "ยกเลิกการอัปเดต (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
+            )
+        }
+        _ => Err(
+            "ไม่รู้จักชนิดของตัวติดตั้งที่ดาวน์โหลดมา — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
+                .to_string(),
+        ),
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1841,9 +1963,22 @@ mod tests {
             ))
         );
 
+        let sha1_dashed = "AB-CD-EF-01-23-45-67-89-AB-CD-EF-01-23-45-67-89-AB-CD-EF-01";
+        assert_eq!(
+            parse_pinned_thumbprint(sha1_dashed),
+            Some(PinnedThumbprint::Sha1(
+                "abcdef0123456789abcdef0123456789abcdef01".to_string()
+            ))
+        );
+
         let sha256_raw = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789ABCDEF";
         assert_eq!(
             parse_pinned_thumbprint(sha256_raw),
+            Some(PinnedThumbprint::Sha256(sha256_raw.to_ascii_lowercase()))
+        );
+        let sha256_dashed = "01234567-89abcdef-01234567-89ABCDEF-01234567-89abcdef-01234567-89ABCDEF";
+        assert_eq!(
+            parse_pinned_thumbprint(sha256_dashed),
             Some(PinnedThumbprint::Sha256(sha256_raw.to_ascii_lowercase()))
         );
 
@@ -1914,7 +2049,14 @@ mod tests {
         assert!(ensure_matching_installer_kind("msi", "msi").is_ok());
         assert!(ensure_matching_installer_kind("nsis", "msi").is_err());
         assert!(ensure_matching_installer_kind("msi", "nsis").is_err());
-        assert!(ensure_matching_installer_kind("windows-settings", "nsis").is_ok());
+        assert!(ensure_matching_installer_kind("windows-settings", "nsis").is_err());
+        assert!(ensure_matching_installer_kind("unsupported", "nsis").is_err());
+        assert!(ensure_matching_installer_kind("", "msi").is_err());
+        assert!(ensure_matching_installer_kind("nsis", "unknown").is_err());
+
+        assert!(select_best_release_for_method(&msi_only, "1.0.14", "windows-settings").is_err());
+        assert!(select_best_release_for_method(&nsis_only, "1.0.14", "unsupported").is_err());
+        assert!(select_best_release_for_method(&nsis_only, "1.0.14", "").is_err());
     }
 
     #[test]
@@ -2083,5 +2225,74 @@ mod tests {
             err,
             "ไม่พบไฟล์ลายเซ็น SHA256SUMS.txt.sig ใน Release นี้ — ยกเลิกการติดตั้งเพื่อความปลอดภัย"
         );
+    }
+
+    #[test]
+    fn parse_and_collect_multi_ed25519_keys_supports_comma_semicolon_backup_and_dedup() {
+        let key1_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let key2_hex = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        let vk1 = parse_ed25519_public_key(key1_hex).unwrap();
+        let vk2 = parse_ed25519_public_key(key2_hex).unwrap();
+
+        let multi = format!(" {key1_hex} , ; {key2_hex} ; {key1_hex} ");
+        assert_eq!(parse_ed25519_public_keys(&multi), vec![vk1, vk2]);
+
+        let with_invalid = format!("{key1_hex}, not-a-key; {}, {key2_hex}", "0".repeat(64));
+        assert_eq!(parse_ed25519_public_keys(&with_invalid), vec![vk1, vk2]);
+
+        assert_eq!(
+            collect_pinned_update_public_keys(Some(key1_hex), Some(key2_hex)),
+            vec![vk1, vk2]
+        );
+        assert_eq!(
+            collect_pinned_update_public_keys(Some(key1_hex), Some(key1_hex)),
+            vec![vk1]
+        );
+        assert_eq!(
+            collect_pinned_update_public_keys(None, Some(key2_hex)),
+            vec![vk2]
+        );
+        assert!(collect_pinned_update_public_keys(None, None).is_empty());
+    }
+
+    #[test]
+    fn verify_manifest_signature_any_accepts_primary_or_backup_and_rejects_untrusted() {
+        let primary_hex = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let backup_hex = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        let untrusted_hex = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+
+        let primary_vk = parse_ed25519_public_key(primary_hex).unwrap();
+        let backup_vk = parse_ed25519_public_key(backup_hex).unwrap();
+        let untrusted_vk = parse_ed25519_public_key(untrusted_hex).unwrap();
+
+        let version = "1.0.16";
+        let sums = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  Packing.Cam_1.0.16_x64-setup.exe\n";
+        let sig_by_primary = b"9088f806e88656433f97df725ededcc42c65082f42e7d825e936482023901ce220adf44295793b036dad89f1212ae9535a835c3f1bab1ae10816760fe6a0200b\n";
+
+        // Matches primary when primary is first or second in list.
+        assert!(verify_manifest_signature_any(
+            &[primary_vk, backup_vk],
+            version,
+            sums,
+            sig_by_primary
+        )
+        .is_ok());
+        assert!(verify_manifest_signature_any(
+            &[backup_vk, primary_vk],
+            version,
+            sums,
+            sig_by_primary
+        )
+        .is_ok());
+
+        // Untrusted key set or empty key set rejects.
+        assert!(verify_manifest_signature_any(
+            &[backup_vk, untrusted_vk],
+            version,
+            sums,
+            sig_by_primary
+        )
+        .is_err());
+        assert!(verify_manifest_signature_any(&[], version, sums, sig_by_primary).is_err());
     }
 }

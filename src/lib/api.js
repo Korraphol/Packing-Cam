@@ -128,7 +128,7 @@ export function installUpdate() {
   return tauriInvoke('install_update')
 }
 
-// Problem reports (GitHub Issues) — see src-tauri/src/issue_report.rs
+// Problem reports (GitHub Issues) — see src-tauri/src/issue_report/
 export function getPendingIncidents() {
   return tauriInvoke('get_pending_incidents')
 }
@@ -146,11 +146,26 @@ export function sendUiHeartbeat(visible) {
 }
 
 export function previewIssueReport(request) {
-  return tauriInvoke('preview_issue_report', { request })
+  return tauriInvoke('preview_issue_report', {
+    request: {
+      ...request,
+      reportId: request?.reportId || undefined,
+      activeOrder: request?.activeOrder || undefined,
+      queuedOrder: request?.queuedOrder || undefined,
+    },
+  })
 }
 
 export function submitIssueReport(request, mode = 'auto') {
-  return tauriInvoke('submit_issue_report', { request, mode })
+  return tauriInvoke('submit_issue_report', {
+    request: {
+      ...request,
+      reportId: request?.reportId || undefined,
+      activeOrder: request?.activeOrder || undefined,
+      queuedOrder: request?.queuedOrder || undefined,
+    },
+    mode,
+  })
 }
 
 export function setIssueReportSettings({

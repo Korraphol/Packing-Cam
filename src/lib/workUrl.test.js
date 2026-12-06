@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isAllowedWorkHost, isEflowUrl, normalizeUrl } from './workUrl.js'
+import * as workUrl from './workUrl.js'
+import { isAllowedWorkHost, normalizeUrl } from './workUrl.js'
 
 test('normalizeUrl allows safe HTTPS URLs and rejects HTTP, userinfo, IPs, and unsafe schemes', () => {
   assert.equal(normalizeUrl('cloudapp.eflowsys.com/app'), 'https://cloudapp.eflowsys.com/app')
@@ -21,10 +22,10 @@ test('normalizeUrl allows safe HTTPS URLs and rejects HTTP, userinfo, IPs, and u
   assert.equal(normalizeUrl('https://printer.local/'), '')
 })
 
-test('isAllowedWorkHost and isEflowUrl enforce allowed domain list', () => {
-  assert.equal(isEflowUrl('https://cloudapp.eflowsys.com/cm_login/index'), true)
-  assert.equal(isEflowUrl('https://example.com/wms'), false)
-  assert.equal(isEflowUrl('http://cloudapp.eflowsys.com'), false)
+test('isAllowedWorkHost enforces allowed domain list', () => {
+  assert.equal(isAllowedWorkHost('https://cloudapp.eflowsys.com/cm_login/index'), true)
+  assert.equal(isAllowedWorkHost('https://example.com/wms'), false)
+  assert.equal(isAllowedWorkHost('http://cloudapp.eflowsys.com'), false)
   assert.equal(
     isAllowedWorkHost('https://sub.cloudapp.eflowsys.com/app', ['cloudapp.eflowsys.com']),
     true,
@@ -33,4 +34,9 @@ test('isAllowedWorkHost and isEflowUrl enforce allowed domain list', () => {
     isAllowedWorkHost('https://evil-cloudapp.eflowsys.com.attacker.tld/', ['cloudapp.eflowsys.com']),
     false,
   )
+})
+
+test('dead saveWorkUrl and isEflowUrl helpers are removed (T48)', () => {
+  assert.equal('saveWorkUrl' in workUrl, false)
+  assert.equal('isEflowUrl' in workUrl, false)
 })

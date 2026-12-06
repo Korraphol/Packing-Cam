@@ -156,23 +156,63 @@ jobs:
       - name: Build Windows binary (unbundled, no signing secrets)
         shell: bash
         env:
+          GITHUB_REF: ${{ github.ref }}
           PACKING_CAM_SIGNER_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
           PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
+          PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY }}
           PACKING_CAM_ISSUE_ENDPOINT: ${{ vars.PACKING_CAM_ISSUE_ENDPOINT }}
           PACKING_CAM_ISSUE_INTAKE_KEY: ${{ secrets.PACKING_CAM_ISSUE_INTAKE_KEY }}
         run: |
-          if [ -z "${PACKING_CAM_SIGNER_THUMBPRINT:-}" ]; then
+          normalize_pubkey_list() {
+            local var_name="$1"
+            local raw_val="$2"
+            local out=()
+            local IFS=',;'
+            read -ra parts <<< "$raw_val"
+            for part in "${parts[@]}"; do
+              local cleaned
+              cleaned=$(printf '%s' "$part" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
+              if [ -z "$cleaned" ]; then
+                continue
+              fi
+              if [[ ! "$cleaned" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "::error::${var_name} entries must each be a 64-character hex Ed25519 public key." >&2
+                return 1
+              fi
+              out+=("$cleaned")
+            done
+            if [ "${#out[@]}" -eq 0 ]; then
+              echo "::error::${var_name} did not contain any valid 64-character hex Ed25519 public key." >&2
+              return 1
+            fi
+            (IFS=,; printf '%s' "${out[*]}")
+          }
+
+          if [ -n "${PACKING_CAM_SIGNER_THUMBPRINT:-}" ]; then
+            normalized_thumb=$(printf '%s' "$PACKING_CAM_SIGNER_THUMBPRINT" | tr -d '[:space:]:-' | tr '[:upper:]' '[:lower:]')
+            if [[ ! "$normalized_thumb" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+              echo "::error::PACKING_CAM_SIGNER_THUMBPRINT must be a 40-char SHA-1 or 64-char SHA-256 hex thumbprint." >&2
+              exit 1
+            fi
+            export PACKING_CAM_SIGNER_THUMBPRINT="$normalized_thumb"
+          else
             unset PACKING_CAM_SIGNER_THUMBPRINT
           fi
           if [ -n "${PACKING_CAM_UPDATE_PUBLIC_KEY:-}" ]; then
-            normalized_pub=$(printf '%s' "$PACKING_CAM_UPDATE_PUBLIC_KEY" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')
-            if [[ ! "$normalized_pub" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "::error::PACKING_CAM_UPDATE_PUBLIC_KEY must be a 64-character hex Ed25519 public key." >&2
-              exit 1
-            fi
+            normalized_pub=$(normalize_pubkey_list "PACKING_CAM_UPDATE_PUBLIC_KEY" "$PACKING_CAM_UPDATE_PUBLIC_KEY")
             export PACKING_CAM_UPDATE_PUBLIC_KEY="$normalized_pub"
           else
             unset PACKING_CAM_UPDATE_PUBLIC_KEY
+          fi
+          if [ -n "${PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY:-}" ]; then
+            normalized_backup=$(normalize_pubkey_list "PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY" "$PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY")
+            export PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY="$normalized_backup"
+          else
+            unset PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] && [ -z "${PACKING_CAM_UPDATE_PUBLIC_KEY:-}" ] && [ -z "${PACKING_CAM_SIGNER_THUMBPRINT:-}" ]; then
+            echo "::error::Tag builds require at least one trust anchor (PACKING_CAM_UPDATE_PUBLIC_KEY or PACKING_CAM_SIGNER_THUMBPRINT)." >&2
+            exit 1
           fi
           if [ -n "${PACKING_CAM_ISSUE_ENDPOINT:-}" ]; then
             trimmed_endpoint=$(printf '%s' "$PACKING_CAM_ISSUE_ENDPOINT" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
@@ -245,6 +285,7 @@ jobs:
         id: sign_binaries
         shell: pwsh
         env:
+          GITHUB_REF: ${{ github.ref }}
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           EXPECTED_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
@@ -254,6 +295,14 @@ jobs:
           if (-not (Test-Path -LiteralPath $appExe)) {
             throw "Missing compiled binary at $appExe"
           }
+
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($pkgVersion)) {
+            throw 'Could not read version from package.json'
+          }
+          $expectedTagRef = "refs/tags/v$pkgVersion"
+          $isTagBuild = $env:GITHUB_REF -like 'refs/tags/v*'
+          $isMatchingTag = ($env:GITHUB_REF -eq $expectedTagRef)
 
           $expectedThumb = ''
           if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_THUMBPRINT)) {
@@ -266,6 +315,22 @@ jobs:
           $requireAuthenticode = -not [string]::IsNullOrWhiteSpace($expectedThumb)
           $hasPfxB64 = -not [string]::IsNullOrWhiteSpace($env:PFX_BASE64)
           $hasPfxPass = -not [string]::IsNullOrWhiteSpace($env:PFX_PASS)
+          if (-not $isMatchingTag) {
+            if ($env:GITHUB_REF -like 'refs/tags/*') {
+              throw "Refusing to sign binaries on mismatched tag '$($env:GITHUB_REF)' (expected '$expectedTagRef')."
+            }
+            if ($hasPfxB64 -or $hasPfxPass) {
+              throw "Refusing Authenticode binary signing on non-tag ref '$($env:GITHUB_REF)' (expected '$expectedTagRef')."
+            }
+            Write-Host "Non-tag build ($($env:GITHUB_REF)); skipping Authenticode binary signing."
+            'signed=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+
+          if ($isTagBuild -and [string]::IsNullOrWhiteSpace($env:UPDATE_PUBLIC_KEY) -and (-not $requireAuthenticode)) {
+            throw "Tag builds require at least one trust anchor (PACKING_CAM_UPDATE_PUBLIC_KEY or PACKING_CAM_SIGNER_THUMBPRINT)."
+          }
+
           if ($hasPfxB64 -xor $hasPfxPass) {
             throw "Only one of WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PFX_PASSWORD is set; configure both in GitHub Environment 'windows-signing'."
           }
@@ -350,14 +415,43 @@ jobs:
         id: sign_release
         shell: pwsh
         env:
+          GITHUB_REF: ${{ github.ref }}
           PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PASS: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
           EXPECTED_THUMBPRINT: ${{ vars.PACKING_CAM_SIGNER_THUMBPRINT }}
           SIGNED_BINARIES: ${{ steps.sign_binaries.outputs.signed }}
           PACKING_CAM_UPDATE_SIGNING_KEY: ${{ secrets.PACKING_CAM_UPDATE_SIGNING_KEY }}
           PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
+          PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY }}
           REQUIRE_SIGNED_RELEASE: ${{ vars.REQUIRE_SIGNED_RELEASE }}
         run: |
+          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          if ([string]::IsNullOrWhiteSpace($pkgVersion)) {
+            throw 'Could not read version from package.json'
+          }
+          "app_version=$pkgVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $expectedTagRef = "refs/tags/v$pkgVersion"
+          $isTagBuild = $env:GITHUB_REF -like 'refs/tags/v*'
+          $isMatchingTag = ($env:GITHUB_REF -eq $expectedTagRef)
+          $hasUpdatePub = -not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_PUBLIC_KEY)
+          $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_SIGNING_KEY)
+          $hasThumbprint = -not [string]::IsNullOrWhiteSpace($env:EXPECTED_THUMBPRINT)
+          $hasPfx = (-not [string]::IsNullOrWhiteSpace($env:PFX_BASE64)) -or (-not [string]::IsNullOrWhiteSpace($env:PFX_PASS))
+
+          if (-not $isMatchingTag) {
+            if ($env:GITHUB_REF -like 'refs/tags/*') {
+              throw "Refusing to sign release on mismatched tag '$($env:GITHUB_REF)' (expected '$expectedTagRef')."
+            }
+            if (($env:SIGNED_BINARIES -eq 'true') -or $hasPfx -or $hasUpdateKey) {
+              throw "Refusing to sign release on non-tag ref '$($env:GITHUB_REF)' (expected '$expectedTagRef')."
+            }
+          }
+
+          if ($isTagBuild -and (-not $hasUpdatePub) -and (-not $hasThumbprint)) {
+            throw "Tag builds require at least one trust anchor (PACKING_CAM_UPDATE_PUBLIC_KEY or PACKING_CAM_SIGNER_THUMBPRINT)."
+          }
+
           $bundles = @()
           $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue
           $bundles += Get-ChildItem -Path 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue
@@ -366,6 +460,9 @@ jobs:
           }
 
           if ($env:SIGNED_BINARIES -eq 'true') {
+            if (-not $isMatchingTag) {
+              throw "Refusing Authenticode installer signing on ref '$($env:GITHUB_REF)' (expected '$expectedTagRef')."
+            }
             $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
               Sort-Object FullName -Descending |
               Select-Object -First 1 -ExpandProperty FullName
@@ -374,7 +471,7 @@ jobs:
             }
 
             $expectedThumb = ''
-            if (-not [string]::IsNullOrWhiteSpace($env:EXPECTED_THUMBPRINT)) {
+            if ($hasThumbprint) {
               $expectedThumb = ($env:EXPECTED_THUMBPRINT -replace '[\s:-]', '').ToLowerInvariant()
             }
 
@@ -440,20 +537,12 @@ jobs:
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [IO.File]::WriteAllText($sumsPath, $sumsText, $utf8NoBom)
 
-          $pkgVersion = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
-          if ([string]::IsNullOrWhiteSpace($pkgVersion)) {
-            throw 'Could not read version from package.json'
-          }
-          "app_version=$pkgVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-          $hasUpdatePub = -not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_PUBLIC_KEY)
-          $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:PACKING_CAM_UPDATE_SIGNING_KEY)
-          if ($hasUpdatePub -and -not $hasUpdateKey) {
+          if ($hasUpdatePub -and -not $hasUpdateKey -and $isMatchingTag) {
             throw "PACKING_CAM_UPDATE_PUBLIC_KEY is set, but PACKING_CAM_UPDATE_SIGNING_KEY secret is missing in Environment 'windows-signing'."
           }
 
           $manifestSigned = $false
-          if ($hasUpdateKey) {
+          if ($isMatchingTag -and $hasUpdateKey) {
             $sigPath = Join-Path $outDir 'SHA256SUMS.txt.sig'
             node scripts/release-signing-key.mjs sign --file $sumsPath --out $sigPath --version $pkgVersion
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -462,7 +551,10 @@ jobs:
           $manifestSignedStr = if ($manifestSigned) { 'true' } else { 'false' }
           "manifest_signed=$manifestSignedStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          if (($env:REQUIRE_SIGNED_RELEASE -eq 'true') -and ($env:SIGNED_BINARIES -ne 'true') -and (-not $manifestSigned)) {
+          if ($isTagBuild -and ($env:SIGNED_BINARIES -ne 'true') -and (-not $manifestSigned)) {
+            throw "Tag build failed: neither Authenticode signing nor Ed25519 manifest signing (.sig) succeeded."
+          }
+          if (($env:REQUIRE_SIGNED_RELEASE -eq 'true') -and $isMatchingTag -and ($env:SIGNED_BINARIES -ne 'true') -and (-not $manifestSigned)) {
             throw "REQUIRE_SIGNED_RELEASE=true is configured, but neither Authenticode PFX signing nor Ed25519 manifest signing (PACKING_CAM_UPDATE_SIGNING_KEY) was performed."
           }
 
@@ -526,10 +618,11 @@ jobs:
           }
 
       - name: Verify SHA256SUMS.txt.sig (Ed25519)
-        if: needs.sign-and-bundle.outputs.manifest_signed == 'true'
+        if: needs.sign-and-bundle.outputs.manifest_signed == 'true' || (startsWith(github.ref, 'refs/tags/v') && vars.PACKING_CAM_UPDATE_PUBLIC_KEY != '')
         shell: pwsh
         env:
           PACKING_CAM_UPDATE_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_PUBLIC_KEY }}
+          PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY: ${{ vars.PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY }}
           APP_VERSION: ${{ needs.sign-and-bundle.outputs.app_version }}
         run: |
           $sumsPath = 'artifacts/SHA256SUMS.txt'
@@ -549,9 +642,98 @@ jobs:
             Write-Host 'PACKING_CAM_UPDATE_PUBLIC_KEY is unset; verified SHA256SUMS.txt.sig 128-hex format.'
           }
 
-      - name: Smoke test NSIS installer (silent install, launch check, silent uninstall)
+      - name: Smoke test NSIS installer (silent install, startup log, silent upgrade, silent uninstall)
         shell: pwsh
         run: |
+          function Get-PackingCamLogPath {
+            $primary = Join-Path $env:LOCALAPPDATA 'PackingCam\PackingCam\data\logs\packing-cam.log'
+            if (Test-Path -LiteralPath $primary) { return $primary }
+            $alt = Join-Path $env:LOCALAPPDATA 'PackingCam\logs\packing-cam.log'
+            if (Test-Path -LiteralPath $alt) { return $alt }
+            $baseDir = Join-Path $env:LOCALAPPDATA 'PackingCam'
+            if (Test-Path -LiteralPath $baseDir) {
+              $found = Get-ChildItem -Path $baseDir -Filter 'packing-cam.log' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { return $found.FullName }
+            }
+            return $primary
+          }
+
+          function Get-PackingCamLogLength {
+            $p = Get-PackingCamLogPath
+            if (Test-Path -LiteralPath $p) {
+              return (Get-Content -Raw -LiteralPath $p).Length
+            }
+            return 0
+          }
+
+          function Assert-PackingCamStartupLog {
+            param(
+              [Parameter(Mandatory = $true)][int]$PrevLength,
+              [Parameter(Mandatory = $true)][string]$Context
+            )
+            $logPath = Get-PackingCamLogPath
+            if (-not (Test-Path -LiteralPath $logPath)) {
+              throw "[$Context] Expected startup log file was not created under %LOCALAPPDATA%\PackingCam: $logPath"
+            }
+            $fullText = Get-Content -Raw -LiteralPath $logPath
+            $newText = if ($fullText.Length -gt $PrevLength) { $fullText.Substring($PrevLength) } else { $fullText }
+            if ($newText -notmatch 'Packing Cam desktop backend ready') {
+              Write-Host "[$Context] Log tail:`n$newText"
+              throw "[$Context] Startup log did not contain 'Packing Cam desktop backend ready'."
+            }
+            if ($newText -match '(?i)(panic at |panicked at|startup failed:|fatal error|\bFATAL\b)') {
+              Write-Host "[$Context] Log tail:`n$newText"
+              throw "[$Context] Startup log contained panic/fatal entry."
+            }
+            Write-Host "[$Context] Startup log verified cleanly ($logPath)."
+          }
+
+          function Wait-PackingCamReadyAndStop {
+            param(
+              [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
+              [Parameter(Mandatory = $true)][int]$PrevLogLength,
+              [Parameter(Mandatory = $true)][string]$Context
+            )
+            try {
+              $deadline = (Get-Date).AddSeconds(15)
+              $sawReady = $false
+              $minStayUntil = (Get-Date).AddSeconds(5)
+              while ((Get-Date) -lt $deadline) {
+                $Process.Refresh()
+                if ($Process.HasExited) {
+                  throw "[$Context] packing-cam.exe exited unexpectedly with exit code $($Process.ExitCode)"
+                }
+                $logPath = Get-PackingCamLogPath
+                if (Test-Path -LiteralPath $logPath) {
+                  $txt = Get-Content -Raw -LiteralPath $logPath
+                  $slice = if ($txt.Length -gt $PrevLogLength) { $txt.Substring($PrevLogLength) } else { $txt }
+                  if ($slice -match 'Packing Cam desktop backend ready') {
+                    $sawReady = $true
+                    if ((Get-Date) -ge $minStayUntil) { break }
+                  }
+                }
+                Start-Sleep -Milliseconds 500
+              }
+              if (-not $sawReady) {
+                $Process.Refresh()
+                if ($Process.HasExited) {
+                  throw "[$Context] packing-cam.exe exited before backend ready (code $($Process.ExitCode))"
+                }
+              }
+              Write-Host "[$Context] packing-cam.exe stayed alive (PID $($Process.Id)); stopping cleanly..."
+            } finally {
+              if ($Process -and -not $Process.HasExited) {
+                $null = $Process.CloseMainWindow()
+                if (-not $Process.WaitForExit(5000)) {
+                  Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+                }
+              }
+              Get-Process -Name 'packing-cam' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 2
+            }
+            Assert-PackingCamStartupLog -PrevLength $PrevLogLength -Context $Context
+          }
+
           $nsisExe = Get-ChildItem -Path 'artifacts' -Filter '*.exe' | Select-Object -First 1
           if (-not $nsisExe) {
             throw 'NSIS .exe installer not found in artifacts.'
@@ -593,25 +775,29 @@ jobs:
             throw "Bundled FFmpeg LICENSE.txt missing after NSIS install: $ffmpegLicense"
           }
 
-          Write-Host 'Launching packing-cam.exe briefly to verify startup...'
+          Write-Host 'Launching NSIS-installed packing-cam.exe to verify startup and logs...'
+          $preLen = Get-PackingCamLogLength
           $appProc = Start-Process -FilePath $installedExe -PassThru
-          try {
-            Start-Sleep -Seconds 5
-            $appProc.Refresh()
-            if ($appProc.HasExited) {
-              throw "packing-cam.exe exited unexpectedly during smoke launch with exit code $($appProc.ExitCode)"
-            }
-            Write-Host "packing-cam.exe stayed alive (PID $($appProc.Id)); stopping cleanly..."
-          } finally {
-            if ($appProc -and -not $appProc.HasExited) {
-              $null = $appProc.CloseMainWindow()
-              if (-not $appProc.WaitForExit(5000)) {
-                Stop-Process -Id $appProc.Id -Force -ErrorAction SilentlyContinue
-              }
-            }
-            Get-Process -Name 'packing-cam' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+          Wait-PackingCamReadyAndStop -Process $appProc -PrevLogLength $preLen -Context 'NSIS fresh install'
+
+          Write-Host "Running silent NSIS upgrade test (/P /UPDATE /R): $($nsisExe.Name)"
+          $preUpgradeLen = Get-PackingCamLogLength
+          $upgradeProc = Start-Process -FilePath $nsisExe.FullName -ArgumentList '/P /UPDATE /R' -Wait -PassThru
+          if ($upgradeProc.ExitCode -ne 0) {
+            throw "NSIS silent upgrade (/P /UPDATE /R) failed with exit code $($upgradeProc.ExitCode)"
           }
+
+          $relaunchedProc = $null
+          $relaunchDeadline = (Get-Date).AddSeconds(15)
+          while ((Get-Date) -lt $relaunchDeadline) {
+            $relaunchedProc = Get-Process -Name 'packing-cam' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($relaunchedProc) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (-not $relaunchedProc) {
+            throw 'NSIS /P /UPDATE /R did not relaunch packing-cam.exe within 15 seconds.'
+          }
+          Wait-PackingCamReadyAndStop -Process $relaunchedProc -PrevLogLength $preUpgradeLen -Context 'NSIS upgrade (/P /UPDATE /R)'
 
           $uninstallExe = Join-Path $installDir 'uninstall.exe'
           if (-not (Test-Path -LiteralPath $uninstallExe)) {
@@ -632,11 +818,24 @@ jobs:
           if (Test-Path -LiteralPath $installedExe) {
             throw "packing-cam.exe still exists after NSIS silent uninstall: $installedExe"
           }
-          Write-Host 'NSIS smoke test passed (install, launch, uninstall verified).'
+          Write-Host 'NSIS smoke test passed (install, startup log, upgrade /P /UPDATE /R, uninstall verified).'
 
-      - name: Smoke test MSI installer (silent install, verify binary, silent uninstall)
+      - name: Smoke test MSI installer (silent install, launch & log check, silent uninstall)
         shell: pwsh
         run: |
+          function Get-PackingCamLogPath {
+            $primary = Join-Path $env:LOCALAPPDATA 'PackingCam\PackingCam\data\logs\packing-cam.log'
+            if (Test-Path -LiteralPath $primary) { return $primary }
+            $alt = Join-Path $env:LOCALAPPDATA 'PackingCam\logs\packing-cam.log'
+            if (Test-Path -LiteralPath $alt) { return $alt }
+            $baseDir = Join-Path $env:LOCALAPPDATA 'PackingCam'
+            if (Test-Path -LiteralPath $baseDir) {
+              $found = Get-ChildItem -Path $baseDir -Filter 'packing-cam.log' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { return $found.FullName }
+            }
+            return $primary
+          }
+
           $msiFile = Get-ChildItem -Path 'artifacts' -Filter '*.msi' | Select-Object -First 1
           if (-not $msiFile) {
             throw 'WiX .msi installer not found in artifacts.'
@@ -680,6 +879,65 @@ jobs:
           }
           Write-Host "MSI installed binary found at: $msiInstalledExe"
 
+          $logPathBefore = Get-PackingCamLogPath
+          $prevLen = if (Test-Path -LiteralPath $logPathBefore) { (Get-Content -Raw -LiteralPath $logPathBefore).Length } else { 0 }
+
+          Write-Host 'Launching MSI-installed packing-cam.exe to verify startup and logs...'
+          $msiAppProc = Start-Process -FilePath $msiInstalledExe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(15)
+            $minStayUntil = (Get-Date).AddSeconds(5)
+            $sawReady = $false
+            while ((Get-Date) -lt $deadline) {
+              $msiAppProc.Refresh()
+              if ($msiAppProc.HasExited) {
+                throw "MSI-installed packing-cam.exe exited unexpectedly with exit code $($msiAppProc.ExitCode)"
+              }
+              $curLog = Get-PackingCamLogPath
+              if (Test-Path -LiteralPath $curLog) {
+                $txt = Get-Content -Raw -LiteralPath $curLog
+                $slice = if ($txt.Length -gt $prevLen) { $txt.Substring($prevLen) } else { $txt }
+                if ($slice -match 'Packing Cam desktop backend ready') {
+                  $sawReady = $true
+                  if ((Get-Date) -ge $minStayUntil) { break }
+                }
+              }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $sawReady) {
+              $msiAppProc.Refresh()
+              if ($msiAppProc.HasExited) {
+                throw "MSI-installed packing-cam.exe exited before backend ready (code $($msiAppProc.ExitCode))"
+              }
+            }
+            Write-Host "MSI-installed packing-cam.exe stayed alive (PID $($msiAppProc.Id)); stopping cleanly..."
+          } finally {
+            if ($msiAppProc -and -not $msiAppProc.HasExited) {
+              $null = $msiAppProc.CloseMainWindow()
+              if (-not $msiAppProc.WaitForExit(5000)) {
+                Stop-Process -Id $msiAppProc.Id -Force -ErrorAction SilentlyContinue
+              }
+            }
+            Get-Process -Name 'packing-cam' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+          }
+
+          $logPathAfter = Get-PackingCamLogPath
+          if (-not (Test-Path -LiteralPath $logPathAfter)) {
+            throw "[MSI launch] Expected startup log file missing: $logPathAfter"
+          }
+          $fullLog = Get-Content -Raw -LiteralPath $logPathAfter
+          $newLog = if ($fullLog.Length -gt $prevLen) { $fullLog.Substring($prevLen) } else { $fullLog }
+          if ($newLog -notmatch 'Packing Cam desktop backend ready') {
+            Write-Host "[MSI launch] Log tail:`n$newLog"
+            throw "[MSI launch] Startup log did not contain 'Packing Cam desktop backend ready'."
+          }
+          if ($newLog -match '(?i)(panic at |panicked at|startup failed:|fatal error|\bFATAL\b)') {
+            Write-Host "[MSI launch] Log tail:`n$newLog"
+            throw "[MSI launch] Startup log contained panic/fatal entry."
+          }
+          Write-Host "[MSI launch] Startup log verified cleanly ($logPathAfter)."
+
           $msiUninstallLog = Join-Path $env:RUNNER_TEMP 'msi-uninstall.log'
           Write-Host "Uninstalling MSI package silently: $($msiFile.Name)"
           $msiUninstall = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/x `"$($msiFile.FullName)`" /qn /norestart /l*v `"$msiUninstallLog`"" -PassThru
@@ -702,7 +960,7 @@ jobs:
           if (Test-Path -LiteralPath $msiInstalledExe) {
             throw "packing-cam.exe still exists after MSI silent uninstall: $msiInstalledExe"
           }
-          Write-Host 'MSI smoke test passed (install, binary check, uninstall verified).'
+          Write-Host 'MSI smoke test passed (install, launch, startup log, uninstall verified).'
 
   release:
     needs:

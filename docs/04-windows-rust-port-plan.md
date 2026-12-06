@@ -2,7 +2,12 @@
 
 > เป้าหมาย: แปลง **Packing Cam** จากเว็บแอป + Node.js 3 processes (`vite` / `server.js` / `eflow-proxy.js`) ให้เป็นโปรแกรมเดสก์ท็อปติดตั้งบน **Windows 10/11 64-bit (`x86_64-pc-windows-msvc`)** ที่รันเป็นไฟล์เดียว เปิดใช้งานได้ทันที ไม่ต้องลง Node.js หรือรัน Terminal
 >
-> **Decision (อัปเดตล่าสุด):** เลือกแนวทาง **แบบ B — Native Rust + Windows Media Foundation (`IMFSinkWriter`)** โดย **ไม่ต้องแนบ FFmpeg** (Zero FFmpeg, 0 วินาทีหลังจบคลิป, ปลอดปัญหาลิขสิทธิ์ GPL `libx264`) และวางโครง `src-tauri/` + dual-mode frontend + GitHub Actions `windows-latest` แล้ว
+> **หมายเหตุสถานะปัจจุบัน (อัปเดต):** เอกสารนี้บันทึกแผนเริ่มต้นตอนพอร์ตสู่ Rust/Tauri v2 · โครงสร้างที่ใช้งานจริงในปัจจุบันใช้:
+> - จัดเก็บวิดีโอใน `<video_dir>/YYYY-MM_<MonthName>/YYYY-MM-DD/*.mp4` (และรองรับการอ่าน/นำเข้าคลิปเก่าแบบ `YYYY/MM/DD`)
+> - กล้อง USB ผ่าน Windows Media Foundation (`IMFSinkWriter`) และกล้อง CCTV (`rtsp://`/`http://`) ผ่าน FFmpeg LGPL runtime ใน `ffmpeg\`
+> - ตัวอัปเดตแบบกำหนดเองใน `src-tauri/src/updater.rs` (GitHub Releases + Ed25519 `SHA256SUMS.txt.sig` + SHA-256 + optional Authenticode `WinVerifyTrust`) แทน `tauri-plugin-updater`
+> - โมดูลรายงานปัญหาและเฝ้าระวัง hang/crash ใน `src-tauri/src/issue_report/` (ข้อความ/log ไม่มีไฟล์รูปแนบ)
+> - ปิดการเปิดใช้งานระบบ license แล้ว (ใช้ภายในองค์กร, MIT License)
 
 ---
 
@@ -42,7 +47,7 @@
   - **ไม่ต้องแนบ `ffmpeg.exe`:** ตัดปัญหาขนาดตัวติดตั้งและหลีกเลี่ยงลิขสิทธิ์ GPL ของ `libx264` 100%
   - **จบคลิปทันที (0 วินาที):** เขียนลง `.tmp.mp4` แล้ว `Finalize()` + atomic rename เป็นไฟล์จริงทันที ไม่ต้องรอ transcode หลังสแกนจบ
   - **Live Preview:** ส่งเฟรม JPEG ไปยัง local MJPEG stream (`/media/<token>/preview.mjpeg`) ให้ UI แสดงภาพกล้องแบบไม่หน่วง
-  - **จัดเก็บแยกตามวัน + ตรวจดิสก์:** บันทึกลง `<video_dir>/YYYY/MM/DD/<order>-<YYYYMMDD>-<HHMMSS>-<mmm>.mp4` พร้อมตรวจพื้นที่ว่างด้วย Win32 `GetDiskFreeSpaceExW`
+  - **จัดเก็บแยกตามเดือน/วัน + ตรวจดิสก์:** บันทึกลง `<video_dir>/YYYY-MM_<MonthName>/YYYY-MM-DD/<order>-<YYYYMMDD>-<HHMMSS>-<mmm>-<hex8>.mp4` (รองรับคลิปเก่า `YYYY/MM/DD`) พร้อมตรวจพื้นที่ว่างด้วย Win32 `GetDiskFreeSpaceExW`
 
 ### 2.5 Retention Cleanup → `tokio::time::interval` + ปักหมุดกันลบ
 - ย้าย `cleanup_expired_videos()` ไปรันใน background task (`tokio::spawn`) ตอนเปิดแอปและทุก 6 ชั่วโมง
@@ -136,7 +141,7 @@ Packing-Cam/
   - ตั้ง `webviewInstallMode: { type: "embedBootstrapper" }` หรือ `"offlineInstaller"` (กรณีเครื่องคลังสินค้าเน็ตช้า)
 - **Logging & Diagnostics:** ใช้ `tracing` + `tracing-appender` เก็บ log รายวันใน `%LOCALAPPDATA%\PackingCam\logs\` (หมุนไฟล์อัตโนมัติ) พร้อมปุ่ม "เปิดโฟลเดอร์ Log" ในแท็บตั้งค่า
 - **Code Signing & SmartScreen:** ลงนามดิจิทัลด้วย Authenticode Code Signing Certificate (OV/EV) เพื่อไม่ให้ Windows Defender SmartScreen บล็อกตอนติดตั้ง
-- **Auto-Updater:** เพิ่ม `tauri-plugin-updater` สำหรับอัปเดตเวอร์ชันในคลังสินค้าจาก URL ภายในหรือ GitHub Releases
+- **Auto-Updater (สถานะปัจจุบัน):** ใช้ `src-tauri/src/updater.rs` แบบกำหนดเอง (ไม่ใช้ `tauri-plugin-updater`) ตรวจลายเซ็น Ed25519 ของ `SHA256SUMS.txt` + SHA-256 ของตัวติดตั้ง (+ optional Windows Authenticode) จาก GitHub Releases
 - **เกณฑ์ผ่าน:** ติดตั้ง `.exe`/`.msi` บนเครื่อง Windows 10 และ Windows 11 ที่ไม่เคยลง Node.js/Rust มาก่อน ใช้งานได้ครบทุกฟังก์ชัน และ uninstall ได้สะอาด
 
 ### Phase 4 — ระบบผู้ใช้/สิทธิ์ (10–15 คน) และ Deployment ระดับสถานี

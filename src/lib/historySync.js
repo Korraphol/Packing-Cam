@@ -17,6 +17,8 @@ const VIDEO_COMPARE_FIELDS = [
   'ended_at',
   'pinned',
   'sha256',
+  'origin',
+  'missing',
 ]
 
 const MISSING_CLIP_PATTERNS = [
@@ -208,7 +210,8 @@ export function buildClipPresenceQuery(video) {
 export function isClipMissingFromProbe(video, data, requestedLimit = 50) {
   if (!video?.file) return false
   const items = Array.isArray(data?.items) ? data.items : []
-  if (items.some((item) => item && item.file === video.file)) return false
+  const found = items.find((item) => item && item.file === video.file)
+  if (found) return Boolean(found.missing)
   const hasMore = computeHasMore(data, requestedLimit)
   if (!hasMore) return true
   return isVideoInLoadedWindow(video, items)

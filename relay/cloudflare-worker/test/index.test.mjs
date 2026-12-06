@@ -1,12 +1,20 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 
 import workerDefault, {
   ALLOWED_LABELS,
   MAX_BODY_BYTES,
+  MAX_BODY_CHARS,
   SERVICE_NAME,
+  UNAUTHENTICATED_BANNER,
+  clampChars,
+  createDailyQuotaTracker,
   createHandler,
+  createIdempotencyStore,
   createInMemoryRateLimiter,
+  normalizeClientIpKey,
+  neutralizeMarkdown,
   parseGithubRepo,
   sanitizeLabels,
   timingSafeEqual,
@@ -56,11 +64,40 @@ function makeJsonRequest(
   });
 }
 
-function jsonFetchResponse(body, status = 201) {
+function jsonFetchResponse(body, status = 201, extraHeaders = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      ...extraHeaders,
+    },
   });
+}
+
+function createMockKv() {
+  const store = new Map();
+  return {
+    store,
+    async get(key) {
+      return store.has(key) ? store.get(key) : null;
+    },
+    async put(key, value) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+function generateTestRsaKeyPair() {
+  return crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+}
+
+function decodeBase64UrlJson(segment) {
+  const padded = segment.replace(/-/g, '+').replace(/_/g, '/');
+  return JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
 }
 
 describe('pure helpers', () => {
@@ -138,6 +175,95 @@ describe('pure helpers', () => {
       assert.equal(res.allowed, true);
     }
     assert.ok(limiter.size() <= 3);
+  });
+
+  it('neutralizeMarkdown neutralizes @mentions, #issue refs, and URLs idempotently', () => {
+    // @mentions & preserving already-escaped @\u200B
+    assert.equal(
+      neutralizeMarkdown('Ping @alice, @org/team, and already @\u200Bbob'),
+      'Ping @\u200Balice, @\u200Borg/team, and already @\u200Bbob'
+    );
+
+    // #123 and owner/repo#123 cross-references while preserving headings
+    assert.equal(
+      neutralizeMarkdown('## Description\nSee #123, Korraphol/Packing-Cam#45, and #\u200B99'),
+      '## Description\nSee #\u200B123, Korraphol/Packing-Cam#\u200B45, and #\u200B99'
+    );
+
+    // Markdown links, deceptive URL labels, images, autolinks, and bare URLs
+    const rawLinks = [
+      'Click [here](https://evil.example/login?x=1).',
+      'Fake [https://github.com/safe](https://phish.example/steal)',
+      'Pixel ![tracker](http://track.example/p.png)',
+      'Auto <https://auto.example/path>',
+      'Bare https://bare.example/a(b)/c. And http://plain.example/test!',
+    ].join('\n');
+    const neutralized = neutralizeMarkdown(rawLinks);
+
+    assert.equal(/https?:\/\//i.test(neutralized), false);
+    assert.ok(neutralized.includes('`hxxps://evil.example/login?x=1`'));
+    assert.ok(neutralized.includes('`hxxps://github.com/safe` (`hxxps://phish.example/steal`)'));
+    assert.ok(neutralized.includes('`hxxp://track.example/p.png`'));
+    assert.ok(neutralized.includes('`hxxps://auto.example/path`'));
+    assert.ok(neutralized.includes('`hxxps://bare.example/a(b)/c`.'));
+    assert.ok(neutralized.includes('`hxxp://plain.example/test`!'));
+
+    // Idempotent when called twice
+    assert.equal(neutralizeMarkdown(neutralized), neutralized);
+  });
+
+  it('clampChars respects maxChars without splitting UTF-16 surrogate pairs', () => {
+    const text = 'abc😀xyz'; // '😀' is 2 code units at indices 3..4
+    assert.equal(clampChars(text, 4), 'abc');
+    assert.equal(clampChars(text, 5), 'abc😀');
+    assert.equal(clampChars(text, 100), text);
+  });
+
+  it('normalizeClientIpKey groups IPv6 addresses by /64 prefix and leaves IPv4 intact', () => {
+    assert.equal(normalizeClientIpKey('203.0.113.10'), '203.0.113.10');
+    assert.equal(normalizeClientIpKey('  '), 'unknown');
+    assert.equal(normalizeClientIpKey(null), 'unknown');
+
+    const a = normalizeClientIpKey('2001:0db8:85a3:0001::1');
+    const b = normalizeClientIpKey('2001:db8:85a3:1:ffff:aaaa:bbbb:cccc');
+    const c = normalizeClientIpKey('2001:db8:85a3:2::1');
+    assert.equal(a, '2001:db8:85a3:1::/64');
+    assert.equal(a, b);
+    assert.notEqual(a, c);
+    assert.equal(normalizeClientIpKey('[fe80::1%eth0]'), 'fe80:0:0:0::/64');
+    assert.equal(normalizeClientIpKey('::1'), '0:0:0:0::/64');
+  });
+
+  it('createDailyQuotaTracker enforces limit per UTC day and resets on next day', () => {
+    const tracker = createDailyQuotaTracker();
+    const day1 = Date.UTC(2026, 11, 5, 23, 59, 0);
+    const day2 = Date.UTC(2026, 11, 6, 0, 0, 1);
+
+    assert.equal(tracker.consume(2, day1).allowed, true);
+    assert.equal(tracker.consume(2, day1).allowed, true);
+    const blocked = tracker.consume(2, day1);
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.retryAfterSec, 60);
+
+    // Resets at UTC midnight
+    assert.equal(tracker.consume(2, day2).allowed, true);
+    assert.equal(tracker.currentCount(day2), 1);
+  });
+
+  it('createIdempotencyStore enforces bounded LRU eviction and TTL expiry', () => {
+    const store = createIdempotencyStore({ maxEntries: 2, ttlMs: 10_000 });
+    store.set('k1', { issueNumber: 1 }, 1000);
+    store.set('k2', { issueNumber: 2 }, 1000);
+    // Touch k1 so k2 becomes least recently used
+    assert.deepEqual(store.get('k1', 2000), { issueNumber: 1 });
+    store.set('k3', { issueNumber: 3 }, 2000);
+
+    assert.equal(store.size(), 2);
+    assert.equal(store.get('k2', 2000), null);
+    assert.deepEqual(store.get('k1', 2000), { issueNumber: 1 });
+
+    // TTL expiration
+    assert.equal(store.get('k1', 11_000), null);
   });
 });
 
@@ -295,7 +421,7 @@ describe('HTTP routes & security', () => {
     assert.equal((await badSchema.json()).code, 'invalid_payload');
   });
 
-  it('returns 500 misconfigured when GITHUB_TOKEN or GITHUB_REPO is missing', async () => {
+  it('returns 500 misconfigured when auth config or GITHUB_REPO is missing or partial', async () => {
     const handler = createHandler();
 
     const noToken = await handler(makeJsonRequest(makeValidPayload()), {
@@ -306,6 +432,14 @@ describe('HTTP routes & security', () => {
       error: 'Relay is not configured',
       code: 'misconfigured',
     });
+
+    const partialApp = await handler(makeJsonRequest(makeValidPayload()), {
+      GITHUB_REPO: 'Korraphol/Packing-Cam',
+      GITHUB_APP_ID: '12345',
+      GITHUB_APP_INSTALLATION_ID: '67890',
+    });
+    assert.equal(partialApp.status, 500);
+    assert.equal((await partialApp.json()).code, 'misconfigured');
 
     const badRepo = await handler(makeJsonRequest(makeValidPayload()), {
       GITHUB_REPO: 'invalid-repo',
@@ -327,15 +461,15 @@ describe('HTTP routes & security', () => {
     });
     const env = { ...BASE_ENV, RATE_LIMIT_MAX: '2', RATE_LIMIT_WINDOW_SEC: '60' };
 
-    const r1 = await handler(makeJsonRequest(makeValidPayload()), env);
+    const r1 = await handler(makeJsonRequest(makeValidPayload({ reportId: 'rl-1' })), env);
     assert.equal(r1.status, 201);
 
     clock += 5_000;
-    const r2 = await handler(makeJsonRequest(makeValidPayload()), env);
+    const r2 = await handler(makeJsonRequest(makeValidPayload({ reportId: 'rl-2' })), env);
     assert.equal(r2.status, 201);
 
     clock += 5_000;
-    const r3 = await handler(makeJsonRequest(makeValidPayload()), env);
+    const r3 = await handler(makeJsonRequest(makeValidPayload({ reportId: 'rl-3' })), env);
     assert.equal(r3.status, 429);
     const retryAfter = Number(r3.headers.get('Retry-After'));
     assert.ok(retryAfter >= 45 && retryAfter <= 55, `unexpected Retry-After: ${retryAfter}`);
@@ -343,7 +477,7 @@ describe('HTTP routes & security', () => {
 
     // Different IP is still allowed
     const rOtherIp = await handler(
-      makeJsonRequest(makeValidPayload(), {
+      makeJsonRequest(makeValidPayload({ reportId: 'rl-4' }), {
         headers: { 'CF-Connecting-IP': '198.51.100.22' },
       }),
       env
@@ -352,11 +486,59 @@ describe('HTTP routes & security', () => {
 
     // After window slides past r1, original IP is allowed again
     clock += 55_000;
-    const rAfterWindow = await handler(makeJsonRequest(makeValidPayload()), env);
+    const rAfterWindow = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'rl-5' })),
+      env
+    );
     assert.equal(rAfterWindow.status, 201);
   });
 
-  it('uses optional Cloudflare RATE_LIMITER binding when provided', async () => {
+  it('groups IPv6 clients by /64 prefix for rate limiting', async () => {
+    const handler = createHandler({
+      fetchImpl: async () =>
+        jsonFetchResponse(
+          { number: 12, html_url: 'https://github.com/Korraphol/Packing-Cam/issues/12' },
+          201
+        ),
+    });
+    const env = { ...BASE_ENV, RATE_LIMIT_MAX: '2', RATE_LIMIT_WINDOW_SEC: '600' };
+
+    const r1 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'v6-1' }), {
+        headers: { 'CF-Connecting-IP': '2001:db8:abcd:0001::1' },
+      }),
+      env
+    );
+    assert.equal(r1.status, 201);
+
+    const r2 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'v6-2' }), {
+        headers: { 'CF-Connecting-IP': '2001:0db8:abcd:1:aaaa:bbbb:cccc:dddd' },
+      }),
+      env
+    );
+    assert.equal(r2.status, 201);
+
+    // Third IP within the same /64 is rate limited
+    const r3 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'v6-3' }), {
+        headers: { 'CF-Connecting-IP': '2001:db8:abcd:1::9999' },
+      }),
+      env
+    );
+    assert.equal(r3.status, 429);
+
+    // Different /64 prefix is allowed
+    const r4 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'v6-4' }), {
+        headers: { 'CF-Connecting-IP': '2001:db8:abcd:2::1' },
+      }),
+      env
+    );
+    assert.equal(r4.status, 201);
+  });
+
+  it('uses Cloudflare RATE_LIMITER binding with normalized IPv6 /64 key and Retry-After 60', async () => {
     const keysSeen = [];
     const handler = createHandler({
       fetchImpl: async () =>
@@ -375,16 +557,106 @@ describe('HTTP routes & security', () => {
         },
       },
     };
-    const res = await handler(makeJsonRequest(makeValidPayload()), envLimited);
+    const res = await handler(
+      makeJsonRequest(makeValidPayload(), {
+        headers: { 'CF-Connecting-IP': '2001:db8:1:2::42' },
+      }),
+      envLimited
+    );
     assert.equal(res.status, 429);
     assert.equal((await res.json()).code, 'rate_limited');
-    assert.equal(res.headers.get('Retry-After'), '600');
-    assert.deepEqual(keysSeen, ['203.0.113.10']);
+    assert.equal(res.headers.get('Retry-After'), '60');
+    assert.deepEqual(keysSeen, ['2001:db8:1:2::/64']);
+
+    // Respects explicit RATE_LIMITER_WINDOW_SEC override
+    const resCustom = await handler(makeJsonRequest(makeValidPayload()), {
+      ...envLimited,
+      RATE_LIMITER_WINDOW_SEC: '90',
+    });
+    assert.equal(resCustom.status, 429);
+    assert.equal(resCustom.headers.get('Retry-After'), '90');
+  });
+
+  it('enforces global daily cap (in-memory and RELAY_STATE KV)', async () => {
+    const fixedNow = Date.UTC(2026, 11, 5, 12, 0, 0);
+    let issueSeq = 100;
+    const handler = createHandler({
+      now: () => fixedNow,
+      fetchImpl: async () => {
+        issueSeq += 1;
+        return jsonFetchResponse(
+          {
+            number: issueSeq,
+            html_url: `https://github.com/Korraphol/Packing-Cam/issues/${issueSeq}`,
+          },
+          201
+        );
+      },
+    });
+
+    const envMem = { ...BASE_ENV, DAILY_REPORT_LIMIT: '2', RATE_LIMIT_MAX: '50' };
+    const m1 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'cap-1' }), {
+        headers: { 'CF-Connecting-IP': '198.51.100.1' },
+      }),
+      envMem
+    );
+    assert.equal(m1.status, 201);
+
+    const m2 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'cap-2' }), {
+        headers: { 'CF-Connecting-IP': '198.51.100.2' },
+      }),
+      envMem
+    );
+    assert.equal(m2.status, 201);
+
+    // Different IP still blocked by global daily cap
+    const m3 = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'cap-3' }), {
+        headers: { 'CF-Connecting-IP': '198.51.100.3' },
+      }),
+      envMem
+    );
+    assert.equal(m3.status, 429);
+    assert.equal((await m3.json()).code, 'rate_limited');
+    assert.equal(m3.headers.get('Retry-After'), String(12 * 3600));
+
+    // Shared RELAY_STATE KV enforces cap across separate handler instances
+    const sharedKv = createMockKv();
+    const makeIsolatedHandler = () =>
+      createHandler({
+        now: () => fixedNow,
+        fetchImpl: async () =>
+          jsonFetchResponse(
+            { number: 300, html_url: 'https://github.com/Korraphol/Packing-Cam/issues/300' },
+            201
+          ),
+      });
+    const envKv = {
+      ...BASE_ENV,
+      DAILY_REPORT_LIMIT: '1',
+      RATE_LIMIT_MAX: '50',
+      RELAY_STATE: sharedKv,
+    };
+
+    const k1 = await makeIsolatedHandler()(
+      makeJsonRequest(makeValidPayload({ reportId: 'kv-cap-1' })),
+      envKv
+    );
+    assert.equal(k1.status, 201);
+    assert.equal(sharedKv.store.get('daily-count:2026-12-05'), '1');
+
+    const k2 = await makeIsolatedHandler()(
+      makeJsonRequest(makeValidPayload({ reportId: 'kv-cap-2' })),
+      envKv
+    );
+    assert.equal(k2.status, 429);
   });
 });
 
 describe('GitHub Issue submission flow', () => {
-  it('submits issue + filtered labels + follow-up comments on POST / and POST /v1/report', async () => {
+  it('neutralizes markdown, prepends unauthenticated banner, and clamps body to MAX_BODY_CHARS', async () => {
     const calls = [];
     const handler = createHandler({
       fetchImpl: async (url, init) => {
@@ -401,8 +673,10 @@ describe('GitHub Issue submission flow', () => {
 
     const payload = makeValidPayload({
       kind: 'panic',
+      title: 'Crash @admin on #42 [link](https://evil.example/t)',
+      body: 'See @security and Korraphol/Packing-Cam#77 or https://phish.example/a',
       labels: ['bug', 'crash', 'unauthorized-admin-label'],
-      comments: ['Log chunk 1', 'Log chunk 2'],
+      comments: ['Comment ping @bob #10 http://bad.example/log'],
     });
     const res = await handler(
       makeJsonRequest(payload, { url: 'https://relay.example.workers.dev/' }),
@@ -415,23 +689,159 @@ describe('GitHub Issue submission flow', () => {
       warning: null,
     });
 
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 2);
     assert.equal(calls[0].url, 'https://api.github.com/repos/Korraphol/Packing-Cam/issues');
     assert.equal(calls[0].headers.Authorization, `Bearer ${BASE_ENV.GITHUB_TOKEN}`);
     assert.equal(calls[0].headers['X-GitHub-Api-Version'], '2022-11-28');
     assert.equal(calls[0].headers['User-Agent'], 'Packing-Cam-Issue-Relay/1.0');
     assert.deepEqual(calls[0].body.labels, ['bug', 'crash', 'packing-cam-report']);
 
-    assert.equal(
-      calls[1].url,
-      'https://api.github.com/repos/Korraphol/Packing-Cam/issues/123/comments'
+    // Title neutralized
+    assert.equal(calls[0].body.title.includes('@admin'), false);
+    assert.equal(calls[0].body.title.includes('#42'), false);
+    assert.equal(/https?:\/\//i.test(calls[0].body.title), false);
+    assert.ok(calls[0].body.title.includes('@\u200Badmin'));
+    assert.ok(calls[0].body.title.includes('#\u200B42'));
+
+    // Body has banner + neutralized content
+    assert.ok(calls[0].body.body.startsWith(UNAUTHENTICATED_BANNER));
+    assert.equal(calls[0].body.body.includes('@security'), false);
+    assert.equal(calls[0].body.body.includes('#77'), false);
+    assert.equal(/https?:\/\//i.test(calls[0].body.body), false);
+    assert.ok(calls[0].body.body.includes('@\u200Bsecurity'));
+    assert.ok(calls[0].body.body.includes('Korraphol/Packing-Cam#\u200B77'));
+
+    // Comment neutralized
+    assert.equal(calls[1].url, 'https://api.github.com/repos/Korraphol/Packing-Cam/issues/123/comments');
+    assert.equal(calls[1].body.body.includes('@bob'), false);
+    assert.equal(calls[1].body.body.includes('#10'), false);
+    assert.equal(/https?:\/\//i.test(calls[1].body.body), false);
+
+    // Body at MAX_BODY_CHARS is safely clamped after banner + neutralization
+    const maxBodyRes = await handler(
+      makeJsonRequest(
+        makeValidPayload({
+          reportId: 'rep-clamp-test',
+          body: 'a'.repeat(MAX_BODY_CHARS),
+        })
+      ),
+      BASE_ENV
     );
-    assert.deepEqual(calls[1].body, { body: 'Log chunk 1' });
-    assert.deepEqual(calls[2].body, { body: 'Log chunk 2' });
+    assert.equal(maxBodyRes.status, 201);
+    const clampedBody = calls[2].body.body;
+    assert.equal(clampedBody.length, MAX_BODY_CHARS);
+    assert.ok(clampedBody.startsWith(UNAUTHENTICATED_BANNER));
   });
 
-  it('retries once without labels when GitHub returns 422 or 403', async () => {
-    for (const firstStatus of [422, 403]) {
+  it('authenticates via GitHub App RS256 JWT, caches installation token, and refreshes before expiry', async () => {
+    const { publicKey, privateKey } = generateTestRsaKeyPair();
+    let clock = 1_765_000_000_000;
+    let tokenCounter = 0;
+    const seenRequests = [];
+
+    const handler = createHandler({
+      now: () => clock,
+      fetchImpl: async (url, init) => {
+        seenRequests.push({ url, init });
+        if (url.endsWith('/app/installations/987654/access_tokens')) {
+          tokenCounter += 1;
+          const expiresAt = new Date(clock + 3_600_000).toISOString();
+          return jsonFetchResponse(
+            { token: `ghs_app_token_${tokenCounter}`, expires_at: expiresAt },
+            201
+          );
+        }
+        return jsonFetchResponse(
+          { number: 200 + tokenCounter, html_url: `https://github.com/Korraphol/Packing-Cam/issues/${200 + tokenCounter}` },
+          201
+        );
+      },
+    });
+
+    const appEnv = {
+      GITHUB_REPO: 'Korraphol/Packing-Cam',
+      GITHUB_APP_ID: '112233',
+      GITHUB_APP_INSTALLATION_ID: '987654',
+      // Test escaped \\n newlines as often stored in wrangler secrets
+      GITHUB_APP_PRIVATE_KEY: privateKey.replace(/\n/g, '\\n'),
+      RATE_LIMIT_MAX: '20',
+    };
+
+    // First report exchanges JWT for installation token
+    const r1 = await handler(makeJsonRequest(makeValidPayload({ reportId: 'app-1' })), appEnv);
+    assert.equal(r1.status, 201);
+    assert.equal(tokenCounter, 1);
+    assert.equal(seenRequests.length, 2);
+
+    const tokenCall = seenRequests[0];
+    assert.equal(tokenCall.url, 'https://api.github.com/app/installations/987654/access_tokens');
+    const authHeader = tokenCall.init.headers.Authorization;
+    assert.ok(authHeader.startsWith('Bearer '));
+    const jwt = authHeader.slice('Bearer '.length);
+    const jwtParts = jwt.split('.');
+    assert.equal(jwtParts.length, 3);
+    assert.deepEqual(decodeBase64UrlJson(jwtParts[0]), { alg: 'RS256', typ: 'JWT' });
+    const jwtPayload = decodeBase64UrlJson(jwtParts[1]);
+    assert.equal(jwtPayload.iss, '112233');
+    assert.ok(jwtPayload.exp > jwtPayload.iat);
+
+    // Verify RS256 signature with the corresponding public key
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${jwtParts[0]}.${jwtParts[1]}`);
+    const sigBytes = Buffer.from(
+      jwtParts[2].replace(/-/g, '+').replace(/_/g, '/'),
+      'base64'
+    );
+    assert.equal(verifier.verify(publicKey, sigBytes), true);
+
+    // Issue API call used the exchanged ghs_ installation token
+    assert.equal(seenRequests[1].init.headers.Authorization, 'Bearer ghs_app_token_1');
+
+    // Second report within validity window reuses cached token (no extra /access_tokens call)
+    clock += 10 * 60_000;
+    const r2 = await handler(makeJsonRequest(makeValidPayload({ reportId: 'app-2' })), appEnv);
+    assert.equal(r2.status, 201);
+    assert.equal(tokenCounter, 1);
+    assert.equal(seenRequests.length, 3);
+    assert.equal(seenRequests[2].init.headers.Authorization, 'Bearer ghs_app_token_1');
+
+    // Within refresh margin (59m30s elapsed on 60m token -> 30s left < 60s margin), refreshes token
+    clock += 49 * 60_000 + 30_000;
+    const r3 = await handler(makeJsonRequest(makeValidPayload({ reportId: 'app-3' })), appEnv);
+    assert.equal(r3.status, 201);
+    assert.equal(tokenCounter, 2);
+    assert.equal(seenRequests.length, 5);
+    assert.equal(seenRequests[4].init.headers.Authorization, 'Bearer ghs_app_token_2');
+
+    // Invalid PEM returns 500 misconfigured without leaking PEM text
+    const badPemRes = await handler(
+      makeJsonRequest(makeValidPayload({ reportId: 'app-bad-pem' })),
+      { ...appEnv, GITHUB_APP_PRIVATE_KEY: 'invalid-pem-secret-material' }
+    );
+    assert.equal(badPemRes.status, 500);
+    const badPemText = await badPemRes.text();
+    assert.equal(JSON.parse(badPemText).code, 'misconfigured');
+    assert.equal(badPemText.includes('invalid-pem-secret-material'), false);
+
+    // Failed GitHub App token exchange returns sanitized 502 upstream_error
+    const failExchangeHandler = createHandler({
+      fetchImpl: async () => jsonFetchResponse({ message: 'App revoked' }, 401),
+    });
+    const failExchangeRes = await failExchangeHandler(
+      makeJsonRequest(makeValidPayload({ reportId: 'app-fail-exchange' })),
+      appEnv
+    );
+    assert.equal(failExchangeRes.status, 502);
+    assert.equal((await failExchangeRes.json()).code, 'upstream_error');
+  });
+
+  it('retries once without labels on 422 or label/permission 403, but NOT on 403 rate-limit/abuse/bad-token', async () => {
+    // 1. Retries on 422 and on label/permission 403
+    for (const [firstStatus, body] of [
+      [422, { message: 'Validation Failed' }],
+      [403, { message: 'Label error' }],
+      [403, { message: 'Resource not accessible by integration' }],
+    ]) {
       const bodies = [];
       let attempt = 0;
       const handler = createHandler({
@@ -439,7 +849,7 @@ describe('GitHub Issue submission flow', () => {
           attempt += 1;
           bodies.push(JSON.parse(init.body));
           if (attempt === 1) {
-            return jsonFetchResponse({ message: 'Label error' }, firstStatus);
+            return jsonFetchResponse(body, firstStatus);
           }
           return jsonFetchResponse(
             { number: 88, html_url: 'https://github.com/Korraphol/Packing-Cam/issues/88' },
@@ -456,6 +866,139 @@ describe('GitHub Issue submission flow', () => {
       assert.ok(Array.isArray(bodies[0].labels));
       assert.equal('labels' in bodies[1], false);
     }
+
+    // 2. Does NOT retry on 403 rate limit, secondary rate limit, abuse, or bad token
+    const noRetryCases = [
+      { body: { message: 'API rate limit exceeded' }, headers: { 'x-ratelimit-remaining': '0' } },
+      { body: { message: 'You have exceeded a secondary rate limit' }, headers: { 'Retry-After': '60' } },
+      { body: { message: 'Abuse detection mechanism triggered' }, headers: {} },
+      { body: { message: 'Bad credentials' }, headers: {} },
+      { body: { message: 'Forbidden' }, headers: {} },
+    ];
+
+    for (const testCase of noRetryCases) {
+      let attempt = 0;
+      const handler = createHandler({
+        fetchImpl: async () => {
+          attempt += 1;
+          return jsonFetchResponse(testCase.body, 403, testCase.headers);
+        },
+      });
+      const res = await handler(makeJsonRequest(makeValidPayload()), BASE_ENV);
+      assert.equal(res.status, 502);
+      assert.equal((await res.json()).code, 'upstream_error');
+      assert.equal(attempt, 1, `Should not retry for ${JSON.stringify(testCase)}`);
+    }
+  });
+
+  it('deduplicates repeated reportId submissions (200 deduplicated without creating duplicate issue)', async () => {
+    let githubCreateCount = 0;
+    const sharedKv = createMockKv();
+
+    const makeTestHandler = () =>
+      createHandler({
+        fetchImpl: async (url) => {
+          if (url.endsWith('/issues')) {
+            githubCreateCount += 1;
+            return jsonFetchResponse(
+              {
+                number: 700 + githubCreateCount,
+                html_url: `https://github.com/Korraphol/Packing-Cam/issues/${700 + githubCreateCount}`,
+              },
+              201
+            );
+          }
+          return jsonFetchResponse({ id: 1 }, 201);
+        },
+      });
+
+    const env = { ...BASE_ENV, DAILY_REPORT_LIMIT: '1', RELAY_STATE: sharedKv };
+    const handler1 = makeTestHandler();
+
+    // First submission creates the issue (201)
+    const firstRes = await handler1(
+      makeJsonRequest(makeValidPayload({ reportId: 'idem-abc-123' })),
+      env
+    );
+    assert.equal(firstRes.status, 201);
+    assert.equal((await firstRes.json()).issueNumber, 701);
+    assert.equal(githubCreateCount, 1);
+
+    // Retry on same isolate returns 200 deduplicated even though DAILY_REPORT_LIMIT=1 is now full
+    const secondRes = await handler1(
+      makeJsonRequest(makeValidPayload({ reportId: 'idem-abc-123' })),
+      env
+    );
+    assert.equal(secondRes.status, 200);
+    assert.deepEqual(await secondRes.json(), {
+      ok: true,
+      issueNumber: 701,
+      issueUrl: 'https://github.com/Korraphol/Packing-Cam/issues/701',
+      deduplicated: true,
+    });
+    assert.equal(githubCreateCount, 1);
+
+    // Retry hitting a fresh isolate reads from RELAY_STATE KV and also deduplicates
+    const handler2 = makeTestHandler();
+    const thirdRes = await handler2(
+      makeJsonRequest(makeValidPayload({ reportId: 'idem-abc-123' })),
+      env
+    );
+    assert.equal(thirdRes.status, 200);
+    assert.deepEqual(await thirdRes.json(), {
+      ok: true,
+      issueNumber: 701,
+      issueUrl: 'https://github.com/Korraphol/Packing-Cam/issues/701',
+      deduplicated: true,
+    });
+    assert.equal(githubCreateCount, 1);
+
+    // Failed upstream 502 is NOT cached so retry proceeds normally
+    let failOnce = true;
+    const handlerFail = createHandler({
+      fetchImpl: async () => {
+        if (failOnce) {
+          failOnce = false;
+          return jsonFetchResponse({ message: 'Internal error' }, 500);
+        }
+        return jsonFetchResponse(
+          { number: 702, html_url: 'https://github.com/Korraphol/Packing-Cam/issues/702' },
+          201
+        );
+      },
+    });
+    const failedRes = await handlerFail(
+      makeJsonRequest(makeValidPayload({ reportId: 'idem-retry-after-502' })),
+      BASE_ENV
+    );
+    assert.equal(failedRes.status, 502);
+    const recoveredRes = await handlerFail(
+      makeJsonRequest(makeValidPayload({ reportId: 'idem-retry-after-502' })),
+      BASE_ENV
+    );
+    assert.equal(recoveredRes.status, 201);
+    assert.equal((await recoveredRes.json()).issueNumber, 702);
+
+    // Empty or null reportId is never deduplicated across separate submissions
+    let emptyIdCount = 0;
+    const handlerEmptyId = createHandler({
+      fetchImpl: async () => {
+        emptyIdCount += 1;
+        return jsonFetchResponse(
+          {
+            number: 800 + emptyIdCount,
+            html_url: `https://github.com/Korraphol/Packing-Cam/issues/${800 + emptyIdCount}`,
+          },
+          201
+        );
+      },
+    });
+    const e1 = await handlerEmptyId(makeJsonRequest(makeValidPayload({ reportId: '' })), BASE_ENV);
+    const e2 = await handlerEmptyId(makeJsonRequest(makeValidPayload({ reportId: null })), BASE_ENV);
+    assert.equal(e1.status, 201);
+    assert.equal(e2.status, 201);
+    assert.equal((await e1.json()).issueNumber, 801);
+    assert.equal((await e2.json()).issueNumber, 802);
   });
 
   it('returns 201 with warning when a follow-up comment fails', async () => {

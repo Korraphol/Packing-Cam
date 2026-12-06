@@ -98,7 +98,7 @@
 - [x] S42 ปุ่ม "เชื่อมต่อกล้องใหม่" บน `CameraPreview` + auto-reconnect หลัง `camera-disconnected`, `recv_timeout` สำหรับ `stop_recording` (60s) และคำสั่งกล้อง (20s) (B8)
 - [x] S43 NSIS hooks: ข้าม `POSTUNINSTALL` ส่วนลบ `video-dir.txt`/ถามลบตั้งค่าเมื่อเป็น silent/`$PassiveMode`/`$UpdateMode` และถามโฟลเดอร์วิดีโอเฉพาะการติดตั้งครั้งแรก (B9)
 - [x] S44 งาน Low: ป้าย "กำลังบันทึกไฟล์" + ตัวจับเวลา, คิวคำสั่งกล้อง + `cameraGen` + ล้าง preview, `config.json` เสีย log + สำรอง `.bad` + `#[serde(default)]`, แยก blocked prefixes ตาม OS, panic hook + `RotatingLogWriter` ระหว่างรัน, ตรวจ `audit_log` pin ก่อนลบ, clamp Range, cursor paging + กรองวันที่/ผู้บันทึก/สถานี + ข้อความ retention แบบไดนามิก, งานเก็บกวาด (ลบโฟลเดอร์ `YYYY/MM/DD` ว่าง, `rfd::set_parent`, `work_webview_lock`, ลบ `open_work_window.toml`, แก้ลิงก์ `README.md`) (B10–B18)
-- [ ] S44b เติมข้อความลิขสิทธิ์จริงใน `LICENSE` และ `src-tauri/LICENSE.rtf` ก่อนแจกจ่ายสาธารณะ (ยังเป็น placeholder ว่างตามที่เจ้าของโปรเจกต์ตั้งใจไว้สำหรับปรับภายหลัง)
+- [x] S44b ข้อความลิขสิทธิ์ MIT License จริงใน `LICENSE` และ `src-tauri/LICENSE.rtf` (ตรวจยืนยันแล้ว: ทั้งสองไฟล์มีข้อความ MIT License ฉบับเต็มครบถ้วน, `src-tauri/LICENSE.rtf` รวมประกาศ FFmpeg LGPL ด้วย)
 - [x] S45 แยก state machine การสแกน/อัดจาก `App.jsx` ไป `src/lib/scanMachine.js` พร้อม unit test ครอบคลุมฉาก A–G ใน `src/lib/scanMachine.test.js` (B19)
 
 ## UI รอบ 7 — Desktop UI + ธีมมืด/สว่าง (2026-12-01)
@@ -126,7 +126,7 @@
 - [x] S58 ย้าย SHA-256 ออกจาก capture thread, แนบ `deadline` ให้คำสั่งกล้อง, และเพิ่ม Win32 subclass จัดการ `WM_QUERYENDSESSION` (คืน `0` ขณะอัด/finalize) + `WM_ENDSESSION` (flush finalize-only) (R12, R13)
 - [x] S59 อัปเดต config แบบ transaction (บันทึก clone ลง `config.json` สำเร็จก่อนค่อยสลับในหน่วยความจำ) + retry อ่าน `config.json` เมื่อ I/O ล้มเหลวชั่วคราว และเข้าโหมด `load_degraded` บล็อกการเขียนทับพร้อมแจ้งเตือนใน UI (R17, R25)
 - [x] S60 ความทนทานของตัวอัปเดต/ถอนการติดตั้ง: ล็อกไฟล์ `FILE_SHARE_READ` ตลอด hash+verify+spawn, `connect_timeout`+`read_timeout`, ธง `shutting_down` + teardown หลัง UAC สำเร็จเท่านั้น, MSI `/norestart` และห้าม fallback ข้าม NSIS↔MSI, NSIS uninstall ลบ `update-token.bin` + `updates/`, จำกัดขนาดคำตอบ JSON/checksums + `without_url()` (R18, R19, R33, R37, R38, R42)
-- [x] S61 เสริมขั้นตอนเซ็นโค้ด/CI ฝั่ง repo: แยกเซ็น 3 ขั้นตอน (ไม่มี PFX ใน `tauri bundle`), `--locked` ทุก step, ย้าย config ไป `.cargo/audit.toml` + pin `cargo-audit =0.22.2` + `--deny unsound --deny yanked`, อัปเดต `docs/05` (R20, R21, R51, R52) — ที่เหลือต้องทำโดยเจ้าของบน GitHub Admin UI: ย้าย PFX ไป Environment `windows-signing` + ตั้ง Required reviewers & `v*` tag rule, ตั้ง repo variable `PACKING_CAM_UPDATE_PUBLIC_KEY` (และ `PACKING_CAM_SIGNER_THUMBPRINT` หากใช้ Authenticode เสริม), เปิด branch protection บน `main` / immutable releases และลบ secret `TAURI_SIGNING_*` เก่า (ถ้ามี)
+- [x] S61 เสริมขั้นตอนเซ็นโค้ด/CI ฝั่ง repo: แยกเซ็น 3 ขั้นตอน (ไม่มี PFX ใน `tauri bundle`), `--locked` ทุก step, ย้าย config ไป `.cargo/audit.toml` + pin `cargo-audit` (`0.23.0`) + `--deny unsound --deny yanked`, อัปเดต `docs/05` (R20, R21, R51, R52) — **ส่วนตั้งค่าบน GitHub Admin UI ทำครบแล้วใน `S81` ด้านล่าง**
 - [x] S61b เพิ่มระบบลงนาม `SHA256SUMS.txt` ด้วย Ed25519 (`PACKING_CAM_UPDATE_PUBLIC_KEY` / `PACKING_CAM_UPDATE_SIGNING_KEY` + `SHA256SUMS.txt.sig`) เพื่อเปิดใช้ in-app updater สำหรับใช้งานภายในองค์กรโดยไม่ต้องติดตั้ง `.cer` บนเครื่องสถานี ขณะที่ release ยังคงเป็น Draft Release (`build-windows.yml`, `updater.rs`, `scripts/release-signing-key.mjs`, `docs/05-self-signed-code-signing.md`)
 
 ### Phase 2 — ทดสอบบน Windows จริง
@@ -136,11 +136,11 @@
 
 ### Phase 3 — ระยะกลาง
 
-- [ ] S64 license: ซอร์ส FFmpeg + written offer ใน release mirror, bundle ข้อความ license third-party ทั้งหมด + แสดงในหน้า License, ข้อความ IJG (R22)
+- [ ] S64 license: อัปเดต `THIRD_PARTY_NOTICES.md` ตาม `Cargo.lock` + `package-lock.json` ครบทุกแพ็กเกจ (รวม `ed25519-dalek` 3.0.0, `curve25519-dalek`, `signature`, `subtle`, `fiat-crypto`, `pin-project-lite` 0.2.19) + ประกาศ IJG + FFmpeg LGPL v2.1 written offer + `scripts/check-notices.mjs` & `scripts/check-notices.test.mjs` + bundle & แสดง `THIRD_PARTY_NOTICES.md` ในหน้า License (`LicenseModal.jsx`) เสร็จแล้ว — ยังเหลือ: วางซอร์ส FFmpeg ใน release mirror (R22)
 - [ ] S65 งาน Low ของข้อมูลและ recorder (R26–R31, R34–R36)
 - [ ] S66 งาน Low ของตัวติดตั้ง/OS: `SetShellVarContext`, log rotation, single-instance, UNC path, export hash ระหว่าง copy, path `msiexec` (R39–R41)
 - [ ] S67 งาน Low ของหน้าจอ + accessibility (R43–R50)
-- [ ] S68 ทำเอกสาร/กระบวนการให้ตรงกับความจริง: RULES รวม `cargo test`/clippy, ลบคำสั่งที่ยังไม่ทดสอบ, รูปแบบ WORKLOG, ปิด `S44b`, รายการตัวอัปเดต, `docs/02`–`04`, `AGENTS.md`, README (R53)
+- [x] S68 ทำเอกสาร/กระบวนการให้ตรงกับความจริง (รวมกับ `S93`): RULES รวม `cargo test`/clippy/`test:relay`/`build`, รูปแบบ WORKLOG, ปิด `S44b`, รายการตัวอัปเดต, `docs/01`–`05`, `AGENTS.md`, `README.md` (R53, T44)
 
 ### Phase 4 — ระยะยาว
 
@@ -154,7 +154,45 @@
 - [x] S76 ระบบส่งรายงานปัญหาตรงเข้า GitHub Issues แบบ Zero-Config ผ่าน Cloudflare Worker Issue Relay (`relay/cloudflare-worker/`, `src-tauri/src/{config,commands,issue_report,updater}.rs`, `src/lib/{api,issueReport}.js`, `src/components/{ReportIssueDialog,IssueReportSettings,ErrorBoundary}.jsx`, `src/App.jsx`, `.github/workflows/{build-windows,ci}.yml`, `docs/03-api.md`, `docs/13-issue-relay-setup.md`): รองรับ `PACKING_CAM_ISSUE_ENDPOINT` / `PACKING_CAM_ISSUE_INTAKE_KEY` (compile-time/env) และ `config.issue_endpoint` (ไม่ส่ง `X-Packing-Cam-Key` ไปยัง host ที่ตั้งเอง), เพิ่มฟิลด์ `RuntimeInfo` (`issueEndpoint`, `issueEndpointSource`, `hasIssueRelay`, `canSubmitDirectly`), Worker ตรวจ schema v1/256 KB/label allowlist/rate limit + retry ไม่ใส่ labels เมื่อ 422/403, และแก้บัค backend/frontend (cooldown ไม่บล็อก fallback/retry เมื่อส่งพลาด, บันทึก `AppConfig` แบบ transaction ก่อนเขียนไฟล์ token, ตรวจ `number == 0` / body cap 64,000 / `MAX_PREFILL_URL_LEN = 1,900`, `canFallback`, Escape/backdrop `'submitted'`, preview refresh, และ `App.jsx` camera lookup)
 - [x] S73 ผู้ดูแล: Deploy Cloudflare Worker Issue Relay (`packing-cam-issue-relay` ที่ `https://packing-cam-issue-relay.packing-cam-relay.workers.dev/v1/report`), ตั้ง Secret `GITHUB_TOKEN` บน Cloudflare Worker, ตั้ง Repo Variable `PACKING_CAM_ISSUE_ENDPOINT` บน `Korraphol/Packing-Cam`, และทดสอบยิงสร้าง Issue จริงผ่าน Relay สำเร็จแล้ว (`#1`) — ส่วน `INTAKE_KEY` และ fine-grained PAT ต่อสถานีเป็นตัวเลือกเสริม
 - [x] S75 ดึง log ออกมาเป็นไฟล์เพื่อส่งเอง (`export_logs`): ปุ่ม "บันทึก log เป็นไฟล์..." ในหน้าต่างรายงานและหน้าตั้งค่า → เลือกที่บันทึกเอง ได้ `.txt` (ข้อมูลเครื่อง + incident ค้าง + log ทั้งหมด, ปิดบังข้อมูลตาม `issueRedact`)
+- [x] S79 แนบรูปภาพส่งรายงานปัญหา — **ตัดออกแล้ว (ปิดช่องโหว่ `T2`)**: ลบโค้ดแนบรูปฝั่ง Frontend/Rust/Worker (`src/lib/imageAttachment.js`, `ReportIssueDialog.jsx`, `issue_report.rs`, `relay/cloudflare-worker/`), ถอด binding `ISSUE_ATTACHMENTS` และลบ KV namespace `packing-cam-issue-attachments` บน Cloudflare แล้ว — คงระบบส่งรายงานข้อความ/log ไว้ตามเดิม
 - [ ] S74 ทดสอบบน Windows 10/11 จริง (รวมหน้าต่าง Save ของ `export_logs` และเปิด Explorer ที่ไฟล์): ส่ง issue ผ่าน Issue Relay / API, fallback เปิดเบราว์เซอร์ + Explorer, ข้อมูลเครื่องจาก registry ถูกต้อง (Windows 11 แสดงเป็น 11), ปิดโปรแกรมจาก Task Manager แล้วเปิดใหม่ต้องเด้ง "ปิดตัวเอง", ไม่เด้งผิดหลัง sleep/ปิดเครื่อง/อัปเดต, ลาก/ย่อหน้าต่างนาน ๆ ไม่ถูกนับว่าค้าง
+
+## UI footer ถูกตัดบนจอเล็ก/DPI สูง (2026-12-05)
+
+- [x] S77 แก้ status bar (footer) ตัวหนังสือขาดครึ่ง: สาเหตุหลักคือ webview หลักถูกสร้างด้วยขนาดตายตัว 1360×860 ขณะที่ `auto_resize` ของ Tauri จำ "อัตราส่วน" webview ต่อหน้าต่าง → เมื่อ Windows บีบหน้าต่างให้เล็กกว่า (เช่น 1366×768 หรือ 1920×1080 @150%) webview สูงเกินหน้าต่างและขอบล่างหลุดจอ — แก้ให้สร้าง webview ตามขนาดจริงของหน้าต่าง + ปรับขนาดเริ่มต้น/ขั้นต่ำให้พอดี work area ของจอ (`main_window_sizes`) + จัดกลางจอ; footer แบ่งเป็น 2 กลุ่ม (`status-group-main` / `status-group-meta`) ที่ wrap ขึ้นบรรทัดที่ 2 เมื่อพื้นที่ไม่พอ แทนการตัดทิ้ง และตัดเฉพาะแนวนอน (`overflow-x: clip`) ไม่ตัดสระ/วรรณยุกต์แนวตั้ง
+- [ ] S78 ทดสอบ S77 บน Windows จริง: 1366×768 @100/125%, 1920×1080 @125/150%, ขยาย/ย่อหน้าต่าง, maximize, ย้ายหน้าต่างข้ามจอที่ DPI ต่างกัน — footer ต้องเห็นครบทุกกรณี
+
+## รีวิวรวมทุกด้าน รอบ 9 (2026-12-05) — [`docs/14-full-review-round9-and-improvement-plan.md`](docs/14-full-review-round9-and-improvement-plan.md)
+
+ข้อค้นพบ `T1–T51` · รายการเดิมที่ยังเปิด (`S63–S71`, `S74`, `S78`) ยังคงอยู่ · หมายเหตุ: `S61` (ส่วนตั้งค่า GitHub), `S79` (ไฟล์ยังไม่ถูก track + clippy fail) และ `S44b` (LICENSE มีแล้ว) สถานะไม่ตรงความจริง — ดู `T44`
+
+### Phase 0 — ด่วน (ก่อน commit งาน S79 และก่อนออกเวอร์ชันถัดไป)
+
+- [x] S80 ยกเลิกพร้อม S79 (ตัดฟีเจอร์แนบรูปออกทั้งหมดแล้ว ไม่มีไฟล์ค้าง/clippy error เหลืออยู่)
+- [x] S81 **ครบทั้งฝั่งโค้ด/CI และ GitHub Admin UI:** `sign_release` ลงนามเฉพาะ `refs/tags/v<version>`, tag build fail เมื่อไม่มี public key/`.sig`, normalize thumbprint ที่มี `-`, เพิ่ม `rust-version = "1.88"`, ตั้ง Required reviewer (`Korraphol`) + deployment rule เฉพาะ tag `v*` บน `windows-signing` (คง `PACKING_CAM_UPDATE_SIGNING_KEY` ไว้), สร้าง tag ruleset `Protect release tags v*` + branch ruleset `Protect main branch`, เปิด immutable releases, ตั้ง `REQUIRE_SIGNED_RELEASE=true`, และลบ `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` แล้ว (เหลือเพียง optional `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY` / Authenticode PFX) (T3, T40, T46)
+- [x] S82 **แก้ไขและ deploy Worker รุ่นใหม่ขึ้น Cloudflare แล้ว** (คงโหมด `GITHUB_TOKEN` เดิม · ตัวเลือกเสริม GitHub App / `RELAY_STATE` KV ทำเพิ่มได้ภายหลัง) — **ฝั่งโค้ด `[x]`:** รองรับ GitHub App (`RS256` JWT + installation token cache) พร้อม fallback `GITHUB_TOKEN`, `neutralizeMarkdown` (`@`/`#`/defang URL) + `UNAUTHENTICATED_BANNER`, `DAILY_REPORT_LIMIT` (100/UTC day), `RATE_LIMITER_WINDOW_SEC` + IPv6 `/64`, idempotency ด้วย `reportId`, จำกัด retry ไม่ใส่ labels เฉพาะ 422/403 ที่เกี่ยวกับ label/permission, ถอด KV รูปแนบ (`T2`) แล้ว · **ฝั่ง Deploy `[x]`:** deploy `packing-cam-issue-relay` ขึ้น Cloudflare แล้ว (`DAILY_REPORT_LIMIT=100`, `RATE_LIMITER_WINDOW_SEC=60`, `GITHUB_REPO=Korraphol/Packing-Cam`, คง `GITHUB_TOKEN`, ไม่มี KV binding; `GET /health` 200 และ `POST /v1/report` schema invalid 400) — ตัวเลือกเสริม `[ ]`: เปลี่ยนจาก PAT เป็น GitHub App secrets (`GITHUB_APP_ID`/`INSTALLATION_ID`/`PRIVATE_KEY`) และ optional `RELAY_STATE` KV (T1, T18, T39, D8–D10)
+- [x] S83 ความยินยอมและการปิดบังข้อมูลของรายงาน: แจ้งว่าเป็นสาธารณะ + checkbox ยินยอม, ปิดบังด้วย pattern ออเดอร์ + `activeOrder`/`queuedOrder` + query credential (`?pwd=`) + ชื่อเครื่อง/สถานี/โฟลเดอร์นอก profile, `SharedReportPayload` + `reportId` ให้ preview ตรงกับ payload จริง, คำเตือนก่อนปิด `issueRedact` / ตั้ง `issueEndpoint` เอง (T16, T17, T36)
+- [x] S84 state machine การสแกน: ห้าม modal อัตโนมัติบนหน้าสถานี (ใช้ InfoBar + NavRail badge), epoch guard หลัง `await`, ปฏิเสธ `lastStopCode` ตลอด `stopping`, แจ้งคิวที่ถูกทิ้ง, `kedmanee.js` ปฏิเสธข้อความผสมไทย-ASCII + regression test P1/P2/P3/P5 (T9, T10, T11, T42)
+- [x] S85 กล้อง USB: กลับไปใช้ basic `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` + เรียก `SetCurrentMediaType` บน native type ก่อนขอ RGB32 + ตรวจ `GetNativeMediaType(..., CURRENT_TYPE_INDEX)` + วน enum โหมดจน `MF_E_NO_MORE_TYPES` (T4, T34; D11 — รอทดสอบกล้องจริงบน Windows ใน `S63`)
+- [x] S86 ลายเซ็นข้อมูลรุ่น 2: schema v4 (`origin`), MAC v2 ครอบ `id`+`origin`, cutoff + signed `legacy_manifest` เฉพาะ DB ที่ยังไม่เคยลงนาม + audit entry, `audit_hwm` + log ว่าง = Invalid + cross-check `videos`, keyring ไม่เขียนทับเมื่อ I/O ล้มเหลว, แยก `Unverifiable` (`key_registered`) ออกจาก `Invalid`, `key_rotated` ตรวจ error ตอนเปิดแอป, `import_legacy_sidecars` ตรวจ layout (T5, T6, T8, T22, T23, T24, T41)
+
+### Phase 1 — ภายใน 1–2 สัปดาห์
+
+- [x] S87 ความทนทานของ recorder: reply `StartRecording` หลุด → finalize + `recording-warning`, deadline เผื่อเวลา 3 วินาที, `PendingPersistTracker` กันปิดแอป/shutdown จนบันทึก DB เสร็จ, event `recording-stopped` ทันที, retry hash/DB + `catch_unwind`, `ActiveRecording::Drop` Finalize + respawn, `try_recv()` หลัง timeout + แยก event `recording-finalize-late`, กวาด sidecar ค้าง (T12–T15, T31–T33, R14)
+- [x] S88 ตัวอัปเดต: กุญแจสำรอง offline (`PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`), MSI ถือ lock (`msi-lock-guard`) จน `msiexec` จบ, ปฏิเสธ install method ที่ไม่รู้จัก, ถอน MSI แล้วล้าง `update-token.bin` + `updates/` (T19, T20, T40)
+- [x] S89 ประวัติ & config: ธง `missing` แทนการซ่อน, ชี้แถวที่ถูกย้ายใหม่ (SHA ตรง), ปฏิทิน `DirListingCache` + TTL 5s + auto-invalidate, ไม่ตัดรายการเหลือ 200, `configLoadDegraded` แสดงแถบเตือนทุกหน้า + ห้าม `start_recording`, retry `get_runtime_info` (T25, T26, T30, T43)
+- [x] S90 UX ของรายงาน & เสถียรภาพ: ไม่มีระบบแนบรูป (`T27`/`T37` ไม่เกี่ยวข้องแล้ว), `build_prefill_issue_url` ตัด title boundary ภาษาไทยไม่เกิน 1,900, ป้องกันการตั้งค่ารายงาน (ยืนยันก่อนปิด redact/เปลี่ยน endpoint), idempotency ด้วย `reportId`, `SharedReportPayload`, `pause_watchdog_for_shutdown` + `is_recovered_hang` (T35–T39)
+- [x] S91 reconnect กล้องที่เปิดช้าไม่วนซ้ำ (`reconnectingRef` + attempt sequence guard) (T28)
+
+### Phase 2 — ทดสอบบน Windows จริง
+
+- [ ] S92 **(CI `[x]`; ทดสอบสถานีจริง `[ ]`)** — **ฝั่ง CI `[x]`:** `smoke-test-windows` ตรวจ log `"Packing Cam desktop backend ready"` + zero panic/fatal, ทดสอบ silent upgrade `/P /UPDATE /R`, เปิดไบนารีจาก MSI, และตรวจ `SHA256SUMS.txt.sig` ด้วย `release-signing-key.mjs verify` · **ฝั่งสถานีจริง `[ ]`:** อัปเกรดจาก release ก่อนหน้าและตรวจรายการเพิ่มเติมใน `S63`/`S74`/`S78` (T21; D12)
+
+### Phase 3–4
+
+- [x] S93 เอกสาร/TODO/WORKLOG/notices/hygiene ให้ตรงความจริง (`README.md`, `AGENTS.md`, `RULES.md`, `docs/01`–`05`, `docs/13`, `TODO.md`, `THIRD_PARTY_NOTICES.md`, `scripts/check-notices.*`, `.gitignore`, `.claude/settings.local.json`) (T29, T44, T45)
+- [ ] S94 **(เอกสารคู่มือ `[x]`; ดำเนินการจริงบนสถานี & นโยบาย repo `[ ]`)** — เพิ่มคู่มืออัปเกรดสถานี `<= v1.0.15` ด้วยมือใน [`docs/05-self-signed-code-signing.md`](docs/05-self-signed-code-signing.md) แล้ว (`[x]`); ยังเหลือดำเนินการอัปเกรดจริงบนสถานีเก่า และตัดสินใจเรื่องอีเมลใน commit (`R55` / `S71` / `D13`) (T50)
+- [x] S95 แยก `issue_report.rs` เป็นโมดูล (`src-tauri/src/issue_report/{mod,incidents,watchdog,redact,report,submit}.rs`) และเพิ่ม unit test ตาม `T49` (scanMachine P1–P5, Kedmanee ข้อความผสม, `T5`/`T6`/`T8`/`T22`/`T23`/`T24`/`T25`, relay markdown neutralization/idempotency/daily cap) (T48, T49)
 
 ## หมายเหตุการทำงาน
 

@@ -1,9 +1,18 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import licenseText from '../../LICENSE?raw'
+import noticesText from '../../THIRD_PARTY_NOTICES.md?raw'
 import Icon from './Icon.jsx'
 
+const TABS = [
+  { id: 'mit', label: 'ลิขสิทธิ์ (MIT)' },
+  { id: 'notices', label: 'Third-Party Notices' },
+]
+
 export default function LicenseModal({ open, onClose }) {
+  const [activeTab, setActiveTab] = useState('mit')
   const closeRef = useRef(null)
+  const tabRefs = useRef({})
+  const textBoxRef = useRef(null)
   // The parent passes a new onClose every render (the recording timer re-renders it twice a
   // second); keep the effect keyed on `open` only so focus is not yanked around.
   const onCloseRef = useRef(onClose)
@@ -13,6 +22,7 @@ export default function LicenseModal({ open, onClose }) {
 
   useEffect(() => {
     if (!open) return undefined
+    setActiveTab('mit')
     const previouslyFocused = document.activeElement
     closeRef.current?.focus()
     const handleKeyDown = (event) => {
@@ -31,7 +41,33 @@ export default function LicenseModal({ open, onClose }) {
 
   if (!open) return null
 
-  const text = licenseText.trim()
+  const text = (activeTab === 'notices' ? noticesText : licenseText).trim()
+
+  function selectTab(nextId, { focus = false } = {}) {
+    setActiveTab(nextId)
+    if (textBoxRef.current) {
+      textBoxRef.current.scrollTop = 0
+    }
+    if (focus) {
+      tabRefs.current[nextId]?.focus()
+    }
+  }
+
+  function handleTabKeyDown(event, index) {
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      selectTab(TABS[(index + 1) % TABS.length].id, { focus: true })
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      selectTab(TABS[(index - 1 + TABS.length) % TABS.length].id, { focus: true })
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      selectTab(TABS[0].id, { focus: true })
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      selectTab(TABS[TABS.length - 1].id, { focus: true })
+    }
+  }
 
   return (
     <div
@@ -65,7 +101,38 @@ export default function LicenseModal({ open, onClose }) {
             <Icon name="close" size={16} />
           </button>
         </div>
-        <pre className="license-text selectable">
+        <div className="license-tabs" role="tablist" aria-label="หมวดเอกสารลิขสิทธิ์">
+          {TABS.map((tab, index) => {
+            const selected = activeTab === tab.id
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabRefs.current[tab.id] = el
+                }}
+                id={`license-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls="license-tabpanel"
+                tabIndex={selected ? 0 : -1}
+                className={`license-tab${selected ? ' is-selected' : ''}`}
+                onClick={() => selectTab(tab.id)}
+                onKeyDown={(event) => handleTabKeyDown(event, index)}
+              >
+                {tab.label}
+              </button>
+            )
+          })}
+        </div>
+        <pre
+          ref={textBoxRef}
+          id="license-tabpanel"
+          role="tabpanel"
+          aria-labelledby={`license-tab-${activeTab}`}
+          tabIndex={0}
+          className="license-text selectable"
+        >
           {text || 'ยังไม่มีข้อความข้อตกลงการใช้งานในเวอร์ชันนี้'}
         </pre>
         <div className="modal-footer">

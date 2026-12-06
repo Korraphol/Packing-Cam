@@ -1,10 +1,11 @@
 [package]
 name = "packing-cam"
-version = "1.0.20"
+version = "1.0.21"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "MIT"
 edition = "2021"
+rust-version = "1.88"
 
 [lib]
 name = "packing_cam_lib"

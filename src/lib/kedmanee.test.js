@@ -100,6 +100,38 @@ test('hasThaiChars and empty input handling', () => {
 
   const empty = normalizeScannedCode('   ')
   assert.equal(empty.code, '')
+  assert.equal(empty.rejected, false)
   assert.equal(empty.converted, false)
   assert.equal(empty.warning, '')
+})
+
+test('normalizeScannedCode rejects mixed Thai + ASCII/non-Kedmanee inputs instead of mangling (T42)', () => {
+  for (const mixed of ['ORD-123 ส่งด่วน', 'TH-ผผ12', '1234 ส่งด่วน', 'ฯฑฏข123']) {
+    const res = normalizeScannedCode(mixed)
+    assert.equal(res.code, '')
+    assert.equal(res.rejected, true)
+    assert.equal(res.converted, false)
+    assert.equal(res.original, mixed)
+    assert.equal(res.thaiDetected, true)
+    assert.equal(res.capsLockSuspected, false)
+    assert.match(res.warning, /ไม่แปลงรหัสอัตโนมัติ|EN/)
+  }
+})
+
+test('normalizeScannedCode detects inverted CapsLock on converted pure Kedmanee code (T42)', () => {
+  // "นฑฏฎฑขๅ/-" -> "oRDER-123" (inverted CapsLock pattern after Kedmanee conversion)
+  const inverted = normalizeScannedCode('นฑฏฎฑขๅ/-')
+  assert.equal(inverted.code, 'oRDER-123')
+  assert.equal(inverted.rejected, false)
+  assert.equal(inverted.converted, true)
+  assert.equal(inverted.thaiDetected, true)
+  assert.equal(inverted.capsLockSuspected, true)
+  assert.match(inverted.warning, /Caps Lock/)
+
+  // Pure numeric Kedmanee conversion with capsLockOn does not falsely warn on CapsLock.
+  const numericOnly = normalizeScannedCode('ๅ/-ภถ', { capsLockOn: true })
+  assert.equal(numericOnly.code, '12345')
+  assert.equal(numericOnly.rejected, false)
+  assert.equal(numericOnly.converted, true)
+  assert.equal(numericOnly.capsLockSuspected, false)
 })

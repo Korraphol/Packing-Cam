@@ -5,6 +5,7 @@ use crate::config::{
 };
 use crate::db::{record_base_dir, Database, RECOVERED_DIR_NAME};
 use crate::media_server::sanitize_rel_video_path;
+use crate::recorder::{move_sidecar_file, remove_recording_sidecar, SIDECAR_SUFFIX};
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, Utc};
 use std::collections::HashSet;
 use std::fs;
@@ -29,6 +30,8 @@ pub struct CleanupReport {
     pub recovered: usize,
     /// Files in `recovered/` deleted after the retention period.
     pub recovered_expired: usize,
+    /// Orphan `.pcam-meta.json` sidecars and `.pcam-meta-*.tmp` files removed.
+    pub orphan_sidecars_removed: usize,
 }
 
 enum FileRemoval {
@@ -60,7 +63,12 @@ pub fn count_recovered_files(video_dir: &Path) -> usize {
     entries
         .flatten()
         .filter(|e| {
-            fs::symlink_metadata(e.path())
+            let path = e.path();
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if is_sidecar_name(name) || is_orphan_meta_temp_name(name) {
+                return false;
+            }
+            fs::symlink_metadata(&path)
                 .map(|m| m.is_file())
                 .unwrap_or(false)
         })
@@ -95,6 +103,11 @@ pub fn cleanup_expired_videos(
         ..CleanupReport::default()
     };
     if retention_days == 0 {
+        for dir in &candidate_dirs {
+            if dir.exists() {
+                report.orphan_sidecars_removed += cleanup_orphan_sidecars(dir, None);
+            }
+        }
         return Ok(report);
     }
 
@@ -167,7 +180,15 @@ pub fn cleanup_expired_videos(
         }
     }
 
-    report.recovered_expired = cleanup_expired_recovered(video_dir, cutoff_dt.into());
+    let cutoff_sys: SystemTime = cutoff_dt.into();
+    for dir in &candidate_dirs {
+        if dir.exists() {
+            report.orphan_sidecars_removed += cleanup_orphan_sidecars(dir, Some(cutoff_sys));
+        }
+    }
+    let (recovered_expired, recovered_sidecars) = cleanup_expired_recovered(video_dir, cutoff_sys);
+    report.recovered_expired = recovered_expired;
+    report.orphan_sidecars_removed += recovered_sidecars;
     Ok(report)
 }
 
@@ -435,16 +456,28 @@ fn is_orphan_temp_name(name: &str) -> bool {
     name.starts_with(".pcam-") && name.ends_with(".tmp.mp4")
 }
 
+fn is_sidecar_name(name: &str) -> bool {
+    name.ends_with(SIDECAR_SUFFIX) && name.len() > SIDECAR_SUFFIX.len()
+}
+
+fn is_orphan_meta_temp_name(name: &str) -> bool {
+    name.starts_with(".pcam-meta-") && name.ends_with(".tmp")
+}
+
 /// Moves `.pcam-*.tmp.mp4` files untouched for over an hour (left by a crash, power
 /// loss, or a failed rename) into `<video_dir>/recovered/` instead of deleting them.
+/// Also moves any matching `<stem>.pcam-meta.json` sidecar alongside it (T31).
 /// A temp file that is still being written is locked by the encoder and cannot be moved.
 fn recover_orphan_temps(video_dir: &Path) -> usize {
+    let Ok(canon_base) = fs::canonicalize(video_dir) else {
+        return 0;
+    };
     let mut found = Vec::new();
-    collect_orphan_temps(video_dir, 0, &mut found);
+    collect_orphan_temps(&canon_base, 0, &mut found);
     if found.is_empty() {
         return 0;
     }
-    let target_dir = video_dir.join(RECOVERED_DIR_NAME);
+    let target_dir = canon_base.join(RECOVERED_DIR_NAME);
     if fs::create_dir_all(&target_dir).is_err() {
         return 0;
     }
@@ -460,13 +493,107 @@ fn recover_orphan_temps(video_dir: &Path) -> usize {
             })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "clip".to_string());
+        let src_sidecar = path.with_file_name(format!("{stem}{SIDECAR_SUFFIX}"));
         let target = unique_recovered_path(&target_dir, &format!("{stem}.partial"));
         if rename_with_retry(&path, &target).is_ok() {
+            if is_contained_regular_file(&canon_base, &src_sidecar) {
+                move_sidecar_file(&src_sidecar, &target);
+            }
+            prune_empty_date_dirs(&canon_base, &path);
             tracing::warn!("moved abandoned recording {:?} to {:?}", path, target);
             moved += 1;
         }
     }
     moved
+}
+
+/// Removes orphan `.pcam-meta.json` sidecars (no matching `.mp4` or older than retention)
+/// and stale `.pcam-meta-*.tmp` files, then prunes any emptied date folders (T31).
+fn cleanup_orphan_sidecars(video_dir: &Path, retention_cutoff: Option<SystemTime>) -> usize {
+    let Ok(canon_base) = fs::canonicalize(video_dir) else {
+        return 0;
+    };
+    let mut candidates = Vec::new();
+    collect_orphan_sidecars(&canon_base, 0, retention_cutoff, &mut candidates);
+    let mut removed = 0usize;
+    for path in candidates {
+        if is_contained_regular_file(&canon_base, &path) && fs::remove_file(&path).is_ok() {
+            prune_empty_date_dirs(&canon_base, &path);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn collect_orphan_sidecars(
+    dir: &Path,
+    depth: usize,
+    retention_cutoff: Option<SystemTime>,
+    out: &mut Vec<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let is_recovered = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.eq_ignore_ascii_case(RECOVERED_DIR_NAME))
+                .unwrap_or(false);
+            if depth < MAX_TEMP_WALK_DEPTH && !is_recovered {
+                collect_orphan_sidecars(&path, depth + 1, retention_cutoff, out);
+            }
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age_over_grace = now
+            .duration_since(modified)
+            .map(|age| age > ORPHAN_TEMP_MAX_AGE)
+            .unwrap_or(false);
+        let expired = retention_cutoff.is_some_and(|cutoff| modified < cutoff);
+
+        if is_orphan_meta_temp_name(name) {
+            if age_over_grace || expired {
+                out.push(path);
+            }
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(SIDECAR_SUFFIX) {
+            if stem.is_empty() {
+                continue;
+            }
+            if expired {
+                out.push(path);
+                continue;
+            }
+            if age_over_grace {
+                let matching_mp4 = path.with_file_name(format!("{stem}.mp4"));
+                let matching_tmp = path.with_file_name(format!(".pcam-{stem}.tmp.mp4"));
+                if fs::symlink_metadata(&matching_mp4).is_err()
+                    && fs::symlink_metadata(&matching_tmp).is_err()
+                {
+                    out.push(path);
+                }
+            }
+        }
+    }
 }
 
 fn collect_orphan_temps(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -513,13 +640,16 @@ fn collect_orphan_temps(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Applies the normal retention period to files in `recovered/` (by modification time).
-fn cleanup_expired_recovered(video_dir: &Path, cutoff: SystemTime) -> usize {
+/// Applies the normal retention period to files in `recovered/` (by modification time),
+/// and cleans up sidecars / `.pcam-meta-*.tmp` files in `recovered/` (T31).
+fn cleanup_expired_recovered(video_dir: &Path, cutoff: SystemTime) -> (usize, usize) {
     let dir = video_dir.join(RECOVERED_DIR_NAME);
     let Ok(entries) = fs::read_dir(&dir) else {
-        return 0;
+        return (0, 0);
     };
-    let mut removed = 0usize;
+    let now = SystemTime::now();
+    let mut removed_mp4 = 0usize;
+    let mut removed_sidecars = 0usize;
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -528,6 +658,9 @@ fn cleanup_expired_recovered(video_dir: &Path, cutoff: SystemTime) -> usize {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
         let is_mp4 = path
             .extension()
             .and_then(|s| s.to_str())
@@ -535,10 +668,33 @@ fn cleanup_expired_recovered(video_dir: &Path, cutoff: SystemTime) -> usize {
             .unwrap_or(false);
         let expired = meta.modified().map(|m| m < cutoff).unwrap_or(false);
         if is_mp4 && expired && fs::remove_file(&path).is_ok() {
-            removed += 1;
+            remove_recording_sidecar(&path);
+            removed_mp4 += 1;
+            continue;
+        }
+        let age_over_grace = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|age| age > ORPHAN_TEMP_MAX_AGE)
+            .unwrap_or(false);
+        if is_orphan_meta_temp_name(name) && (expired || age_over_grace) {
+            if fs::remove_file(&path).is_ok() {
+                removed_sidecars += 1;
+            }
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(SIDECAR_SUFFIX) {
+            if !stem.is_empty() {
+                let matching_mp4 = path.with_file_name(format!("{stem}.mp4"));
+                let no_mp4 = fs::symlink_metadata(&matching_mp4).is_err();
+                if (expired || (no_mp4 && age_over_grace)) && fs::remove_file(&path).is_ok() {
+                    removed_sidecars += 1;
+                }
+            }
         }
     }
-    removed
+    (removed_mp4, removed_sidecars)
 }
 
 pub fn spawn_retention_task(
@@ -1037,6 +1193,150 @@ mod tests {
 
         assert_eq!(removed, 1);
         assert_eq!(db.list_videos("", 10, 0).unwrap().len(), 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orphan_temp_moves_matching_sidecar_to_recovered_and_does_not_double_count() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-tmp-sidecar-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let day = root.join("2026").join("11").join("27");
+        fs::create_dir_all(&day).unwrap();
+
+        let stem = "2026-11-27_10-00-00_ORD-1_abcd1234";
+        let old_tmp = day.join(format!(".pcam-{stem}.tmp.mp4"));
+        let sidecar = day.join(format!("{stem}.pcam-meta.json"));
+        fs::write(&old_tmp, b"partial-mp4").unwrap();
+        fs::write(&sidecar, br#"{"order_code":"ORD#1","operator":"op","station":"st","started_at":"2026-11-27T03:00:00Z"}"#).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&old_tmp)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+            .unwrap();
+
+        assert_eq!(recover_orphan_temps(&root), 1);
+        assert!(!old_tmp.exists());
+        assert!(!sidecar.exists());
+        assert!(
+            !root.join("2026").exists(),
+            "empty date folders should be pruned after moving orphan temp + sidecar"
+        );
+
+        let recovered_mp4 = root.join(RECOVERED_DIR_NAME).join(format!("{stem}.partial.mp4"));
+        let recovered_sidecar = root
+            .join(RECOVERED_DIR_NAME)
+            .join(format!("{stem}.partial.pcam-meta.json"));
+        assert!(recovered_mp4.is_file());
+        assert!(recovered_sidecar.is_file());
+        assert_eq!(count_recovered_files(&root), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_removes_orphan_and_expired_sidecars_and_meta_temps_and_prunes_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-ret-sidecar-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let videos_dir = root.join("videos");
+        let empty_day = videos_dir.join("2026-12_December").join("2026-12-01");
+        let active_day = videos_dir.join("2026-12_December").join("2026-12-05");
+        let recovered_dir = videos_dir.join(RECOVERED_DIR_NAME);
+        fs::create_dir_all(&empty_day).unwrap();
+        fs::create_dir_all(&active_day).unwrap();
+        fs::create_dir_all(&recovered_dir).unwrap();
+
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let forty_days_ago = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+
+        // 1. Orphan sidecar (no .mp4, no .tmp.mp4, older than 1h) + stale .pcam-meta-*.tmp in empty_day.
+        let orphan_sidecar = empty_day.join("orphan.pcam-meta.json");
+        let stale_meta_tmp = empty_day.join(".pcam-meta-1234abcd.tmp");
+        fs::write(&orphan_sidecar, b"{}").unwrap();
+        fs::write(&stale_meta_tmp, b"{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&orphan_sidecar)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_meta_tmp)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        // 2. Live sidecar whose recording .tmp.mp4 is currently active (fresh) -> MUST BE KEPT.
+        let live_tmp = active_day.join(".pcam-live.tmp.mp4");
+        let live_sidecar = active_day.join("live.pcam-meta.json");
+        fs::write(&live_tmp, b"recording").unwrap();
+        fs::write(&live_sidecar, b"{}").unwrap();
+
+        // 3. Fresh sidecar with matching keep.mp4 -> MUST BE KEPT.
+        let keep_mp4 = active_day.join("keep.mp4");
+        let keep_sidecar = active_day.join("keep.pcam-meta.json");
+        fs::write(&keep_mp4, b"mp4").unwrap();
+        fs::write(&keep_sidecar, b"{}").unwrap();
+
+        // 4. Expired sidecar (older than retention) -> MUST BE REMOVED so PII doesn't outlive retention.
+        let expired_sidecar = active_day.join("very-old.pcam-meta.json");
+        fs::write(&expired_sidecar, b"{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&expired_sidecar)
+            .unwrap()
+            .set_modified(forty_days_ago)
+            .unwrap();
+
+        // 5. Expired clip + sidecar in recovered/ + orphan sidecar in recovered/.
+        let rec_old_mp4 = recovered_dir.join("old.incomplete.mp4");
+        let rec_old_sidecar = recovered_dir.join("old.incomplete.pcam-meta.json");
+        let rec_orphan_sidecar = recovered_dir.join("gone.incomplete.pcam-meta.json");
+        fs::write(&rec_old_mp4, b"old-partial").unwrap();
+        fs::write(&rec_old_sidecar, b"{}").unwrap();
+        fs::write(&rec_orphan_sidecar, b"{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&rec_old_mp4)
+            .unwrap()
+            .set_modified(forty_days_ago)
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&rec_orphan_sidecar)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let report = cleanup_expired_videos(&db, &videos_dir, 30).unwrap();
+
+        assert!(!orphan_sidecar.exists());
+        assert!(!stale_meta_tmp.exists());
+        assert!(
+            !empty_day.exists(),
+            "empty date folder should be deleted after orphan sidecar cleanup"
+        );
+        assert!(live_tmp.exists());
+        assert!(live_sidecar.exists());
+        assert!(keep_mp4.exists());
+        assert!(keep_sidecar.exists());
+        assert!(!expired_sidecar.exists());
+        assert!(!rec_old_mp4.exists());
+        assert!(!rec_old_sidecar.exists());
+        assert!(!rec_orphan_sidecar.exists());
+        assert_eq!(report.recovered_expired, 1);
+        assert_eq!(report.orphan_sidecars_removed, 4);
 
         let _ = fs::remove_dir_all(&root);
     }

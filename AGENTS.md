@@ -13,7 +13,7 @@
 ## สแตก
 
 - Frontend: React 19 + Vite 7 + `@tauri-apps/api` v2 (`withGlobalTauri: false`, Strict CSP)
-- Desktop / Backend: Rust + Tauri v2 + Windows Media Foundation (`IMFSinkWriter`)
+- Desktop / Backend: Rust + Tauri v2 + Windows Media Foundation (`IMFSinkWriter`) + custom `updater.rs` (Ed25519 + SHA-256 + optional Authenticode; ไม่ได้ใช้ `tauri-plugin-updater`)
 - Metadata DB: SQLite (`rusqlite` bundled) + SHA-256 integrity hash
 - Local Media Stream: `axum` ฟังเฉพาะ `127.0.0.1:0` พร้อม random per-session token และ Range `206`
 - ตัดส่วน Web-only server / Node API / EFLOW reverse proxy (`server/`) ออกทั้งหมด
@@ -30,7 +30,7 @@
 
 ```text
 Tauri WebView2 [React + Vite]
-   ├── Tauri IPC (AppManifest + capability) ──▶ Rust Backend [commands / recorder / SQLite] ──▶ video_dir/YYYY/MM/DD/*.mp4
+   ├── Tauri IPC (AppManifest + capability) ──▶ Rust Backend [commands / recorder / SQLite] ──▶ video_dir/YYYY-MM_<Month>/YYYY-MM-DD/*.mp4 (อ่านคลิปเก่า YYYY/MM/DD ได้)
    ├── HTTP/Range (127.0.0.1 + token) ────────▶ Local Media Server [axum MJPEG + MP4]
    └── Multi-WebView / Sandboxed HTTPS ───────▶ หน้าต่างเว็บงาน (unprivileged, https:// only)
 ```

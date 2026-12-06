@@ -16,40 +16,71 @@ export function describeAutoStopReason(reason) {
 
 const RECORD_SIGNATURES = {
   valid: {
+    status: 'valid',
     ok: true,
     blocksExport: false,
     tone: 'success',
+    badgeLabel: 'ลายเซ็นถูกต้อง',
     text: 'ข้อมูลคลิปในฐานข้อมูลไม่ถูกแก้ไขนอกโปรแกรม (ลายเซ็นถูกต้อง)',
   },
   invalid: {
+    status: 'invalid',
     ok: false,
     blocksExport: true,
     tone: 'error',
+    badgeLabel: 'ลายเซ็นไม่ถูกต้อง (ห้ามส่งออก)',
     text: 'คำเตือน: ข้อมูลคลิปในฐานข้อมูลถูกแก้ไขนอกโปรแกรมหรือลายเซ็นไม่ถูกต้อง — ระบบไม่อนุญาตให้ส่งออกคลิปนี้',
   },
   unsigned: {
+    status: 'unsigned',
     ok: true,
     blocksExport: false,
     tone: 'info',
+    badgeLabel: 'ก่อนระบบลงนาม',
     text: 'คลิปรุ่นเก่าที่บันทึกก่อนเปิดใช้ระบบลงนามข้อมูล (ก่อนจุดเริ่มลงนาม)',
   },
   unverifiable: {
+    status: 'unverifiable',
     ok: false,
     blocksExport: false,
     tone: 'warning',
-    text: 'ตรวจลายเซ็นไม่ได้ เนื่องจากไม่พบกุญแจเดิมในชุดกุญแจลงนาม (ดู audit log หัวข้อ key_rotated)',
+    badgeLabel: 'ตรวจลายเซ็นไม่ได้ (ส่งออกได้)',
+    text: 'ตรวจลายเซ็นไม่ได้ เนื่องจากไม่พบกุญแจเดิมในชุดกุญแจลงนาม (ดู audit log หัวข้อ key_rotated) — สามารถส่งออกได้หาก SHA-256 ถูกต้อง',
   },
 }
 
 export function describeRecordSignature(status) {
+  const key = typeof status === 'string' ? status.trim().toLowerCase() : ''
   return (
-    RECORD_SIGNATURES[status] ?? {
+    RECORD_SIGNATURES[key] ?? {
+      status: 'unknown',
       ok: false,
       blocksExport: false,
       tone: 'warning',
+      badgeLabel: 'ไม่ทราบสถานะลายเซ็น',
       text: 'ไม่ทราบสถานะลายเซ็นของข้อมูลคลิป',
     }
   )
+}
+
+const VIDEO_ORIGINS = {
+  reconciled: {
+    kind: 'reconciled',
+    label: 'นำเข้าจากไฟล์',
+    tone: 'info',
+    title: 'คลิปที่นำเข้าจากการสแกนไฟล์ในโฟลเดอร์',
+  },
+  legacy: {
+    kind: 'legacy',
+    label: 'รุ่นเก่า',
+    tone: 'neutral',
+    title: 'คลิปรุ่นเก่าก่อนระบบบันทึกที่มา',
+  },
+}
+
+export function describeVideoOrigin(origin) {
+  const key = typeof origin === 'string' ? origin.trim().toLowerCase() : ''
+  return VIDEO_ORIGINS[key] ?? null
 }
 
 export function describeAuditStatus(status) {

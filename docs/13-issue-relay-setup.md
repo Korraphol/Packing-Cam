@@ -10,12 +10,15 @@
 Packing Cam (Windows Station)
   │  POST https://<your-worker>.workers.dev/v1/report
   │  Header: X-Packing-Cam-Key (ถ้าเปิดใช้ INTAKE_KEY)
+  │  Body: schemaVersion=1, kind, title, body, comments, labels, appVersion, reportId (ข้อความ/log เท่านั้น — ไม่มีรูปแนบ)
   ▼
 Cloudflare Worker (`relay/cloudflare-worker`)
   ├─ ตรวจ X-Packing-Cam-Key แบบ constant-time (ถ้าตั้ง INTAKE_KEY)
-  ├─ จำกัดอัตราการส่งต่อ IP (ค่าเริ่มต้น 5 ครั้ง / 10 นาที)
+  ├─ จำกัดอัตราการส่งต่อ IP / IPv6 /64 (RATE_LIMITER binding หรือ in-memory fallback) + เพดานรวมต่อวัน (`DAILY_REPORT_LIMIT`, ค่าเริ่มต้น 100/UTC day)
+  ├─ กันส่งซ้ำด้วย `reportId` (idempotency LRU + optional `RELAY_STATE` KV คืน HTTP 200 `{ ok: true, ..., deduplicated: true }`)
   ├─ ตรวจขนาด body <= 256 KB, JSON Schema v1 และกรอง labels ตาม allowlist
-  ├─ ล็อกปลายทาง repo บนฝั่งเซิร์ฟเวอร์ (`GITHUB_REPO`)
+  ├─ ทำให้ Markdown ปลอดภัย (`neutralizeMarkdown`: `@\u200B`, `#\u200B123`, defang URL `hxxp(s)://`) + แนบแบนเนอร์ผู้ส่งที่ไม่ได้ยืนยันตัวตน
+  ├─ ล็อกปลายทาง repo บนฝั่งเซิร์ฟเวอร์ (`GITHUB_REPO`) และรับรองสิทธิ์ด้วย **GitHub App** (แนะนำ — โพสต์ในนาม bot) หรือ `GITHUB_TOKEN` (fallback)
   │  POST https://api.github.com/repos/Korraphol/Packing-Cam/issues (+ comments)
   ▼
 GitHub Issues (`Korraphol/Packing-Cam`)
@@ -36,18 +39,20 @@ GitHub Issues (`Korraphol/Packing-Cam`)
 
 ---
 
-## ขั้นตอนที่ 1: เตรียม GitHub Repository และสร้าง Fine-Grained Token
+## ขั้นตอนที่ 1: เตรียม GitHub Repository และตัวตนสำหรับสร้าง Issue (GitHub App หรือ Fine-Grained Token)
 
 1. ตรวจสอบว่า repository `Korraphol/Packing-Cam` เปิดใช้งาน Issues แล้ว:
    - ไปที่ **GitHub Repo → Settings → General → Features** → ติ๊กเปิด **Issues**
-2. สร้าง **Fine-grained Personal Access Token** ที่ https://github.com/settings/personal-access-tokens/new
-   - **Token name:** เช่น `packing-cam-issue-relay`
-   - **Expiration:** เลือกอายุตามนโยบาย (เช่น 90 วัน หรือ 1 ปี และตั้งปฏิทินเตือนเพื่อหมุนเวียน token)
-   - **Repository access:** เลือก **Only select repositories** → เลือกเฉพาะ **`Korraphol/Packing-Cam`**
-   - **Permissions → Repository permissions:**
-     - **Issues:** เลือก **Read and write**
-     - *(Metadata: Read-only จะถูกเลือกให้อัตโนมัติ — ไม่ต้องให้สิทธิ์อื่นเพิ่มเติม)*
-3. กด **Generate token** แล้วคัดลอกเก็บไว้ชั่วคราวสำหรับใส่ใน Cloudflare Secret (ห้าม commit หรือจดลงในไฟล์ repo เด็ดขาด)
+2. เลือกวิธีรับรองสิทธิ์ (Worker รองรับ 2 แบบ โดยจะเลือก **GitHub App** ก่อนอัตโนมัติเมื่อกำหนดค่าครบทั้ง 3 ตัว):
+   - **วิธี A (แนะนำ): GitHub App** — โพสต์ Issue ในนามบอท (`app[bot]`) ไม่ใช้บัญชีส่วนตัวของเจ้าของ:
+     1. สร้าง GitHub App (เช่น `packing-cam-issue-relay`) โดยให้สิทธิ์ Repository permissions → **Issues: Read and write** เท่านั้น และติดตั้งลงใน repo `Korraphol/Packing-Cam`
+     2. จด **App ID** (`GITHUB_APP_ID`), **Installation ID** (`GITHUB_APP_INSTALLATION_ID` จาก URL หลังติดตั้ง) และดาวน์โหลด Private Key (แปลงเป็น PKCS#8 PEM สำหรับ `GITHUB_APP_PRIVATE_KEY` — Worker เซ็น RS256 JWT ด้วย Web Crypto และแลก installation access token พร้อม cache ให้อัตโนมัติ)
+   - **วิธี B (Fallback): Fine-grained Personal Access Token** ที่ https://github.com/settings/personal-access-tokens/new
+     - **Token name:** เช่น `packing-cam-issue-relay`
+     - **Expiration:** เลือกอายุตามนโยบาย (เช่น 90 วัน หรือ 1 ปี และตั้งปฏิทินเตือนเพื่อหมุนเวียน token)
+     - **Repository access:** เลือก **Only select repositories** → เลือกเฉพาะ **`Korraphol/Packing-Cam`**
+     - **Permissions → Repository permissions:** **Issues: Read and write** (Metadata: Read-only ถูกเลือกให้อัตโนมัติ)
+3. เก็บ credential ไว้ชั่วคราวสำหรับใส่เป็น Cloudflare Secret ในขั้นตอนถัดไป (ห้าม commit หรือจดลงในไฟล์ repo เด็ดขาด)
 
 ---
 
@@ -66,10 +71,14 @@ compatibility_date = "2026-01-01"
 GITHUB_REPO = "Korraphol/Packing-Cam"
 RATE_LIMIT_MAX = "5"
 RATE_LIMIT_WINDOW_SEC = "600"
+RATE_LIMITER_WINDOW_SEC = "60"
+DAILY_REPORT_LIMIT = "100"
 ```
 
 - หากต้องการส่งรายงานไปที่ repository อื่น ให้แก้เฉพาะค่า `GITHUB_REPO = "owner/repo"` (ค่านี้ถูกล็อกฝั่ง Worker เพื่อไม่ให้ผู้ส่งเปลี่ยนปลายทางเองได้)
-- ห้ามใส่ `GITHUB_TOKEN` หรือ `INTAKE_KEY` ลงใน `wrangler.toml`
+- `DAILY_REPORT_LIMIT` กำหนดเพดานรวมต่อวัน UTC ข้ามทุก IP (ค่าเริ่มต้น `100`) และ `RATE_LIMITER_WINDOW_SEC` กำหนดค่า `Retry-After` เมื่อใช้ native `RATE_LIMITER` binding
+- Worker **ไม่มี** ระบบรับ/เก็บภาพแนบ (`ISSUE_ATTACHMENTS` ถูกถอดออกแล้ว) รับเฉพาะข้อความ/log ตาม schema v1
+- ห้ามใส่ `GITHUB_APP_PRIVATE_KEY`, `GITHUB_TOKEN` หรือ `INTAKE_KEY` ลงใน `wrangler.toml`
 
 ### 2.2 รัน Unit Test ของ Worker ก่อน Deploy
 
@@ -97,11 +106,20 @@ cd relay/cloudflare-worker
 npx wrangler login
 ```
 
-ตั้งค่า Secret บังคับ **`GITHUB_TOKEN`** (วาง Fine-Grained Token จากขั้นตอนที่ 1 เมื่อถูกถาม):
+ตั้งค่า Secret ของ GitHub Auth (**เลือกวิธี A หรือ B**):
 
+- **วิธี A (แนะนำ — GitHub App):**
+```bash
+npx wrangler secret put GITHUB_APP_ID
+npx wrangler secret put GITHUB_APP_INSTALLATION_ID
+npx wrangler secret put GITHUB_APP_PRIVATE_KEY
+```
+- **วิธี B (Fallback — PAT):**
 ```bash
 npx wrangler secret put GITHUB_TOKEN
 ```
+
+*(ตัวเลือกเพิ่มเติมสำหรับความต่อเนื่องข้าม isolate)*: หากต้องการเก็บนับเพดานรายวัน (`DAILY_REPORT_LIMIT`) และ idempotency (`reportId`) แบบกระจายข้าม Cloudflare isolate สามารถสร้าง KV namespace `RELAY_STATE` และ uncomment บล็อก `[[kv_namespaces]]` (`binding = "RELAY_STATE"`) ใน `relay/cloudflare-worker/wrangler.toml` ได้ (Worker ไม่เก็บรูปภาพลง KV)
 
 *(แนะนำ — ไม่บังคับ)* สร้างคีย์สุ่ม **`INTAKE_KEY`** เพื่อบังคับให้เฉพาะบิลด์ของ Packing Cam ที่ถือคีย์นี้เท่านั้นที่ส่งผ่าน Relay ได้:
 
@@ -225,11 +243,15 @@ curl -i -X POST \
 
 โดยค่าเริ่มต้น Worker ใช้ **in-memory sliding window** (`RATE_LIMIT_MAX = 5`, `RATE_LIMIT_WINDOW_SEC = 600` ต่อ IP) ซึ่งทำงานได้ทันทีบน Free Tier โดยไม่ต้องสร้าง resource เพิ่ม หากบัญชี Cloudflare ของคุณเปิดใช้งาน **Workers Rate Limiting Binding** สามารถ uncomment บล็อก `[[unsafe.bindings]]` ใน `relay/cloudflare-worker/wrangler.toml` แล้วรัน `npx wrangler deploy` ซ้ำ เพื่อให้จำกัดอัตราข้าม isolate ได้ทันที
 
-### การหมุนเวียน (Rotate) `GITHUB_TOKEN`
+### การหมุนเวียน (Rotate) Secret ของ GitHub
 
-1. สร้าง Fine-Grained PAT ใหม่บน GitHub (สิทธิ์ `Issues: Read and write` เฉพาะ repo `Korraphol/Packing-Cam`)
-2. รัน `npx wrangler secret put GITHUB_TOKEN` ใน `relay/cloudflare-worker/` (มีผลทันทีโดยไม่ต้องออก build แอปใหม่!)
-3. ยกเลิก (Revoke) Token เดิมบน GitHub
+- **กรณีใช้ GitHub App:** สร้าง Private Key ใหม่ในหน้าตั้งค่า GitHub App แล้วรัน `npx wrangler secret put GITHUB_APP_PRIVATE_KEY` จากนั้นลบ key เก่าใน GitHub App
+- **กรณีใช้ `GITHUB_TOKEN` (PAT):**
+  1. สร้าง Fine-Grained PAT ใหม่บน GitHub (สิทธิ์ `Issues: Read and write` เฉพาะ repo `Korraphol/Packing-Cam`)
+  2. รัน `npx wrangler secret put GITHUB_TOKEN` ใน `relay/cloudflare-worker/` (มีผลทันทีโดยไม่ต้องออก build แอปใหม่!)
+  3. ยกเลิก (Revoke) Token เดิมบน GitHub
+
+*(หมายเหตุ: Worker จะ retry สร้าง Issue โดยไม่ใส่ labels เฉพาะกรณีที่ GitHub ตอบ `422` หรือ `403` ที่เกี่ยวกับสิทธิ์/label validation เท่านั้น — จะไม่ retry เมื่อโดน rate-limit, abuse หรือ token หมดอายุ)*
 
 ### ตารางรหัสข้อผิดพลาดที่พบบ่อย
 

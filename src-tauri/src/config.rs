@@ -138,6 +138,17 @@ fn backup_bad_config(config_path: &Path) {
 }
 
 impl AppConfig {
+    /// Returns `true` when `config.json` could not be read or stated at startup and
+    /// defaults are in effect (blocking `save()` and recording to prevent misrouting clips).
+    pub fn is_load_degraded(&self) -> bool {
+        self.load_degraded
+    }
+
+    /// Returns the read/stat failure details when [`Self::is_load_degraded`] is `true`.
+    pub fn load_degraded_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
     pub fn load() -> Self {
         let (config_dir, data_dir) = resolve_app_dirs();
         Self::load_from_paths(&config_dir, &data_dir)
@@ -1762,7 +1773,9 @@ mod tests {
         );
         assert_eq!(read_attempts, 4);
         assert!(degraded.load_degraded);
+        assert!(degraded.is_load_degraded());
         assert!(degraded.load_error.is_some());
+        assert!(degraded.load_degraded_error().is_some());
         // Must NOT back up as corrupt JSON when read failed.
         assert!(!root.join("config.json.bad").exists());
 
@@ -1790,6 +1803,8 @@ mod tests {
         );
         assert_eq!(stat_attempts, 3);
         assert!(stat_degraded.load_degraded);
+        assert!(stat_degraded.is_load_degraded());
+        assert!(stat_degraded.load_degraded_error().is_some());
         assert!(stat_degraded.save_to(&cfg_path).is_err());
 
         let _ = fs::remove_dir_all(&root);
@@ -1810,6 +1825,8 @@ mod tests {
 
         let mut cfg = AppConfig::load_from(&cfg_path, &data_dir);
         assert!(!cfg.load_degraded);
+        assert!(!cfg.is_load_degraded());
+        assert!(cfg.load_degraded_error().is_none());
         assert!(root.join("config.json.bad").exists());
         cfg.retention_days = 15;
         cfg.save_to(&cfg_path).unwrap();

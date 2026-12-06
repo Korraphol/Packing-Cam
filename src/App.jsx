@@ -43,7 +43,7 @@ import {
 import {
   HEARTBEAT_INTERVAL_MS,
   buildReportContext,
-  canAutoOpenReport,
+  describeReportKind,
   isIgnorableUiError,
   mergeIncidents,
   normalizeUiError,
@@ -136,12 +136,14 @@ export default function App() {
   const [settingsFocus, setSettingsFocus] = useState('')
   const [runtimeInfo, setRuntimeInfo] = useState(null)
   const [runtimeLoaded, setRuntimeLoaded] = useState(false)
+  const [runtimeLoadError, setRuntimeLoadError] = useState('')
   const [cameraSource, setCameraSourceState] = useState('usb')
   const [cctvUrl, setCctvUrl] = useState('')
   const [licenseOpen, setLicenseOpen] = useState(false)
   const [reportDialog, setReportDialog] = useState({ open: false, kind: 'manual', incidents: [], auto: false })
   const [pendingIncidents, setPendingIncidents] = useState([])
   const [snoozedIncidentIds, setSnoozedIncidentIds] = useState(() => new Set())
+  const [incidentBannerDismissed, setIncidentBannerDismissed] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [devices, setDevices] = useState([])
   const [deviceId, setDeviceId] = useState(initialSettings.deviceId)
@@ -199,6 +201,12 @@ export default function App() {
   const scanInputRef = useRef(null)
   const cameraQueueRef = useRef(Promise.resolve())
   const reconnectAttemptsRef = useRef(0)
+  const reconnectingRef = useRef(false)
+  const cameraAttemptSeqRef = useRef(0)
+  const runtimeLoadedRef = useRef(false)
+  const runtimeRetryTimerRef = useRef(null)
+  const runtimeRetryAttemptRef = useRef(0)
+  const loadedCountRef = useRef(0)
 
   const controllerRef = useRef(null)
   const [scanState, setScanState] = useState(() => ({
@@ -272,6 +280,7 @@ export default function App() {
       .then((items) => {
         if (!cancelled && Array.isArray(items) && items.length) {
           setPendingIncidents((prev) => mergeIncidents(prev, items))
+          setIncidentBannerDismissed(false)
         }
       })
       .catch(() => {})
@@ -281,7 +290,10 @@ export default function App() {
       if (isIgnorableUiError(message)) return
       recordUiError(message, stack, source)
         .then((incident) => {
-          if (incident) setPendingIncidents((prev) => mergeIncidents(prev, [incident]))
+          if (incident) {
+            setPendingIncidents((prev) => mergeIncidents(prev, [incident]))
+            setIncidentBannerDismissed(false)
+          }
         })
         .catch(() => {})
     }
@@ -306,28 +318,23 @@ export default function App() {
     }
   }, [])
 
-  // Pop the report dialog up by itself only when it cannot swallow barcode scans.
-  useEffect(() => {
-    const waiting = unsnoozedIncidents(pendingIncidents, snoozedIncidentIds)
-    if (reportDialog.open && reportDialog.auto) {
-      // New incidents while the auto dialog is up: show them in the same dialog.
-      const signature = (list) => list.map((item) => `${item.id}:${item.summary}`).join('|')
-      if (signature(waiting) !== signature(reportDialog.incidents)) {
-        setReportDialog((prev) => ({ ...prev, kind: primaryIncidentKind(waiting), incidents: waiting }))
-      }
-      return
-    }
-    if (
-      waiting.length > 0 &&
-      canAutoOpenReport({ busy: busyRecording || updating, dialogOpen: reportDialog.open, otherModalOpen: licenseOpen })
-    ) {
-      setReportDialog({ open: true, kind: primaryIncidentKind(waiting), incidents: waiting, auto: true })
-    }
-  }, [pendingIncidents, snoozedIncidentIds, busyRecording, updating, licenseOpen, reportDialog])
+  // T9: NEVER auto-open ReportIssueDialog modal while on station tab or scanning;
+  // incidents remain in state and are surfaced via non-intrusive InfoBar + NavRail badge.
+  const waitingIncidents = unsnoozedIncidents(pendingIncidents, snoozedIncidentIds)
 
-  function openManualReport() {
+  function openManualReport(incidentsToShow = null) {
     setLicenseOpen(false)
-    setReportDialog({ open: true, kind: 'manual', incidents: [], auto: false })
+    const list = Array.isArray(incidentsToShow)
+      ? incidentsToShow
+      : waitingIncidents.length > 0
+        ? waitingIncidents
+        : pendingIncidents
+    setReportDialog({
+      open: true,
+      kind: list.length > 0 ? primaryIncidentKind(list) : 'manual',
+      incidents: list,
+      auto: false,
+    })
   }
 
   function closeReportDialog(outcome) {
@@ -397,10 +404,16 @@ export default function App() {
     }
   }, [])
 
-  async function refreshRuntimeInfo() {
+  async function refreshRuntimeInfo({ retryOnStartupFailure = false } = {}) {
     const requestEpoch = controller.getSyncEpoch()
     try {
       const info = await getRuntimeInfo()
+      if (runtimeRetryTimerRef.current) {
+        clearTimeout(runtimeRetryTimerRef.current)
+        runtimeRetryTimerRef.current = null
+      }
+      runtimeRetryAttemptRef.current = 0
+      setRuntimeLoadError('')
       setRuntimeInfo(info)
       setCameraSourceState(info.cameraSource === 'cctv' ? 'cctv' : 'usb')
       setCctvUrl(info.cctvUrl || '')
@@ -435,15 +448,33 @@ export default function App() {
           setWorkUrl('')
         }
       }
-    } catch {
-      // Runtime info will be retried when needed.
-    } finally {
+      runtimeLoadedRef.current = true
       setRuntimeLoaded(true)
+    } catch (err) {
+      // T43: Never fall back to USB camera if startup get_runtime_info failed; retry with backoff.
+      if (!runtimeLoadedRef.current) {
+        setRuntimeLoadError(err?.message || String(err || 'ไม่สามารถโหลดข้อมูลระบบได้'))
+        if (retryOnStartupFailure && !runtimeRetryTimerRef.current) {
+          const attempt = runtimeRetryAttemptRef.current
+          runtimeRetryAttemptRef.current = attempt + 1
+          const delayMs = Math.min(15_000, 1000 * 2 ** Math.min(attempt, 4))
+          runtimeRetryTimerRef.current = setTimeout(() => {
+            runtimeRetryTimerRef.current = null
+            void refreshRuntimeInfoRef.current?.({ retryOnStartupFailure: true })
+          }, delayMs)
+        }
+      }
     }
   }
 
   useEffect(() => {
-    void refreshRuntimeInfo()
+    void refreshRuntimeInfo({ retryOnStartupFailure: true })
+    return () => {
+      if (runtimeRetryTimerRef.current) {
+        clearTimeout(runtimeRetryTimerRef.current)
+        runtimeRetryTimerRef.current = null
+      }
+    }
   }, [])
 
   useEffect(() => {
@@ -538,6 +569,16 @@ export default function App() {
       )
     })
 
+    // T14: Immediate notification that capture stopped before slow hash+DB persist finishes.
+    subscribe('recording-stopped', (event) => {
+      const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
+      const reasonText = payload.reason ? describeAutoStopReason(payload.reason) : ''
+      controller.handleRecordingStoppedEarly({
+        reasonText,
+        order: payload.order ?? '',
+      })
+    })
+
     // The backend stopped the clip by itself (time limit, low disk, camera lost).
     subscribe('recording-auto-stopped', (event) => {
       const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
@@ -546,8 +587,22 @@ export default function App() {
         reasonText,
         video: payload.video ?? null,
         error: payload.error ?? '',
+        order: payload.order ?? '',
       })
       navigate('station')
+      void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
+      void refreshRuntimeInfoRef.current?.()
+    })
+
+    // T33: Timed-out stop_recording finished saving in background without disturbing active clip.
+    subscribe('recording-finalize-late', (event) => {
+      const payload = event.payload && typeof event.payload === 'object' ? event.payload : {}
+      const reasonText = payload.reason ? describeAutoStopReason(payload.reason) : ''
+      controller.handleLateFinalize({
+        reasonText,
+        video: payload.video ?? null,
+        error: payload.error ?? '',
+      })
       void refreshAllListsRef.current?.({ silent: true, preserveCount: true })
       void refreshRuntimeInfoRef.current?.()
     })
@@ -578,6 +633,7 @@ export default function App() {
     subscribe('app-incident', (event) => {
       if (event.payload && typeof event.payload === 'object') {
         setPendingIncidents((prev) => mergeIncidents(prev, [event.payload]))
+        setIncidentBannerDismissed(false)
       }
     })
 
@@ -594,29 +650,60 @@ export default function App() {
       return undefined
     }
     let cancelled = false
+    const attemptId = ++cameraAttemptSeqRef.current
+    reconnectingRef.current = true
+    setReconnecting(true)
 
-    const task = cameraQueueRef.current.then(async () => {
-      if (cancelled || controller.getState().phase === 'recording') return
-      let startedGen = null
-      setReconnecting(true)
-      setReady(false)
-      setError('')
+    const task = cameraQueueRef.current
+      .then(async () => {
+        if (cancelled || controller.getState().phase === 'recording') return
+        let startedGen = null
+        setReady(false)
+        setError('')
 
-      try {
-        const preset = RESOLUTIONS.find((item) => item.id === resolutionId) ?? RESOLUTIONS[1]
+        try {
+          const preset = RESOLUTIONS.find((item) => item.id === resolutionId) ?? RESOLUTIONS[1]
 
-        if (cameraSource === 'cctv') {
-          if (!cctvUrl) {
-            setError('ยังไม่ได้ตั้งค่า URL ของกล้อง CCTV — ไปที่ ตั้งค่า → กล้อง แล้วกด บันทึกและเชื่อมต่อ')
+          if (cameraSource === 'cctv') {
+            if (!cctvUrl) {
+              setError('ยังไม่ได้ตั้งค่า URL ของกล้อง CCTV — ไปที่ ตั้งค่า → กล้อง แล้วกด บันทึกและเชื่อมต่อ')
+              return
+            }
+            const actual = await startNativeCamera({
+              deviceId: '',
+              width: preset.width,
+              height: preset.height,
+              fps,
+              sourceType: 'cctv',
+              cctvUrl,
+            })
+            startedGen = actual.cameraGen ?? null
+            if (cancelled) {
+              void stopNativeCamera(startedGen).catch(() => {})
+              return
+            }
+            setActualVideo({
+              width: actual.width,
+              height: actual.height,
+              frameRate: actual.fps,
+            })
+            setCameraDisconnected(false)
+            reconnectAttemptsRef.current = 0
+            setReady(true)
             return
           }
+
+          const list = await listNativeCameras()
+          if (cancelled) return
+          setDevices(list.map((d) => ({ deviceId: d.id, label: d.label })))
+
           const actual = await startNativeCamera({
-            deviceId: '',
+            deviceId,
             width: preset.width,
             height: preset.height,
             fps,
-            sourceType: 'cctv',
-            cctvUrl,
+            sourceType: 'usb',
+            cctvUrl: '',
           })
           startedGen = actual.cameraGen ?? null
           if (cancelled) {
@@ -627,56 +714,32 @@ export default function App() {
             width: actual.width,
             height: actual.height,
             frameRate: actual.fps,
+            label: actual.deviceLabel || '',
           })
+          if (actual.deviceFallback) {
+            setScanNotice(
+              `ไม่พบกล้องที่เลือกไว้ จึงใช้ "${actual.deviceLabel || 'กล้องตัวแรก'}" แทน — กรุณาตรวจสอบมุมกล้องหรือเลือกกล้องใหม่ใน ตั้งค่า → กล้อง`,
+            )
+          } else if (actual.formatFallback) {
+            setScanNotice(
+              `กล้องไม่รองรับความละเอียด/FPS ที่เลือก จึงปรับเป็น ${actual.width}×${actual.height} ${Math.round(actual.fps)} fps อัตโนมัติ`,
+            )
+          }
           setCameraDisconnected(false)
           reconnectAttemptsRef.current = 0
           setReady(true)
-          return
+        } catch (err) {
+          if (!cancelled) {
+            setError(`เปิดกล้องไม่ได้: ${err.message}`)
+          }
         }
-
-        const list = await listNativeCameras()
-        if (cancelled) return
-        setDevices(list.map((d) => ({ deviceId: d.id, label: d.label })))
-
-        const actual = await startNativeCamera({
-          deviceId,
-          width: preset.width,
-          height: preset.height,
-          fps,
-          sourceType: 'usb',
-          cctvUrl: '',
-        })
-        startedGen = actual.cameraGen ?? null
-        if (cancelled) {
-          void stopNativeCamera(startedGen).catch(() => {})
-          return
+      })
+      .finally(() => {
+        if (attemptId === cameraAttemptSeqRef.current) {
+          reconnectingRef.current = false
+          setReconnecting(false)
         }
-        setActualVideo({
-          width: actual.width,
-          height: actual.height,
-          frameRate: actual.fps,
-          label: actual.deviceLabel || '',
-        })
-        if (actual.deviceFallback) {
-          setScanNotice(
-            `ไม่พบกล้องที่เลือกไว้ จึงใช้ "${actual.deviceLabel || 'กล้องตัวแรก'}" แทน — กรุณาตรวจสอบมุมกล้องหรือเลือกกล้องใหม่ใน ตั้งค่า → กล้อง`,
-          )
-        } else if (actual.formatFallback) {
-          setScanNotice(
-            `กล้องไม่รองรับความละเอียด/FPS ที่เลือก จึงปรับเป็น ${actual.width}×${actual.height} ${Math.round(actual.fps)} fps อัตโนมัติ`,
-          )
-        }
-        setCameraDisconnected(false)
-        reconnectAttemptsRef.current = 0
-        setReady(true)
-      } catch (err) {
-        if (!cancelled) {
-          setError(`เปิดกล้องไม่ได้: ${err.message}`)
-        }
-      } finally {
-        setReconnecting(false)
-      }
-    })
+      })
 
     cameraQueueRef.current = task.catch(() => {})
     return () => {
@@ -689,15 +752,20 @@ export default function App() {
     }
   }, [runtimeLoaded, cameraSource, cctvUrl, deviceId, restartToken, resolutionId, fps])
 
+  // T28 (S91): Never schedule a reconnect timer while an attempt is still in flight;
+  // schedule the next retry only after the current attempt finishes and fails.
   useEffect(() => {
-    if (!cameraDisconnected || busyRecording || ready) return undefined
+    if (!cameraDisconnected || busyRecording || ready || reconnecting || reconnectingRef.current) {
+      return undefined
+    }
     if (reconnectAttemptsRef.current >= 6) return undefined
     const timer = setTimeout(() => {
+      if (reconnectingRef.current) return
       reconnectAttemptsRef.current += 1
       setRestartToken((v) => v + 1)
     }, 5000)
     return () => clearTimeout(timer)
-  }, [cameraDisconnected, busyRecording, ready, restartToken])
+  }, [cameraDisconnected, busyRecording, ready, reconnecting, restartToken])
 
   useEffect(() => {
     if (!recording) {
@@ -793,6 +861,7 @@ export default function App() {
         : items
 
       historyRef.current = nextHistory
+      loadedCountRef.current = nextHistory.length
       setHistory(nextHistory)
       setHistoryHasMore(hasMore)
       setHistoryError('')
@@ -873,7 +942,11 @@ export default function App() {
     refreshInFlightCountRef.current += 1
     lastAutoRefreshAtRef.current = Date.now()
     const limit = preserveCount
-      ? computeRefreshLimit(historyRef.current.length, HISTORY_PAGE_SIZE, HISTORY_MAX_LIMIT)
+      ? computeRefreshLimit(
+          loadedCountRef.current,
+          HISTORY_PAGE_SIZE,
+          Math.max(HISTORY_MAX_LIMIT, loadedCountRef.current),
+        )
       : HISTORY_PAGE_SIZE
     try {
       const [historyRes, recentRes] = await Promise.all([
@@ -1057,7 +1130,9 @@ export default function App() {
     setManualCode('')
     if (raw) {
       const normalized = normalizeScannedCode(raw, { capsLockOn })
-      if (normalized.code) {
+      if (normalized.rejected) {
+        setScanNotice(normalized.warning)
+      } else if (normalized.code) {
         void controller.submitScan(normalized.code, { notice: normalized.warning })
       } else if (normalized.warning) {
         setScanNotice(normalized.warning)
@@ -1148,6 +1223,8 @@ export default function App() {
       cameraDisconnected,
       station,
       operator,
+      activeOrder,
+      queuedOrder: scanState.queuedOrder,
       lastError: error,
       lastNotice: scanNotice,
       updateAvailable: updateInfo?.updateAvailable ? updateInfo.latestVersion : '',
@@ -1159,21 +1236,30 @@ export default function App() {
     })
   }
 
+  const incidentBannerVisible = waitingIncidents.length > 0 && !incidentBannerDismissed
+  const showGlobalBars = Boolean(
+    (view !== 'station' && (busyRecording || error)) ||
+      runtimeInfo?.configLoadDegraded ||
+      (!runtimeLoaded && runtimeLoadError) ||
+      incidentBannerVisible,
+  )
+
   return (
     <div className="app-shell">
       <NavRail
         view={view}
         onNavigate={(next) => navigate(next)}
         recording={busyRecording}
+        reportBadgeCount={waitingIncidents.length}
         resolvedTheme={theme.resolved}
         onToggleTheme={() => theme.setPreference(toggledThemePreference(theme.resolved))}
-        onOpenReport={openManualReport}
+        onOpenReport={() => openManualReport()}
       />
 
       <main className="app-content">
-        {view !== 'station' && (busyRecording || error) && (
+        {showGlobalBars && (
           <div className="global-bars">
-            {busyRecording && (
+            {view !== 'station' && busyRecording && (
               <div className={`recording-bar${saving || starting ? ' is-busy' : ''}`} role="status">
                 <span className="rec-dot" aria-hidden="true" />
                 <span className="recording-bar-text">
@@ -1198,9 +1284,67 @@ export default function App() {
                 </div>
               </div>
             )}
-            {error && (
+            {view !== 'station' && error && (
               <InfoBar tone="error" onDismiss={() => setError('')}>
                 {error}
+              </InfoBar>
+            )}
+            {!runtimeLoaded && runtimeLoadError && (
+              <InfoBar
+                tone="warning"
+                title="กำลังโหลดการตั้งค่าระบบ..."
+                action={
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      if (runtimeRetryTimerRef.current) {
+                        clearTimeout(runtimeRetryTimerRef.current)
+                        runtimeRetryTimerRef.current = null
+                      }
+                      void refreshRuntimeInfo({ retryOnStartupFailure: true })
+                    }}
+                  >
+                    ลองใหม่ทันที
+                  </button>
+                }
+              >
+                {`ไม่สามารถโหลดข้อมูลระบบเริ่มต้น (${runtimeLoadError}) — กำลังลองใหม่และยังไม่เปิดกล้องเพื่อป้องกันเลือกกล้องผิด`}
+              </InfoBar>
+            )}
+            {runtimeInfo?.configLoadDegraded && (
+              <InfoBar
+                tone="warning"
+                title="อ่านไฟล์ config.json ไม่สำเร็จ — อยู่ในโหมดป้องกันการเขียนทับ"
+                action={
+                  view !== 'settings' ? (
+                    <button type="button" className="btn btn-sm" onClick={() => navigate('settings')}>
+                      ไปหน้าตั้งค่า
+                    </button>
+                  ) : null
+                }
+              >
+                {runtimeInfo.configLoadError ||
+                  'โปรแกรมใช้ค่าเริ่มต้นชั่วคราวและระงับการบันทึกคลิปเพื่อป้องกันข้อมูลผิดพลาด กรุณาตรวจสอบไฟล์ config.json แล้วเปิดโปรแกรมใหม่'}
+              </InfoBar>
+            )}
+            {incidentBannerVisible && (
+              <InfoBar
+                tone={describeReportKind(primaryIncidentKind(waitingIncidents)).tone}
+                title={`ตรวจพบเหตุการณ์ผิดปกติ (${waitingIncidents.length} รายการ)`}
+                onDismiss={() => setIncidentBannerDismissed(true)}
+                action={
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => openManualReport(waitingIncidents)}
+                  >
+                    <Icon name="bug" size={14} />
+                    ตรวจสอบ / รายงาน
+                  </button>
+                }
+              >
+                {waitingIncidents[0]?.summary || 'มีบันทึกข้อผิดพลาดรอการรายงาน — กดปุ่มเพื่อดูรายละเอียดและส่งรายงาน'}
               </InfoBar>
             )}
           </div>
@@ -1324,7 +1468,7 @@ export default function App() {
               onVideoDirChanged={() => refreshAllLists({ silent: false, preserveCount: false })}
               onOpenedExternal={handleOpenedExternal}
               onOpenLicense={() => setLicenseOpen(true)}
-              onOpenReport={openManualReport}
+              onOpenReport={() => openManualReport()}
               updateInfo={updateInfo}
               updateChecking={updateChecking}
               updating={updating}
@@ -1370,6 +1514,8 @@ export default function App() {
         issueEndpoint={runtimeInfo?.issueEndpoint || ''}
         repo={runtimeInfo?.issueRepo || ''}
         redact={runtimeInfo?.issueRedact !== false}
+        activeOrder={activeOrder}
+        queuedOrder={scanState.queuedOrder}
         getContext={() => reportContextRef.current()}
         onClose={closeReportDialog}
       />

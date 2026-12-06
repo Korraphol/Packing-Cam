@@ -6,7 +6,14 @@ import {
   previewIssueReport,
   submitIssueReport,
 } from '../lib/api.js'
-import { describeExportResult, describeReportKind, describeSubmitResult } from '../lib/issueReport.js'
+import {
+  PUBLIC_ISSUE_DISCLOSURE_TEXT,
+  canSubmitIssueReport,
+  createReportId,
+  describeExportResult,
+  describeReportKind,
+  describeSubmitResult,
+} from '../lib/issueReport.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
 
@@ -28,6 +35,8 @@ export default function ReportIssueDialog({
   issueEndpoint = '',
   repo = '',
   redact = true,
+  activeOrder = '',
+  queuedOrder = '',
   getContext,
   onClose,
 }) {
@@ -39,11 +48,12 @@ export default function ReportIssueDialog({
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
   const [includeLogs, setIncludeLogs] = useState(true)
+  const [publicConsent, setPublicConsent] = useState(false)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState('')
   const [canFallback, setCanFallback] = useState(false)
   const [result, setResult] = useState(null)
-  const [preview, setPreview] = useState({ open: false, loading: false, text: '', error: '' })
+  const [preview, setPreview] = useState({ open: false, loading: false, payload: null, error: '' })
   const [linkCopied, setLinkCopied] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [exportMessage, setExportMessage] = useState(null)
@@ -55,16 +65,28 @@ export default function ReportIssueDialog({
   const previewReqSeqRef = useRef(0)
   const prevPreviewOpenRef = useRef(false)
   const buildRequestRef = useRef(null)
+  const reportIdRef = useRef('')
   const incidentIds = incidents.map((item) => item.id)
   const incidentKey = incidentIds.join('|')
-  const buildRequest = () => ({
-    kind,
-    title: title.trim() || info.defaultTitle,
-    description: description.trim(),
-    includeLogs,
-    incidentIds,
-    context: typeof getContext === 'function' ? getContext() : {},
-  })
+  const buildRequest = () => {
+    const baseContext = typeof getContext === 'function' ? getContext() : {}
+    const context = {
+      ...baseContext,
+      ...(activeOrder ? { activeOrder } : {}),
+      ...(queuedOrder ? { queuedOrder } : {}),
+    }
+    return {
+      kind,
+      title: title.trim() || info.defaultTitle,
+      description: description.trim(),
+      includeLogs,
+      incidentIds,
+      reportId: reportIdRef.current,
+      ...(activeOrder ? { activeOrder } : {}),
+      ...(queuedOrder ? { queuedOrder } : {}),
+      context,
+    }
+  }
   useLayoutEffect(() => {
     onCloseRef.current = onClose
     busyRef.current = sending || exporting
@@ -75,14 +97,16 @@ export default function ReportIssueDialog({
   // Fresh form every time the dialog opens.
   useEffect(() => {
     if (!open) return
+    reportIdRef.current = createReportId()
     setTitle('')
     setDescription('')
     setIncludeLogs(true)
+    setPublicConsent(false)
     setSending(false)
     setError('')
     setCanFallback(false)
     setResult(null)
-    setPreview({ open: false, loading: false, text: '', error: '' })
+    setPreview({ open: false, loading: false, payload: null, error: '' })
     setLinkCopied(false)
     setExporting(false)
     setExportMessage(null)
@@ -129,14 +153,17 @@ export default function ReportIssueDialog({
       try {
         const res = await previewIssueReport(buildRequestRef.current())
         if (!cancelled && seq === previewReqSeqRef.current) {
+          if (typeof res?.reportId === 'string' && res.reportId) {
+            reportIdRef.current = res.reportId
+          }
           setPreview((prev) =>
-            prev.open ? { open: true, loading: false, text: res.text, error: '' } : prev,
+            prev.open ? { open: true, loading: false, payload: res, error: '' } : prev,
           )
         }
       } catch (err) {
         if (!cancelled && seq === previewReqSeqRef.current) {
           setPreview((prev) =>
-            prev.open ? { open: true, loading: false, text: '', error: err.message } : prev,
+            prev.open ? { open: true, loading: false, payload: null, error: err.message } : prev,
           )
         }
       }
@@ -156,12 +183,12 @@ export default function ReportIssueDialog({
       cancelled = true
       clearTimeout(timer)
     }
-  }, [open, preview.open, result, title, description, includeLogs, kind, incidentKey])
+  }, [open, preview.open, result, title, description, includeLogs, kind, incidentKey, activeOrder, queuedOrder])
 
   if (!open) return null
 
   async function handleSubmit(mode = 'auto') {
-    if (sending) return
+    if (!canSubmitIssueReport({ sending, publicConsent })) return
     setSending(true)
     setError('')
     if (mode !== 'browser') setCanFallback(false)
@@ -288,6 +315,10 @@ export default function ReportIssueDialog({
             <>
               <InfoBar tone={info.tone}>{info.intro}</InfoBar>
 
+              <InfoBar tone="warning" title="แจ้งเตือนความเป็นส่วนตัว">
+                {PUBLIC_ISSUE_DISCLOSURE_TEXT} — กรุณาอย่าพิมพ์ชื่อลูกค้า ที่อยู่ เบอร์โทร หรือรหัสผ่านลงในช่องข้อความ
+              </InfoBar>
+
               {incidents.length > 0 && (
                 <ul className="report-incidents" aria-label="เหตุการณ์ที่ตรวจพบ">
                   {incidents.map((item) => (
@@ -385,12 +416,46 @@ export default function ReportIssueDialog({
                 <summary>ดูข้อมูลทั้งหมดที่จะส่ง</summary>
                 {preview.loading && (
                   <p className="report-note">
-                    {preview.text ? 'กำลังอัปเดตตัวอย่างข้อมูล...' : 'กำลังรวบรวมข้อมูล...'}
+                    {preview.payload ? 'กำลังอัปเดตตัวอย่างข้อมูล...' : 'กำลังรวบรวมข้อมูล...'}
                   </p>
                 )}
                 {preview.error && <InfoBar tone="error">{preview.error}</InfoBar>}
-                {preview.text && <pre className="report-preview-text selectable">{preview.text}</pre>}
+                {preview.payload && (
+                  <div className="report-preview-payload">
+                    <div className="report-preview-meta">
+                      <div>
+                        <strong>หัวข้อที่ส่งจริง:</strong>{' '}
+                        <span className="selectable">{preview.payload.title}</span>
+                      </div>
+                      <div>
+                        <strong>ปลายทาง:</strong> {preview.payload.repo || destination} ·{' '}
+                        <strong>ปิดบังข้อมูล:</strong> {preview.payload.redact ? 'เปิด' : 'ปิด'}
+                        {preview.payload.commentCount > 0
+                          ? ` · ความคิดเห็น log เพิ่มเติม: ${preview.payload.commentCount}`
+                          : ''}
+                      </div>
+                      <div className="mono">
+                        <strong>reportId:</strong>{' '}
+                        <span className="selectable">{preview.payload.reportId || reportIdRef.current}</span>
+                      </div>
+                    </div>
+                    <pre className="report-preview-text selectable">{preview.payload.text}</pre>
+                  </div>
+                )}
               </details>
+
+              <label className="report-check report-consent" htmlFor="report-public-consent">
+                <input
+                  id="report-public-consent"
+                  type="checkbox"
+                  checked={publicConsent}
+                  disabled={sending}
+                  onChange={(event) => setPublicConsent(event.target.checked)}
+                />
+                <span>
+                  รับทราบว่า{PUBLIC_ISSUE_DISCLOSURE_TEXT} และตรวจสอบแล้วว่าไม่มีข้อมูลส่วนบุคคลที่ไม่ต้องการเผยแพร่
+                </span>
+              </label>
 
               {error && (
                 <InfoBar
@@ -401,7 +466,7 @@ export default function ReportIssueDialog({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={sending}
+                        disabled={!canSubmitIssueReport({ sending, publicConsent })}
                         onClick={() => void handleSubmit('browser')}
                       >
                         ส่งผ่านเว็บเบราว์เซอร์แทน
@@ -439,7 +504,7 @@ export default function ReportIssueDialog({
               <button
                 type="button"
                 className="btn btn-accent"
-                disabled={sending}
+                disabled={!canSubmitIssueReport({ sending, publicConsent })}
                 onClick={() => void handleSubmit('auto')}
               >
                 <Icon name={directSubmit ? 'send' : 'globe'} size={15} />

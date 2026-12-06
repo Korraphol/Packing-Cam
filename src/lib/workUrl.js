@@ -48,30 +48,12 @@ export function isAllowedWorkHost(value, allowedHosts = [EFLOW_HOST]) {
   }
 }
 
-export function isEflowUrl(value) {
-  return isAllowedWorkHost(value, [EFLOW_HOST])
-}
-
 export function loadWorkUrl() {
   try {
     return normalizeUrl(localStorage.getItem(WORK_URL_STORAGE_KEY) || '')
   } catch {
     return ''
   }
-}
-
-export function saveWorkUrl(value) {
-  const normalized = normalizeUrl(value)
-  try {
-    if (normalized) {
-      localStorage.setItem(WORK_URL_STORAGE_KEY, normalized)
-    } else {
-      localStorage.removeItem(WORK_URL_STORAGE_KEY)
-    }
-  } catch {
-    // localStorage may be unavailable; ignore.
-  }
-  return normalized
 }
 
 export function clearWorkUrl() {

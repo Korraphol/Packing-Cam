@@ -2,7 +2,7 @@
 
 โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10/11 (64-bit)** ใช้เปิดกล้อง USB หรือกล้องเครือข่าย CCTV เพื่อบันทึกวิดีโอการแพ็กสินค้าเป็น H.264 MP4 พร้อมจัดเก็บ metadata และหลักฐานยืนยันความถูกต้องใน SQLite เพื่อตรวจสอบย้อนหลัง
 
-- **สถานะปัจจุบัน:** `v1.0.20` (Desktop-only — Tauri v2 + React 19 + Rust · Open Source, MIT License)
+- **สถานะปัจจุบัน:** `v1.0.21` (Desktop-only — Tauri v2 + React 19 + Rust · Open Source, MIT License)
 - **ความปลอดภัย:** ผ่านการทบทวนความปลอดภัย 5 รอบ ([รอบที่ 1](docs/06-security-review.md) · [รอบที่ 2](docs/07-security-review.md) · [รอบที่ 3](docs/08-security-review.md) · [รอบที่ 4](docs/09-security-review.md) · [รอบที่ 5](docs/10-security-review.md))
 
 ---
@@ -35,23 +35,23 @@
 - แยกสิทธิ์แบบ zero Tauri IPC capability, บังคับเปิดเฉพาะ `https://` ตาม allowlist, ปิดกั้นการดาวน์โหลด (`on_download` deny), และใช้ Strict CSP (`style-src 'self'`)
 
 ### รายงานปัญหา (GitHub Issues)
-- ปุ่ม **รายงาน** บนแถบเมนูซ้าย และหน้า **ตั้งค่า → รายงานปัญหา** ส่งปัญหาเข้า GitHub Issues พร้อม log การทำงานล่าสุด ข้อมูลเครื่อง (ชื่อเครื่อง ยี่ห้อ/รุ่น CPU RAM) เวอร์ชัน Windows/WebView2 และสถานะโปรแกรม/กล้อง
-- เด้งหน้าต่างให้กดรายงานเองเมื่อโปรแกรมเกิด panic, ค้าง (หน้าต่างหรือหน้าจอไม่ตอบสนอง > 20–30 วินาที), ปิดตัวเองโดยไม่ได้ตั้งใจ (ตรวจตอนเปิดครั้งถัดไป), เปิดไม่ขึ้น หรือหน้าจอเกิดข้อผิดพลาด — ไม่เด้งระหว่างอัดคลิปเพื่อไม่ให้แย่งรหัสจากเครื่องสแกน
-- ปิดบังเลขออเดอร์ ชื่อผู้บันทึก และชื่อผู้ใช้ Windows ก่อนส่ง (เปิดเป็นค่าเริ่มต้นเพราะ repo เป็นสาธารณะ) · รหัสผ่าน/Token ถูกปิดบังเสมอ
+- กด **รายงาน** บนแถบเมนูซ้าย หรือหน้า **ตั้งค่า → รายงานปัญหา** เพื่อส่งรายงานข้อความ/log เข้า GitHub Issues (มีข้อความแจ้งเตือนว่าเป็นสาธารณะและต้องกดยืนยันความยินยอมก่อนส่ง) พร้อม log การทำงานล่าสุด ข้อมูลเครื่อง (ชื่อเครื่อง ยี่ห้อ/รุ่น CPU RAM) เวอร์ชัน Windows/WebView2 และสถานะโปรแกรม/กล้อง
+- เมื่อโปรแกรมเกิด panic, ค้าง (หน้าต่างหรือหน้าจอไม่ตอบสนอง > 20–30 วินาที), ปิดตัวเองโดยไม่ได้ตั้งใจ (ตรวจตอนเปิดครั้งถัดไป), เปิดไม่ขึ้น หรือหน้าจอเกิดข้อผิดพลาด ระบบจะแสดงแถบแจ้งเตือนและป้ายจำนวนบนปุ่ม **รายงาน** (ไม่เด้งหน้าต่างทับระหว่างงานเพื่อไม่ให้แย่งรหัสจากเครื่องสแกน) ให้ผู้แพ็กกดเปิดรายงานเองเมื่อสะดวก
+- ปิดบังเลขออเดอร์ (ทั้งที่อยู่ใน DB, ออเดอร์ที่กำลังอัด/รอคิว และรูปแบบรหัสออเดอร์ทั่วไป), ชื่อผู้บันทึก, ชื่อเครื่อง/สถานี, โฟลเดอร์วิดีโอ และชื่อผู้ใช้ Windows ก่อนส่ง (เปิดเป็นค่าเริ่มต้นเพราะ repo เป็นสาธารณะ) · รหัสผ่าน/Token (รวม query parameter `?pwd=`/`?token=`) ถูกปิดบังเสมอ
 - ส่งตรงเข้า GitHub Issues อัตโนมัติโดยไม่ต้องตั้งค่า Token ที่เครื่องสถานีผ่าน **Cloudflare Worker Issue Relay** ([`docs/13-issue-relay-setup.md`](docs/13-issue-relay-setup.md) · ผูก URL ใน `PACKING_CAM_ISSUE_ENDPOINT` ตอน build หรือตั้ง override ในหน้าตั้งค่า) · รองรับ fine-grained GitHub Token รายสถานีเก็บด้วย DPAPI และมี fallback บันทึกไฟล์รายงานพร้อมเปิดหน้า GitHub ให้ส่งเองเมื่อไม่มีตัวกลาง/Token
 - ส่งเองแบบไม่ผ่าน GitHub: ปุ่ม **บันทึก log เป็นไฟล์...** (ในหน้าต่างรายงาน และ **ตั้งค่า → รายงานปัญหา → ดึง log ออกมาเป็นไฟล์**) ให้เลือกที่บันทึกเอง เช่น Desktop หรือแฟลชไดรฟ์ ได้ไฟล์ `.txt` ที่มีข้อมูลเครื่องและ log ทั้งหมด (ปิดบังข้อมูลตามการตั้งค่าเดียวกัน) แล้วส่งต่อทาง LINE หรืออีเมล
 
 ### การติดตั้ง อัปเกรด และถอนการติดตั้ง
 - รองรับตัวติดตั้ง **NSIS** (`.exe` แบบ Per-User / Per-Machine) และ **WiX** (`.msi`)
-- ตรวจหาและอัปเดตเวอร์ชันใหม่ได้จากภายในโปรแกรมในคลิกเดียว (ตรวจ SHA-256 กับ `SHA256SUMS.txt` แล้วติดตั้งทับอัตโนมัติโดยคงการตั้งค่า วิดีโอ และฐานข้อมูล SQLite ไว้ครบ · สำหรับ Private Repo สามารถตั้งค่า Read-only GitHub Token หรือชี้ไปยัง Public Releases Repo ในหน้า **ตั้งค่า**)
-- อัปเกรดทับเวอร์ชันเดิมได้โดยยังคงการตั้งค่า วิดีโอ และฐานข้อมูล SQLite ไว้
+- ตรวจหาและอัปเดตเวอร์ชันใหม่ได้จากภายในโปรแกรมในคลิกเดียว (ตรวจลายเซ็น **Ed25519** จาก `SHA256SUMS.txt.sig` ด้วยกุญแจที่ฝังตอน build รวมถึงกุญแจสำรอง และตรวจค่า **SHA-256** ก่อนติดตั้งทับอัตโนมัติ พร้อมรองรับการตรวจ Windows Authenticode เสริมเมื่อตั้งค่า `PACKING_CAM_SIGNER_THUMBPRINT`; ช่อง `updateRepo` ถูกล็อกให้อ่านอย่างเดียวใน UI และจะปิดตัวอัปเดตในแอปอัตโนมัติหากไม่มีกุญแจ/thumbprint ฝังไว้)
+- อัปเกรดทับเวอร์ชันเดิมได้โดยยังคงการตั้งค่า วิดีโอ และฐานข้อมูล SQLite ไว้ (หมายเหตุ: สถานีที่ยังใช้ `v1.0.15` หรือเก่ากว่าต้องอัปเกรดด้วยมือตามคู่มือใน [`docs/05-self-signed-code-signing.md`](docs/05-self-signed-code-signing.md))
 - รองรับการถอนการติดตั้งจากภายในโปรแกรมแบบ 3 ส่วน (เรียก uninstaller ด้วยสิทธิ์ UAC `runas`, ลบ Start Menu shortcut, และล้าง `$INSTDIR` โดยยังคงวิดีโอและฐานข้อมูลไว้)
 
 ---
 
 ## การติดตั้งและใช้งาน (Windows 10/11 64-bit)
 
-1. ดาวน์โหลดตัวติดตั้ง `.exe` (NSIS) หรือ `.msi` (WiX) จากหน้า Releases และตรวจสอบค่า **SHA-256** รวมถึง **Digital Signature** (หรือติดตั้งไฟล์ `.cer` กรณีทดสอบ)
+1. ดาวน์โหลดตัวติดตั้ง `.exe` (NSIS) หรือ `.msi` (WiX) จากหน้า Releases และตรวจสอบค่า **SHA-256** กับ `SHA256SUMS.txt` รวมถึงลายเซ็น Ed25519 (`SHA256SUMS.txt.sig`) ด้วย `node scripts/release-signing-key.mjs verify` (และตรวจสอบ **Digital Signature** / ติดตั้ง `.cer` เพิ่มเติมเฉพาะเมื่อ release นั้นลงนาม Authenticode)
 2. เปิดโปรแกรมและไปที่หน้า **ตั้งค่า** (เมนูด้านซ้ายล่าง หรือ `Ctrl+3`) เพื่อเลือกกล้อง (USB หรือ URL ของกล้อง CCTV), กำหนดโฟลเดอร์เก็บวิดีโอ และตั้งค่า URL หน้าเว็บงาน (`https://`)
 3. ใช้งานการยิงบาร์โค้ด/QR เพื่อเริ่ม-หยุดอัด หรือค้นหา เล่นซ้ำ ปักหมุด และเปิดดูไฟล์ใน Windows Explorer
 
@@ -63,11 +63,12 @@
 
 ## คำสั่งสำหรับนักพัฒนา
 
-### Frontend
+### Frontend & Issue Relay
 ```bash
 npm ci
 npm audit --audit-level=high
 npm test
+npm run test:relay
 npm run build
 ```
 
@@ -81,7 +82,7 @@ npm run dev
 
 ### Rust / Tauri Backend
 ```bash
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --locked
 ```
 
@@ -113,7 +114,9 @@ Packing-Cam/
 ├── .github/workflows/
 │   ├── build-windows.yml                # CI/CD build & release บน Windows
 │   └── ci.yml                           # Windows tests + clippy ทุก push/PR
-├── docs/                                # เอกสารสถาปัตยกรรม API และ security reviews
+├── docs/                                # เอกสารสถาปัตยกรรม API, signing และ security reviews
+├── relay/cloudflare-worker/             # Cloudflare Worker Issue Relay (GitHub App / PAT + daily cap)
+├── scripts/                             # release-signing-key.mjs, check-notices.mjs, windows-self-sign.ps1
 ├── src/                                 # React 19 + Vite 7 Frontend
 │   ├── components/                      # NavRail, StatusBar, CapturePanel, HistoryView, SettingsView, ...
 │   ├── dev/tauriMock.js                 # Backend จำลองสำหรับ `npm run dev` + `?mock` (dev เท่านั้น)
@@ -121,6 +124,8 @@ Packing-Cam/
 │   ├── lib/
 │   │   ├── api.js
 │   │   ├── format.js
+│   │   ├── issueReport.js
+│   │   ├── kedmanee.js
 │   │   ├── recordingStatus.js
 │   │   ├── scanMachine.js
 │   │   └── theme.js
@@ -135,8 +140,9 @@ Packing-Cam/
 │   └── src/
 │       ├── commands.rs                  # Tauri IPC commands
 │       ├── config.rs                    # App configuration & validation
-│       ├── db.rs                        # SQLite metadata & audit_log
-│       ├── integrity.rs                 # SHA-256, HMAC-SHA256 & DPAPI key
+│       ├── db.rs                        # SQLite metadata, MAC v2 & audit_log HWM
+│       ├── integrity.rs                 # SHA-256, HMAC-SHA256 & DPAPI keyring
+│       ├── issue_report/                # Issue report, redaction, watchdog & log export
 │       ├── lib.rs                       # App setup, Multi-WebView & lifecycle
 │       ├── logging.rs                   # Rotating file logger (5 MB)
 │       ├── media_server.rs              # Local axum HTTP/Range + MJPEG server
@@ -144,7 +150,7 @@ Packing-Cam/
 │       ├── recorder.rs                  # Windows Media Foundation & CCTV recorder
 │       ├── retention.rs                 # Retention, orphan recovery & low-disk policy
 │       ├── uninstall.rs                 # In-app uninstall helper (UAC runas)
-│       └── updater.rs                   # In-app GitHub Releases updater + SHA-256 check
+│       └── updater.rs                   # Custom GitHub Releases updater (Ed25519 + SHA-256 + Authenticode)
 ├── LICENSE
 ├── THIRD_PARTY_NOTICES.md
 └── package.json

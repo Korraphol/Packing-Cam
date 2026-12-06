@@ -259,6 +259,11 @@ test('buildClipPresenceQuery and isClipMissingFromProbe verify clip existence ac
 
   // Present -> not missing
   assert.equal(isClipMissingFromProbe(target, { items: [target], hasMore: false }, 50), false)
+  // Present in DB but flagged missing on disk -> missing
+  assert.equal(
+    isClipMissingFromProbe(target, { items: [{ ...target, missing: true }], hasMore: false }, 50),
+    true,
+  )
   // Absent and complete -> missing
   assert.equal(isClipMissingFromProbe(target, { items: [], hasMore: false }, 50), true)
   // Absent but window spans past target -> missing

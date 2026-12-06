@@ -277,10 +277,13 @@ pub(crate) mod win_shell {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED,
-        ERROR_ELEVATION_REQUIRED,
+        ERROR_ELEVATION_REQUIRED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, WaitForSingleObject, INFINITE,
     };
     use windows::Win32::UI::Shell::{
         ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -291,6 +294,50 @@ pub(crate) mod win_shell {
         Cancelled,
         NeedsElevation,
         Other(String),
+    }
+
+    pub struct OwnedProcessHandle(HANDLE);
+
+    // SAFETY: Win32 process handles are kernel handles safe to transfer to a waiter thread.
+    unsafe impl Send for OwnedProcessHandle {}
+
+    impl Drop for OwnedProcessHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && !self.0 .0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    impl OwnedProcessHandle {
+        pub fn wait_with_timeout(&self, timeout_ms: u32) -> Result<Option<u32>, String> {
+            let status = unsafe { WaitForSingleObject(self.0, timeout_ms) };
+            if status == WAIT_OBJECT_0 {
+                let mut exit_code: u32 = 0;
+                unsafe {
+                    GetExitCodeProcess(self.0, &mut exit_code).map_err(|e| {
+                        format!("ไม่สามารถอ่านสถานะการทำงานของตัวติดตั้ง: {e}")
+                    })?;
+                }
+                Ok(Some(exit_code))
+            } else if status == WAIT_TIMEOUT {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "WaitForSingleObject ล้มเหลวระหว่างรอตัวติดตั้ง (status=0x{:08x})",
+                    status.0
+                ))
+            }
+        }
+
+        pub fn wait_forever(self) {
+            unsafe {
+                let _ = WaitForSingleObject(self.0, INFINITE);
+            }
+            drop(self);
+        }
     }
 
     struct StaComGuard {
@@ -347,11 +394,11 @@ pub(crate) mod win_shell {
         "msiexec.exe".to_string()
     }
 
-    pub fn shell_execute_sync(
+    pub fn shell_execute_capturing(
         verb: &str,
         file: &str,
         params: Option<&str>,
-    ) -> Result<(), ShellExecError> {
+    ) -> Result<Option<OwnedProcessHandle>, ShellExecError> {
         let _com = StaComGuard::init();
         let temp_dir = std::env::temp_dir();
         let temp_str = temp_dir.to_string_lossy();
@@ -378,11 +425,9 @@ pub(crate) mod win_shell {
         let res = unsafe { ShellExecuteExW(&mut info) };
         if res.is_ok() {
             if !info.hProcess.is_invalid() && !info.hProcess.0.is_null() {
-                unsafe {
-                    let _ = CloseHandle(info.hProcess);
-                }
+                return Ok(Some(OwnedProcessHandle(info.hProcess)));
             }
-            return Ok(());
+            return Ok(None);
         }
 
         let err = unsafe { GetLastError() };
@@ -398,20 +443,20 @@ pub(crate) mod win_shell {
         }
     }
 
-    pub fn launch_with_elevation_fallback(
+    pub fn launch_with_elevation_capturing(
         prefer_runas: bool,
         file: &str,
         params: Option<&str>,
         context_label: &str,
         cancel_message: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<OwnedProcessHandle>, String> {
         let first_verb = if prefer_runas { "runas" } else { "open" };
-        match shell_execute_sync(first_verb, file, params) {
-            Ok(()) => Ok(()),
+        match shell_execute_capturing(first_verb, file, params) {
+            Ok(proc_handle) => Ok(proc_handle),
             Err(ShellExecError::Cancelled) => Err(cancel_message.to_string()),
             Err(ShellExecError::NeedsElevation) if !prefer_runas => {
-                match shell_execute_sync("runas", file, params) {
-                    Ok(()) => Ok(()),
+                match shell_execute_capturing("runas", file, params) {
+                    Ok(proc_handle) => Ok(proc_handle),
                     Err(ShellExecError::Cancelled) => Err(cancel_message.to_string()),
                     Err(ShellExecError::NeedsElevation) => Err(format!(
                         "{context_label}ไม่สำเร็จ: ต้องการสิทธิ์ผู้ดูแลระบบ (Administrator)"
@@ -423,6 +468,58 @@ pub(crate) mod win_shell {
                 "{context_label}ไม่สำเร็จ: ต้องการสิทธิ์ผู้ดูแลระบบ (Administrator)"
             )),
             Err(ShellExecError::Other(msg)) => Err(format!("{context_label}ไม่สำเร็จ: {msg}")),
+        }
+    }
+
+    pub fn launch_with_elevation_fallback(
+        prefer_runas: bool,
+        file: &str,
+        params: Option<&str>,
+        context_label: &str,
+        cancel_message: &str,
+    ) -> Result<(), String> {
+        let _proc_handle = launch_with_elevation_capturing(
+            prefer_runas,
+            file,
+            params,
+            context_label,
+            cancel_message,
+        )?;
+        Ok(())
+    }
+}
+
+/// Removes updater token, stale temporary token files, and cached update installers
+/// from `data_dir` during MSI uninstall, matching NSIS `NSIS_HOOK_POSTUNINSTALL` while
+/// preserving SQLite DB, recorded videos, and record signing keys.
+pub fn cleanup_updater_artifacts_in(data_dir: &std::path::Path) {
+    let token_path = data_dir.join("update-token.bin");
+    if let Ok(meta) = std::fs::symlink_metadata(&token_path) {
+        if !meta.file_type().is_symlink() && meta.is_file() {
+            let _ = std::fs::remove_file(&token_path);
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with(".update-token.") && name.ends_with(".tmp") {
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if !meta.file_type().is_symlink() && meta.is_file() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    let updates_path = data_dir.join("updates");
+    if let Ok(meta) = std::fs::symlink_metadata(&updates_path) {
+        if !meta.file_type().is_symlink() && meta.is_dir() {
+            let _ = std::fs::remove_dir_all(&updates_path);
         }
     }
 }
@@ -475,6 +572,7 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
                     "เปิด Windows Installer (msiexec)",
                     "ยกเลิกการถอนการติดตั้ง (ไม่ได้ยืนยันสิทธิ์ผู้ดูแลระบบ UAC)",
                 )?;
+                cleanup_updater_artifacts_in(&crate::config::app_data_dir());
                 Ok(true)
             }
             #[cfg(not(target_os = "windows"))]
@@ -507,7 +605,10 @@ pub fn spawn_uninstaller(target: &UninstallTarget) -> Result<bool, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_matching_uninstall_entry, is_valid_msi_guid, parse_msi_product_code};
+    use super::{
+        cleanup_updater_artifacts_in, is_matching_uninstall_entry, is_valid_msi_guid,
+        parse_msi_product_code,
+    };
 
     #[test]
     fn uninstall_entry_requires_exact_name_and_publisher() {
@@ -560,5 +661,45 @@ mod tests {
         );
         assert_eq!(parse_msi_product_code("C:\\Program Files\\Packing Cam\\uninstall.exe"), None);
         assert_eq!(parse_msi_product_code("MsiExec.exe /X{invalid-guid}"), None);
+    }
+
+    #[test]
+    fn cleanup_updater_artifacts_removes_tokens_and_updates_while_preserving_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-uninst-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("updates")).unwrap();
+        std::fs::create_dir_all(dir.join("videos")).unwrap();
+
+        std::fs::write(dir.join("update-token.bin"), b"secret-token").unwrap();
+        std::fs::write(dir.join(".update-token.abc123.tmp"), b"stale-tmp").unwrap();
+        std::fs::write(dir.join("updates").join("setup.msi"), b"msi").unwrap();
+        std::fs::write(dir.join("updates").join(".pcam-update-1.tmp"), b"tmp").unwrap();
+
+        std::fs::write(dir.join("packing-cam.db"), b"sqlite").unwrap();
+        std::fs::write(dir.join("record-key.bin"), b"key").unwrap();
+        std::fs::write(dir.join("record-keyring.bin"), b"keyring").unwrap();
+        std::fs::write(dir.join("videos").join("clip.mp4"), b"mp4").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = dir.join("keep-target.txt");
+            std::fs::write(&outside, b"keep").unwrap();
+            std::os::unix::fs::symlink(&outside, dir.join("update-token.bin.bak")).unwrap();
+        }
+
+        cleanup_updater_artifacts_in(&dir);
+
+        assert!(!dir.join("update-token.bin").exists());
+        assert!(!dir.join(".update-token.abc123.tmp").exists());
+        assert!(!dir.join("updates").exists());
+        assert!(dir.join("packing-cam.db").exists());
+        assert!(dir.join("record-key.bin").exists());
+        assert!(dir.join("record-keyring.bin").exists());
+        assert!(dir.join("videos").join("clip.mp4").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ import {
   monthDateRange,
 } from '../lib/calendarBrowser.js'
 import { formatBytes, formatDateShort, formatElapsed } from '../lib/format.js'
+import { describeVideoOrigin } from '../lib/recordingStatus.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
 import VideoDetail from './VideoDetail.jsx'
@@ -41,6 +42,7 @@ export default function HistoryView({
   const rowRefs = useRef([])
   const [calendarOpen, setCalendarOpen] = useState(true)
   const [selectedMonth, setSelectedMonth] = useState('')
+  const [onlyMissing, setOnlyMissing] = useState(false)
   const months = videoCalendar?.months ?? []
   const days = videoCalendar?.days ?? []
 
@@ -56,14 +58,18 @@ export default function HistoryView({
 
   const activeMonth = selectedMonth || months[0]?.month || ''
   const monthGrid = activeMonth ? buildMonthGrid(activeMonth, days) : null
-  const filtersActive = Boolean(search || dateFrom || dateTo)
-  const selectedIndex = selected ? history.findIndex((item) => item.file === selected.file) : -1
+  const missingCount = history.reduce((count, item) => count + (item?.missing ? 1 : 0), 0)
+  const displayedHistory = onlyMissing ? history.filter((item) => Boolean(item?.missing)) : history
+  const filtersActive = Boolean(search || dateFrom || dateTo || onlyMissing)
+  const selectedIndex = selected
+    ? displayedHistory.findIndex((item) => item.file === selected.file)
+    : -1
 
   function moveSelection(delta) {
-    if (!history.length) return
-    const start = selectedIndex < 0 ? (delta > 0 ? -1 : history.length) : selectedIndex
-    const next = Math.min(history.length - 1, Math.max(0, start + delta))
-    onSelect(history[next])
+    if (!displayedHistory.length) return
+    const start = selectedIndex < 0 ? (delta > 0 ? -1 : displayedHistory.length) : selectedIndex
+    const next = Math.min(displayedHistory.length - 1, Math.max(0, start + delta))
+    onSelect(displayedHistory[next])
     const row = rowRefs.current[next]
     if (row) {
       row.focus()
@@ -80,10 +86,10 @@ export default function HistoryView({
       moveSelection(-1)
     } else if (event.key === 'Home') {
       event.preventDefault()
-      moveSelection(-history.length)
+      moveSelection(-displayedHistory.length)
     } else if (event.key === 'End') {
       event.preventDefault()
-      moveSelection(history.length)
+      moveSelection(displayedHistory.length)
     }
   }
 
@@ -149,11 +155,30 @@ export default function HistoryView({
               onChange={(event) => onDateToChange(event.target.value)}
             />
           </label>
+          <label className="filter-toggle" htmlFor="history-missing-only">
+            <input
+              id="history-missing-only"
+              type="checkbox"
+              checked={onlyMissing}
+              onChange={(event) => setOnlyMissing(event.target.checked)}
+            />
+            <span>
+              ไม่พบไฟล์ในดิสก์
+              {missingCount > 0 ? ` (${missingCount})` : ''}
+            </span>
+          </label>
           <button className="btn btn-accent btn-sm" type="submit" disabled={loading}>
             ค้นหา
           </button>
           {filtersActive && (
-            <button className="btn btn-subtle btn-sm" type="button" onClick={onReset}>
+            <button
+              className="btn btn-subtle btn-sm"
+              type="button"
+              onClick={() => {
+                setOnlyMissing(false)
+                onReset()
+              }}
+            >
               ล้างตัวกรอง
             </button>
           )}
@@ -283,8 +308,9 @@ export default function HistoryView({
             aria-label="รายการคลิป"
             onKeyDown={handleListKeyDown}
           >
-            {history.map((item, index) => {
+            {displayedHistory.map((item, index) => {
               const active = selected?.file === item.file
+              const originBadge = describeVideoOrigin(item.origin)
               return (
                 <button
                   key={item.file}
@@ -295,11 +321,24 @@ export default function HistoryView({
                   role="option"
                   aria-selected={active}
                   tabIndex={active || (selectedIndex < 0 && index === 0) ? 0 : -1}
-                  className={`data-row${active ? ' is-selected' : ''}`}
+                  className={`data-row${active ? ' is-selected' : ''}${item.missing ? ' is-missing' : ''}`}
                   onClick={() => onSelect(item)}
                 >
                   <span className="cell-order">
                     <span className="truncate">{item.order}</span>
+                    {item.missing && (
+                      <span className="tag tag-warning tag-compact" title="ไม่พบไฟล์ในดิสก์">
+                        ไม่พบไฟล์ในดิสก์
+                      </span>
+                    )}
+                    {originBadge && (
+                      <span
+                        className={`tag tag-compact${originBadge.tone === 'info' ? ' tag-info' : ''}`}
+                        title={originBadge.title}
+                      >
+                        {originBadge.label}
+                      </span>
+                    )}
                     {item.pinned && (
                       <span className="pin-mark" title="ปักหมุดกันลบ">
                         <Icon name="pin" size={12} />
@@ -315,20 +354,27 @@ export default function HistoryView({
               )
             })}
 
-            {!history.length && !loading && (
+            {!displayedHistory.length && !loading && (
               <div className="empty-state empty-state-inline">
                 <Icon name="clips" size={26} strokeWidth={1.4} />
                 <p className="empty-state-title">
                   {filtersActive ? 'ไม่พบคลิปที่ตรงกับตัวกรอง' : 'ยังไม่มีคลิป'}
                 </p>
                 {filtersActive && (
-                  <button type="button" className="btn btn-sm" onClick={onReset}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setOnlyMissing(false)
+                      onReset()
+                    }}
+                  >
                     แสดงคลิปทั้งหมด
                   </button>
                 )}
               </div>
             )}
-            {loading && !history.length && (
+            {loading && !displayedHistory.length && (
               <div className="empty-state empty-state-inline">
                 <span className="spinner" aria-hidden="true" />
                 <p className="empty-state-text">กำลังโหลด...</p>
@@ -339,7 +385,9 @@ export default function HistoryView({
 
         <footer className="pane-footer">
           <span className="text-secondary">
-            {history.length ? `แสดง ${history.length} รายการ${hasMore ? ' (ยังมีเพิ่มเติม)' : ''}` : ''}
+            {displayedHistory.length
+              ? `แสดง ${displayedHistory.length} รายการ${onlyMissing && history.length !== displayedHistory.length ? ` (จาก ${history.length})` : ''}${hasMore ? ' (ยังมีเพิ่มเติม)' : ''}`
+              : ''}
           </span>
           {hasMore && (
             <button

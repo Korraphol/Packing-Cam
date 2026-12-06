@@ -217,6 +217,31 @@ fn fatal_startup_error(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Preferred and minimum inner size (logical px) of the main window.
+const MAIN_WINDOW_SIZE: (f64, f64) = (1360.0, 860.0);
+const MAIN_WINDOW_MIN_SIZE: (f64, f64) = (960.0, 640.0);
+/// Room left for the native title bar and borders around the inner size.
+const WINDOW_CHROME: (f64, f64) = (16.0, 40.0);
+
+/// Fits the main window's initial and minimum inner size into a monitor work area
+/// (logical px), so the window never opens taller/wider than the screen on small or
+/// high-DPI displays (e.g. 1366×768, or 1920×1080 at 150% → 1280×~690 usable).
+fn main_window_sizes(work_width: f64, work_height: f64) -> ((f64, f64), (f64, f64)) {
+    let usable = |work: f64, chrome: f64, preferred: f64| {
+        if work.is_finite() && work > chrome {
+            (work - chrome).min(preferred)
+        } else {
+            preferred
+        }
+    };
+    let width = usable(work_width, WINDOW_CHROME.0, MAIN_WINDOW_SIZE.0);
+    let height = usable(work_height, WINDOW_CHROME.1, MAIN_WINDOW_SIZE.1);
+    (
+        (width, height),
+        (MAIN_WINDOW_MIN_SIZE.0.min(width), MAIN_WINDOW_MIN_SIZE.1.min(height)),
+    )
+}
+
 fn is_allowed_main_navigation(url: &tauri::Url) -> bool {
     let scheme = url.scheme();
     if scheme == "tauri" {
@@ -260,7 +285,16 @@ pub fn run() {
     );
     if let Some(reason) = rotated_reason {
         tracing::warn!("record signing key rotated: {reason}");
-        let _ = db.log_event("key_rotated", None, "", &reason);
+        if let Err(err) = db.log_event("key_rotated", None, "", &reason) {
+            fatal_startup_error(&format!(
+                "บันทึก audit log การเปลี่ยนกุญแจลงนามคลิปไม่สำเร็จ: {err}"
+            ));
+        }
+    }
+    if let Err(err) = db.ensure_current_key_registered() {
+        fatal_startup_error(&format!(
+            "ลงทะเบียนกุญแจลงนามคลิปในฐานข้อมูลไม่สำเร็จ: {err}"
+        ));
     }
 
     let video_dir_init = cfg.video_dir.clone();
@@ -271,6 +305,7 @@ pub fn run() {
     let engine = Arc::new(CameraEngine::new());
     let preview_rx = engine.preview_receiver();
     let videos_changed = Arc::new(commands::VideosChangedNotifier::new());
+    videos_changed.attach_db(&db);
 
     let media_result = tauri::async_runtime::block_on(async {
         let handle = media_server::start_media_server(
@@ -346,10 +381,24 @@ pub fn run() {
                 tauri::WebviewUrl::App("index.html".into())
             };
 
+            let ((width, height), (min_width, min_height)) = app
+                .primary_monitor()
+                .ok()
+                .flatten()
+                .map(|monitor| {
+                    let work = monitor
+                        .work_area()
+                        .size
+                        .to_logical::<f64>(monitor.scale_factor());
+                    main_window_sizes(work.width, work.height)
+                })
+                .unwrap_or((MAIN_WINDOW_SIZE, MAIN_WINDOW_MIN_SIZE));
+
             let window = tauri::window::WindowBuilder::new(app, "main")
                 .title("Packing Cam")
-                .inner_size(1360.0, 860.0)
-                .min_inner_size(960.0, 640.0)
+                .inner_size(width, height)
+                .min_inner_size(min_width, min_height)
+                .center()
                 .resizable(true)
                 .build()?;
 
@@ -360,6 +409,11 @@ pub fn run() {
                 win_shutdown_subclass::install(hwnd.0 as isize, engine);
             }
 
+            // `auto_resize` keeps the webview at the same *ratio* of the window it had when
+            // created. Use the window's real inner size (Windows may have clamped the requested
+            // size to the screen) so the ratio is exactly 1 — a hard-coded 1360×860 here made
+            // the webview taller than the window and cut off the status bar at the bottom.
+            let initial_webview_size = window.inner_size()?;
             window.add_child(
                 tauri::webview::WebviewBuilder::new("main", main_url)
                     .auto_resize()
@@ -368,7 +422,7 @@ pub fn run() {
                     .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
                     .on_download(|_webview, _event| false),
                 tauri::LogicalPosition::new(0.0, 0.0),
-                tauri::LogicalSize::new(1360.0, 860.0),
+                initial_webview_size,
             )?;
 
             Ok(())
@@ -412,6 +466,8 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                // Pause the hang watchdog first so long exit finalization is not recorded as a hang.
+                issue_report::pause_watchdog_for_shutdown();
                 // Finalize a clip that is still recording (e.g. Windows sign-out or
                 // shutdown) so the evidence file stays playable and is recorded in SQLite.
                 let state = app_handle.state::<AppState>();
@@ -425,6 +481,9 @@ pub fn run() {
                     Some(Err(err)) => tracing::warn!("finalizing clip on exit failed: {err}"),
                     None => {}
                 }
+                if !state.engine.wait_for_pending_persists(EXIT_FINALIZE_TIMEOUT) {
+                    tracing::warn!("timed out waiting for background clip persistence on exit");
+                }
                 issue_report::end_session();
             }
         });
@@ -432,7 +491,37 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_allowed_main_navigation;
+    use super::{is_allowed_main_navigation, main_window_sizes};
+
+    #[test]
+    fn main_window_keeps_preferred_size_on_large_screens() {
+        assert_eq!(
+            main_window_sizes(1920.0, 1040.0),
+            ((1360.0, 860.0), (960.0, 640.0))
+        );
+    }
+
+    #[test]
+    fn main_window_fits_small_or_high_dpi_work_areas() {
+        // 1920×1080 at 150% with a 48px taskbar → 1280×688 logical work area.
+        assert_eq!(
+            main_window_sizes(1280.0, 688.0),
+            ((1264.0, 648.0), (960.0, 640.0))
+        );
+        // 1366×768 at 125% → ~1093×576: even the minimum must shrink to stay on screen.
+        assert_eq!(
+            main_window_sizes(1093.0, 576.0),
+            ((1077.0, 536.0), (960.0, 536.0))
+        );
+    }
+
+    #[test]
+    fn main_window_falls_back_to_defaults_for_bogus_work_areas() {
+        assert_eq!(
+            main_window_sizes(0.0, f64::NAN),
+            ((1360.0, 860.0), (960.0, 640.0))
+        );
+    }
 
     #[test]
     fn navigation_guard_allows_only_app_origins_and_blocks_external_sites() {

@@ -2,16 +2,21 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tokio::sync::watch;
 
 const CAMERA_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const ENGINE_DEADLINE_SAFETY_MARGIN: Duration = Duration::from_secs(3);
 const STOP_RECORDING_TIMEOUT: Duration = Duration::from_secs(60);
+const COMPLETION_RETRY_MAX_ATTEMPTS: usize = 3;
+const COMPLETION_RETRY_BACKOFF: [Duration; 2] =
+    [Duration::from_millis(250), Duration::from_millis(750)];
+const MAX_CAPTURE_RESPAWNS: u32 = 5;
 const MIN_ACCEPTABLE_USB_FPS: u32 = 15;
 /// Tolerance (in milli-FPS, 0.1 fps) so NTSC fractional rates like 30000/1001 (29.97)
 /// or 60000/1001 (59.94) are treated as meeting integer targets 30 / 60 fps.
@@ -63,6 +68,13 @@ pub struct ActiveRecordingInfo {
     pub height: u32,
     pub fps: u32,
     pub device_label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStoppedPayload {
+    pub reason: String,
+    pub order: String,
 }
 
 /// Candidate native USB camera mode with exact rational frame rate (`fps_num / fps_den`).
@@ -259,6 +271,36 @@ pub fn remove_recording_sidecar_for_completed(completed: &CompletedRecording) {
     remove_recording_sidecar(&full_path);
 }
 
+/// Best-effort move of an explicit `.pcam-meta.json` sidecar file alongside `dst_video_path`
+/// (e.g. when a clip or orphan temp is moved into `recovered/`, T31).
+pub fn move_sidecar_file(src_sidecar: &Path, dst_video_path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(src_sidecar) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let Some(dst_sidecar) = sidecar_path_for_video(dst_video_path) else {
+        return;
+    };
+    if let Err(err) = crate::config::rename_with_retry(src_sidecar, &dst_sidecar) {
+        tracing::warn!(
+            "failed to move recording sidecar {:?} to {:?}: {err}",
+            src_sidecar,
+            dst_sidecar
+        );
+    }
+}
+
+/// Best-effort move of `src_video_path`'s `.pcam-meta.json` sidecar alongside `dst_video_path` (T31).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn move_recording_sidecar(src_video_path: &Path, dst_video_path: &Path) {
+    let Some(src_sidecar) = sidecar_path_for_video(src_video_path) else {
+        return;
+    };
+    move_sidecar_file(&src_sidecar, dst_video_path);
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub struct RecordingMeta {
@@ -344,11 +386,19 @@ impl FinalizedRecording {
     /// Computes SHA-256 on the finalized MP4 file (intended to run OFF the capture thread)
     /// and promotes this clip into a [`CompletedRecording`].
     pub(crate) fn into_completed_with_hash(self) -> Result<CompletedRecording, String> {
+        self.into_completed_with_hash_retry(1, &[])
+    }
+
+    pub(crate) fn into_completed_with_hash_retry(
+        self,
+        attempts: usize,
+        backoff: &[Duration],
+    ) -> Result<CompletedRecording, String> {
         let keep_note = format!(
             "ไฟล์คลิปอยู่ที่ {} และจะถูกนำเข้าฐานข้อมูลอัตโนมัติเมื่อเปิดโปรแกรมครั้งถัดไป",
             self.final_path.display()
         );
-        let sha256 = compute_file_sha256(&self.final_path)
+        let sha256 = retry_with_backoff(attempts, backoff, || compute_file_sha256(&self.final_path))
             .map_err(|e| format!("{e} — {keep_note}"))?;
         Ok(CompletedRecording {
             rel_path: self.rel_path,
@@ -372,64 +422,297 @@ impl FinalizedRecording {
 pub type CompletionCallback =
     Arc<dyn Fn(&'static str, Result<CompletedRecording, String>) + Send + Sync>;
 
+struct PendingPersistTracker {
+    count: AtomicUsize,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl PendingPersistTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            count: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn begin(self: &Arc<Self>) -> PendingPersistGuard {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        PendingPersistGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.count.load(Ordering::SeqCst) > 0
+    }
+
+    fn wait_until_drained(&self, timeout: Duration) -> bool {
+        if !self.has_pending() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.lock.lock() else {
+            while self.has_pending() {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                thread::sleep(rem.min(Duration::from_millis(10)));
+            }
+            return true;
+        };
+        while self.has_pending() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next_guard, wait_res) = match self.cv.wait_timeout(guard, rem) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next_guard;
+            if wait_res.timed_out() && self.has_pending() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// RAII guard tracking an in-flight post-finalize hash/DB persistence job (T13).
+/// While at least one guard is alive, `CameraEngine::is_recording_or_finalizing()`
+/// remains `true` so window close and Windows shutdown wait or block cleanly.
+pub struct PendingPersistGuard {
+    tracker: Arc<PendingPersistTracker>,
+}
+
+impl Drop for PendingPersistGuard {
+    fn drop(&mut self) {
+        let prev = self.tracker.count.fetch_sub(1, Ordering::SeqCst);
+        if prev <= 1 {
+            let _guard = self.tracker.lock.lock();
+            self.tracker.cv.notify_all();
+        }
+    }
+}
+
+fn retry_with_backoff<T, F>(attempts: usize, backoff: &[Duration], mut op: F) -> Result<T, String>
+where
+    F: FnMut() -> Result<T, String>,
+{
+    let attempts = attempts.max(1);
+    let mut last_err = String::new();
+    for attempt in 0..attempts {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                last_err = err;
+                if attempt + 1 < attempts {
+                    if let Some(delay) = backoff.get(attempt).copied() {
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn completion_event_name(reason: &str) -> &'static str {
+    if reason == "stop_timeout" {
+        "recording-finalize-late"
+    } else {
+        "recording-auto-stopped"
+    }
+}
+
 struct BackgroundCompletionJob {
     reason: &'static str,
     result: Result<FinalizedRecording, String>,
     callback: Option<CompletionCallback>,
+    _persist_guard: Option<PendingPersistGuard>,
+}
+
+fn run_completion_job_with_backoff(
+    job: BackgroundCompletionJob,
+    app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+    backoff: &[Duration],
+) {
+    let _persist_guard = job._persist_guard;
+    let reason = job.reason;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let completed = job.result.and_then(|finalized| {
+            finalized.into_completed_with_hash_retry(COMPLETION_RETRY_MAX_ATTEMPTS, backoff)
+        });
+        if let Some(cb) = job.callback {
+            cb(reason, completed);
+        } else if let Some(handle) = app_handle.lock().ok().and_then(|guard| guard.clone()) {
+            let state = handle.state::<crate::commands::AppState>();
+            let (video, error) = match completed.and_then(|c| {
+                retry_with_backoff(COMPLETION_RETRY_MAX_ATTEMPTS, backoff, || {
+                    crate::commands::persist_completed(&state, c.clone())
+                })
+            }) {
+                Ok(video) => (Some(video), None),
+                Err(err) => (None, Some(err)),
+            };
+            let event_name = completion_event_name(reason);
+            tracing::warn!(
+                "background completion finished: event={event_name} reason={reason} saved={} error={:?}",
+                video.is_some(),
+                error
+            );
+            let _ = handle.emit(
+                event_name,
+                crate::commands::AutoStoppedPayload {
+                    reason: reason.to_string(),
+                    video,
+                    error,
+                },
+            );
+        } else {
+            tracing::warn!(
+                "background completion ({}) finished without app handle or callback: ok={}",
+                reason,
+                completed.is_ok()
+            );
+        }
+    }));
+    if let Err(payload) = res {
+        let msg = panic_payload_message(payload);
+        tracing::error!("background completion worker panicked while handling {reason}: {msg}");
+        if let Some(handle) = app_handle.lock().ok().and_then(|guard| guard.clone()) {
+            let _ = handle.emit(
+                completion_event_name(reason),
+                crate::commands::AutoStoppedPayload {
+                    reason: reason.to_string(),
+                    video: None,
+                    error: Some(format!("เกิดข้อผิดพลาดระหว่างบันทึกคลิปในเบื้องหลัง: {msg}")),
+                },
+            );
+        }
+    }
+}
+
+fn spawn_completion_worker_with_backoff(
+    rx: Receiver<BackgroundCompletionJob>,
+    app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
+    backoff: &'static [Duration],
+) {
+    thread::Builder::new()
+        .name("packing-cam-finalize".to_string())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                run_completion_job_with_backoff(job, &app_handle, backoff);
+            }
+        })
+        .expect("failed to spawn recording finalization worker thread");
 }
 
 fn spawn_completion_worker(
     rx: Receiver<BackgroundCompletionJob>,
     app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
 ) {
-    thread::Builder::new()
-        .name("packing-cam-finalize".to_string())
-        .spawn(move || {
-            while let Ok(job) = rx.recv() {
-                let completed = job
-                    .result
-                    .and_then(FinalizedRecording::into_completed_with_hash);
-                if let Some(cb) = job.callback {
-                    cb(job.reason, completed);
-                } else if let Some(handle) =
-                    app_handle.lock().ok().and_then(|guard| guard.clone())
-                {
-                    crate::commands::handle_auto_stopped(&handle, job.reason, completed);
-                } else {
-                    tracing::warn!(
-                        "background completion ({}) finished without app handle or callback: ok={}",
-                        job.reason,
-                        completed.is_ok()
-                    );
-                }
-            }
-        })
-        .expect("failed to spawn recording finalization worker thread");
+    spawn_completion_worker_with_backoff(rx, app_handle, &COMPLETION_RETRY_BACKOFF);
 }
 
 /// Sends a finalized `StopRecording` result back to the caller. If the caller already
 /// timed out and dropped its receiver, routes the result to the background completion
-/// worker instead of discarding it (R6/R12).
+/// worker instead of discarding it (R6/R12, T13).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn deliver_stop_reply(
+fn deliver_stop_reply_with_persist(
     reply: Sender<Result<FinalizedRecording, String>>,
     res: Result<FinalizedRecording, String>,
     completion_tx: &Sender<BackgroundCompletionJob>,
     fallback_callback: Option<CompletionCallback>,
+    pending_persist: Option<&Arc<PendingPersistTracker>>,
 ) {
     if let Err(mpsc::SendError(orphaned)) = reply.send(res) {
         tracing::warn!(
             "stop_recording caller dropped reply receiver (timed out); routing finalized clip to background completion worker"
         );
+        let persist_guard = pending_persist.map(|tracker| tracker.begin());
         let job = BackgroundCompletionJob {
             reason: "stop_timeout",
             result: orphaned,
             callback: fallback_callback,
+            _persist_guard: persist_guard,
         };
         if let Err(err) = completion_tx.send(job) {
             tracing::error!("failed to enqueue timed-out stop_recording completion: {err}");
         }
     }
+}
+
+
+/// Sends `StartRecording` `Ok(())` to the caller; if the caller already timed out and
+/// dropped its receiver, invokes `on_dropped` so the backend recording is aborted/finalized
+/// immediately rather than left orphaned (T12).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn deliver_start_reply<F>(reply: Sender<Result<(), String>>, on_dropped: F) -> bool
+where
+    F: FnOnce(),
+{
+    if reply.send(Ok(())).is_err() {
+        tracing::warn!(
+            "start_recording caller dropped reply receiver (timed out); aborting orphaned recording"
+        );
+        on_dropped();
+        return false;
+    }
+    true
+}
+
+/// Pushes a raw CCTV frame into the bounded channel without cloning when all channel
+/// slots are already occupied, and recycles returned buffers when available (R14).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn push_cctv_frame(
+    frame: &mut Vec<u8>,
+    frame_bytes: usize,
+    frame_tx: &mpsc::SyncSender<Vec<u8>>,
+    recycle_rx: &Receiver<Vec<u8>>,
+    in_flight: &AtomicUsize,
+) -> bool {
+    if in_flight.load(Ordering::Acquire) >= 2 {
+        return true;
+    }
+    let next_buf = match recycle_rx.try_recv() {
+        Ok(mut recycled) => {
+            if recycled.len() != frame_bytes {
+                recycled.resize(frame_bytes, 0);
+            }
+            recycled
+        }
+        Err(_) => vec![0u8; frame_bytes],
+    };
+    let to_send = std::mem::replace(frame, next_buf);
+    match frame_tx.try_send(to_send) {
+        Ok(()) => {
+            in_flight.fetch_add(1, Ordering::Release);
+            true
+        }
+        Err(mpsc::TrySendError::Full(returned)) => {
+            *frame = returned;
+            true
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn engine_cmd_deadline(caller_timeout: Duration) -> Instant {
+    Instant::now() + caller_timeout.saturating_sub(ENGINE_DEADLINE_SAFETY_MARGIN)
 }
 
 /// Returns `true` when `now` has reached or passed `deadline` (R12).
@@ -467,6 +750,7 @@ struct CaptureLoopShared {
     app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     completion_tx: Sender<BackgroundCompletionJob>,
     completion_callback: Arc<Mutex<Option<CompletionCallback>>>,
+    pending_persist: Arc<PendingPersistTracker>,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -500,6 +784,66 @@ enum EngineCommand {
     },
 }
 
+fn capture_respawn_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(500 * (1u64 << attempt.min(4))).min(Duration::from_secs(5))
+}
+
+fn spawn_capture_thread(
+    cmd_rx: Receiver<EngineCommand>,
+    shared: CaptureLoopShared,
+    respawn_count: u32,
+) {
+    let spawn_res = thread::Builder::new()
+        .name("packing-cam-capture".to_string())
+        .spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                platform::run_capture_loop(&cmd_rx, &shared);
+            }));
+            if let Err(payload) = res {
+                let msg = panic_payload_message(payload);
+                let can_respawn = !shared.shutting_down.load(Ordering::Acquire)
+                    && respawn_count < MAX_CAPTURE_RESPAWNS;
+                tracing::error!(
+                    "capture thread panicked (attempt {}/{}, can_respawn={}): {msg}",
+                    respawn_count + 1,
+                    MAX_CAPTURE_RESPAWNS,
+                    can_respawn
+                );
+                shared.recording_flag.store(false, Ordering::Release);
+                shared.finalizing_flag.store(false, Ordering::Release);
+                if let Ok(mut guard) = shared.active_recording.lock() {
+                    *guard = None;
+                }
+                let _ = shared.preview_tx.send(Vec::new());
+                #[cfg(target_os = "windows")]
+                platform::clear_shutdown_block_after_panic(&shared.app_handle, &shared.main_hwnd);
+                if let Ok(guard) = shared.app_handle.lock() {
+                    if let Some(ref handle) = *guard {
+                        let notice = if can_respawn {
+                            "ระบบประมวลผลกล้องหยุดทำงานกะทันหัน กำลังเริ่มต้นระบบกล้องใหม่อัตโนมัติ กรุณากด เชื่อมต่อกล้องใหม่"
+                        } else {
+                            "ระบบประมวลผลกล้องหยุดทำงานซ้ำหลายครั้ง กรุณาปิดและเปิดโปรแกรมใหม่"
+                        };
+                        let _ = handle.emit("camera-disconnected", notice.to_string());
+                    }
+                }
+                if can_respawn {
+                    thread::sleep(capture_respawn_backoff(respawn_count));
+                    if !shared.shutting_down.load(Ordering::Acquire) {
+                        spawn_capture_thread(cmd_rx, shared, respawn_count + 1);
+                    }
+                }
+            }
+        });
+    if let Err(err) = spawn_res {
+        if respawn_count == 0 {
+            panic!("failed to spawn camera capture thread: {err}");
+        } else {
+            tracing::error!("failed to respawn camera capture thread: {err}");
+        }
+    }
+}
+
 pub struct CameraEngine {
     tx: Mutex<Sender<EngineCommand>>,
     preview_rx: watch::Receiver<Vec<u8>>,
@@ -511,6 +855,7 @@ pub struct CameraEngine {
     main_hwnd: Arc<AtomicIsize>,
     app_handle: Arc<Mutex<Option<tauri::AppHandle>>>,
     completion_callback: Arc<Mutex<Option<CompletionCallback>>>,
+    pending_persist: Arc<PendingPersistTracker>,
 }
 
 impl Default for CameraEngine {
@@ -543,64 +888,26 @@ impl CameraEngine {
         let completion_callback: Arc<Mutex<Option<CompletionCallback>>> =
             Arc::new(Mutex::new(None));
         let loop_completion_cb = Arc::clone(&completion_callback);
+        let pending_persist = PendingPersistTracker::new();
+        let loop_pending_persist = Arc::clone(&pending_persist);
 
         let (completion_tx, completion_rx) = mpsc::channel::<BackgroundCompletionJob>();
         spawn_completion_worker(completion_rx, worker_app);
 
-        thread::Builder::new()
-            .name("packing-cam-capture".to_string())
-            .spawn(move || {
-                let panic_flag = Arc::clone(&loop_flag);
-                let panic_finalizing = Arc::clone(&loop_finalizing);
-                let panic_active = Arc::clone(&loop_active);
-                let panic_preview = Arc::clone(&preview_tx);
-                let panic_app = Arc::clone(&loop_app);
-                #[cfg(target_os = "windows")]
-                let panic_hwnd = Arc::clone(&loop_hwnd);
-                let shared = CaptureLoopShared {
-                    preview_tx: loop_preview_tx,
-                    recording_flag: loop_flag,
-                    finalizing_flag: loop_finalizing,
-                    shutting_down: loop_shutting_down,
-                    active_recording: loop_active,
-                    camera_gen: loop_gen,
-                    main_hwnd: loop_hwnd,
-                    app_handle: loop_app,
-                    completion_tx,
-                    completion_callback: loop_completion_cb,
-                };
-                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    platform::run_capture_loop(cmd_rx, shared);
-                }));
-                if let Err(payload) = res {
-                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                        (*s).to_string()
-                    } else if let Some(s) = payload.downcast_ref::<String>() {
-                        s.clone()
-                    } else {
-                        "unknown panic".to_string()
-                    };
-                    tracing::error!("capture thread panicked: {msg}");
-                    panic_flag.store(false, Ordering::Release);
-                    panic_finalizing.store(false, Ordering::Release);
-                    if let Ok(mut guard) = panic_active.lock() {
-                        *guard = None;
-                    }
-                    let _ = panic_preview.send(Vec::new());
-                    #[cfg(target_os = "windows")]
-                    platform::clear_shutdown_block_after_panic(&panic_app, &panic_hwnd);
-                    if let Ok(guard) = panic_app.lock() {
-                        if let Some(ref handle) = *guard {
-                            let _ = handle.emit(
-                                "camera-disconnected",
-                                "ระบบประมวลผลกล้องหยุดทำงานกะทันหัน กรุณากด เชื่อมต่อกล้องใหม่ หรือรีสตาร์ทโปรแกรม"
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-            })
-            .expect("failed to spawn camera capture thread");
+        let shared = CaptureLoopShared {
+            preview_tx: loop_preview_tx,
+            recording_flag: loop_flag,
+            finalizing_flag: loop_finalizing,
+            shutting_down: loop_shutting_down,
+            active_recording: loop_active,
+            camera_gen: loop_gen,
+            main_hwnd: loop_hwnd,
+            app_handle: loop_app,
+            completion_tx,
+            completion_callback: loop_completion_cb,
+            pending_persist: loop_pending_persist,
+        };
+        spawn_capture_thread(cmd_rx, shared, 0);
 
         Self {
             tx: Mutex::new(cmd_tx),
@@ -613,6 +920,7 @@ impl CameraEngine {
             main_hwnd,
             app_handle,
             completion_callback,
+            pending_persist,
         }
     }
 
@@ -623,7 +931,7 @@ impl CameraEngine {
     }
 
     /// Registers an optional override callback invoked by the background completion worker
-    /// for auto-stopped or timed-out `stop_recording` clips (instead of `commands::handle_auto_stopped`).
+    /// for auto-stopped or timed-out `stop_recording` clips (instead of direct DB persist/event emit).
     pub fn set_completion_callback(&self, callback: Option<CompletionCallback>) {
         if let Ok(mut guard) = self.completion_callback.lock() {
             *guard = callback;
@@ -644,10 +952,25 @@ impl CameraEngine {
         self.shutting_down.load(Ordering::Acquire)
     }
 
-    /// Returns `true` while a clip is actively recording OR its MP4 file is still being finalized.
-    /// Used by the Windows `WM_QUERYENDSESSION` subclass and close guard (R13).
+    /// Begins tracking an in-flight post-finalize hash/DB persistence job (T13).
+    /// Keep the returned [`PendingPersistGuard`] alive until `persist_completed` finishes.
+    pub fn begin_pending_persist(&self) -> PendingPersistGuard {
+        self.pending_persist.begin()
+    }
+
+    /// Waits up to `timeout` for all in-flight [`PendingPersistGuard`] jobs to finish
+    /// (used by `RunEvent::Exit` drain, T13). Returns `true` when all jobs drained.
+    pub fn wait_for_pending_persists(&self, timeout: Duration) -> bool {
+        self.pending_persist.wait_until_drained(timeout)
+    }
+
+    /// Returns `true` while a clip is actively recording, its MP4 file is still being
+    /// finalized, or its hash/DB persistence is still in flight (R13, T13).
+    /// Used by the Windows `WM_QUERYENDSESSION` subclass and close guard.
     pub fn is_recording_or_finalizing(&self) -> bool {
-        self.recording_flag.load(Ordering::Acquire) || self.finalizing_flag.load(Ordering::Acquire)
+        self.recording_flag.load(Ordering::Acquire)
+            || self.finalizing_flag.load(Ordering::Acquire)
+            || self.pending_persist.has_pending()
     }
 
     pub fn active_recording(&self) -> Option<ActiveRecordingInfo> {
@@ -698,7 +1021,7 @@ impl CameraEngine {
     }
 
     pub fn list_cameras(&self) -> Result<Vec<CameraDevice>, String> {
-        let deadline = Instant::now() + CAMERA_CMD_TIMEOUT;
+        let deadline = engine_cmd_deadline(CAMERA_CMD_TIMEOUT);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::ListCameras {
             deadline,
@@ -713,7 +1036,7 @@ impl CameraEngine {
         if self.is_shutting_down() {
             return Err("โปรแกรมกำลังปิดหรืออัปเดต ไม่สามารถเปิดกล้องใหม่ได้".to_string());
         }
-        let deadline = Instant::now() + CAMERA_CMD_TIMEOUT;
+        let deadline = engine_cmd_deadline(CAMERA_CMD_TIMEOUT);
         let gen = self.camera_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::StartCamera {
@@ -728,7 +1051,7 @@ impl CameraEngine {
     }
 
     pub fn stop_camera(&self, expected_gen: Option<u64>) -> Result<(), String> {
-        let deadline = Instant::now() + CAMERA_CMD_TIMEOUT;
+        let deadline = engine_cmd_deadline(CAMERA_CMD_TIMEOUT);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::StopCamera {
             expected_gen,
@@ -744,7 +1067,7 @@ impl CameraEngine {
         if self.is_shutting_down() {
             return Err("โปรแกรมกำลังปิดหรืออัปเดต ไม่สามารถเริ่มอัดวิดีโอใหม่ได้".to_string());
         }
-        let deadline = Instant::now() + CAMERA_CMD_TIMEOUT;
+        let deadline = engine_cmd_deadline(CAMERA_CMD_TIMEOUT);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::StartRecording {
             meta,
@@ -759,15 +1082,29 @@ impl CameraEngine {
     pub fn stop_recording(&self) -> Result<CompletedRecording, String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send(EngineCommand::StopRecording { reply: reply_tx })?;
-        let finalized = reply_rx.recv_timeout(STOP_RECORDING_TIMEOUT).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Timeout => {
-                "กล้องหรือตัวเข้ารหัสไม่ตอบสนองระหว่างจบคลิป (หมดเวลา 60 วินาที) — กรุณาปิดและเปิดโปรแกรมใหม่ ไฟล์ที่บันทึกได้จะถูกกู้คืนอัตโนมัติ"
-                    .to_string()
+        let finalized = match reply_rx.recv_timeout(STOP_RECORDING_TIMEOUT) {
+            Ok(res) => res?,
+            Err(mpsc::RecvTimeoutError::Timeout) => match reply_rx.try_recv() {
+                Ok(res) => res?,
+                Err(mpsc::TryRecvError::Empty) => {
+                    return Err(
+                        "กล้องหรือตัวเข้ารหัสตอบสนองช้าระหว่างจบคลิป (เกิน 60 วินาที) — ระบบยังดำเนินการบันทึกไฟล์ต่อในเบื้องหลัง และจะแจ้งเตือนเมื่อบันทึกเสร็จ"
+                            .to_string(),
+                    );
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err("ไม่สามารถจบคลิปได้".to_string());
+                }
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("ไม่สามารถจบคลิปได้".to_string());
             }
-            mpsc::RecvTimeoutError::Disconnected => "ไม่สามารถจบคลิปได้".to_string(),
-        })??;
+        };
         // Compute SHA-256 on the caller's blocking thread (never on the capture thread, R12).
-        finalized.into_completed_with_hash()
+        finalized.into_completed_with_hash_retry(
+            COMPLETION_RETRY_MAX_ATTEMPTS,
+            &COMPLETION_RETRY_BACKOFF,
+        )
     }
 
     fn send(&self, cmd: EngineCommand) -> Result<(), String> {
@@ -816,9 +1153,9 @@ mod platform {
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_ALL_SAMPLES_INDEPENDENT,
         MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
         MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_CURRENT_TYPE_INDEX,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MFMediaType_Video, MFSTARTUP_FULL, MF_VERSION,
+        MFMediaType_Video, MFSTARTUP_FULL, MF_E_NO_MORE_TYPES, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -977,6 +1314,8 @@ mod platform {
 
     struct CctvReader {
         frame_rx: Receiver<Vec<u8>>,
+        recycle_tx: mpsc::SyncSender<Vec<u8>>,
+        in_flight: Arc<AtomicUsize>,
         stop_flag: Arc<AtomicBool>,
         child: Mutex<Option<Child>>,
         _job: Option<JobObjectGuard>,
@@ -1018,7 +1357,7 @@ mod platform {
     }
 
     struct ActiveRecording {
-        writer: IMFSinkWriter,
+        writer: Option<IMFSinkWriter>,
         stream_index: u32,
         meta: RecordingMeta,
         tmp_path: PathBuf,
@@ -1033,6 +1372,32 @@ mod platform {
         /// Order / time / station text burned into every frame.
         overlay: FrameOverlay,
         overlay_failures: u32,
+        disarmed: bool,
+    }
+
+    impl Drop for ActiveRecording {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            self.disarmed = true;
+            tracing::warn!(
+                "ActiveRecording dropped without normal finish (panic unwind); attempting best-effort Finalize and recovery for {:?}",
+                self.tmp_path
+            );
+            if let Some(writer) = self.writer.take() {
+                let finalize_res = unsafe { writer.Finalize() };
+                drop(writer);
+                if let Err(err) = finalize_res {
+                    tracing::warn!("best-effort Finalize during ActiveRecording Drop failed: {err}");
+                }
+            }
+            let _ = preserve_failed_recording(
+                &self.tmp_path,
+                &self.meta.final_path,
+                &self.meta.base_dir,
+            );
+        }
     }
 
     #[derive(PartialEq, Eq)]
@@ -1047,7 +1412,11 @@ mod platform {
         app_handle.lock().ok().and_then(|guard| guard.clone())
     }
 
-    fn emit_event(app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>, event: &str, payload: String) {
+    fn emit_event<T: Serialize + Clone>(
+        app_handle: &Arc<Mutex<Option<tauri::AppHandle>>>,
+        event: &str,
+        payload: T,
+    ) {
         if let Some(handle) = app_handle_clone(app_handle) {
             let _ = handle.emit(event, payload);
         }
@@ -1283,6 +1652,8 @@ mod platform {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stderr_buf = Arc::new(Mutex::new(String::new()));
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let in_flight = Arc::new(AtomicUsize::new(0));
 
         let stderr_stop = Arc::clone(&stop_flag);
         let stderr_store = Arc::clone(&stderr_buf);
@@ -1306,18 +1677,24 @@ mod platform {
         });
 
         let reader_stop = Arc::clone(&stop_flag);
+        let reader_in_flight = Arc::clone(&in_flight);
         let reader_thread = thread::spawn(move || {
             let mut frame = vec![0u8; frame_bytes];
             while !reader_stop.load(Ordering::Acquire) {
                 if stdout.read_exact(&mut frame).is_err() {
                     break;
                 }
-                let _ = frame_tx.try_send(frame.clone());
+                if !push_cctv_frame(&mut frame, frame_bytes, &frame_tx, &recycle_rx, &reader_in_flight)
+                {
+                    break;
+                }
             }
         });
 
         let cctv = CctvReader {
             frame_rx,
+            recycle_tx,
+            in_flight,
             stop_flag,
             child: Mutex::new(Some(child)),
             _job: job,
@@ -1329,7 +1706,10 @@ mod platform {
         // Wait up to 10 seconds for the first decoded frame so UI sees real connection failures.
         let first_frame = cctv.frame_rx.recv_timeout(Duration::from_secs(10));
         match first_frame {
-            Ok(_) => Ok(ActiveCamera {
+            Ok(frame) => {
+                cctv.in_flight.fetch_sub(1, Ordering::Release);
+                let _ = cctv.recycle_tx.try_send(frame);
+                Ok(ActiveCamera {
                 source: ActiveSource::Cctv(cctv),
                 format: ActualCameraFormat {
                     width,
@@ -1343,7 +1723,8 @@ mod platform {
                 fps_num: fps,
                 fps_den: 1,
                 input_stride: width.saturating_mul(4) as i32,
-            }),
+                })
+            }
             Err(_) => {
                 let err_detail = cctv
                     .stderr_buf
@@ -1368,12 +1749,19 @@ mod platform {
     unsafe fn enumerate_usb_native_modes(
         reader: &IMFSourceReader,
     ) -> Vec<(UsbModeCandidate, IMFMediaType)> {
+        const MAX_USB_NATIVE_MODES: u32 = 4096;
         let mut modes = Vec::new();
-        for idx in 0..128u32 {
-            let Ok(mt) =
-                reader.GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, idx)
-            else {
-                break;
+        for idx in 0..MAX_USB_NATIVE_MODES {
+            let mt = match reader
+                .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, idx)
+            {
+                Ok(mt) => mt,
+                Err(err) => {
+                    if err.code() != MF_E_NO_MORE_TYPES {
+                        tracing::debug!("GetNativeMediaType stopped at index {idx} with {err}");
+                    }
+                    break;
+                }
             };
             let Ok(frame_size) = mt.GetUINT64(&MF_MT_FRAME_SIZE) else {
                 continue;
@@ -1452,31 +1840,18 @@ mod platform {
     unsafe fn create_usb_source_reader(
         source: &IMFMediaSource,
     ) -> Result<IMFSourceReader, String> {
-        // Prefer advanced video processing (R11) so MF can decode MJPG/YUV and handle
-        // fractional frame rates via the Video Processor MFT; fall back to basic video
-        // processing if a driver rejects the advanced flag.
-        for attr_key in [
-            &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
-            &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-        ] {
-            let mut reader_attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut reader_attrs, 1).map_err(|e| e.to_string())?;
-            let reader_attrs =
-                reader_attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
-            reader_attrs
-                .SetUINT32(attr_key, 1)
-                .map_err(|e| e.to_string())?;
-            match MFCreateSourceReaderFromMediaSource(source, Some(&reader_attrs)) {
-                Ok(reader) => return Ok(reader),
-                Err(err) if *attr_key == MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING => {
-                    tracing::warn!(
-                        "SourceReader with advanced video processing failed ({err}); falling back to standard video processing"
-                    );
-                }
-                Err(err) => return Err(format!("สร้าง SourceReader ไม่สำเร็จ: {err}")),
-            }
-        }
-        Err("สร้าง SourceReader ไม่สำเร็จ".to_string())
+        // Use basic video processing (T4): advanced video processing enables the Video
+        // Processor MFT which can silently upscale or duplicate frames from a lower native
+        // device mode (e.g. 640x480) while reporting the requested output resolution.
+        let mut reader_attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut reader_attrs, 1).map_err(|e| e.to_string())?;
+        let reader_attrs =
+            reader_attrs.ok_or_else(|| "MFCreateAttributes returned None".to_string())?;
+        reader_attrs
+            .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+            .map_err(|e| e.to_string())?;
+        MFCreateSourceReaderFromMediaSource(source, Some(&reader_attrs))
+            .map_err(|e| format!("สร้าง SourceReader ไม่สำเร็จ: {e}"))
     }
 
     fn open_usb_camera(config: &CameraConfig) -> Result<ActiveCamera, String> {
@@ -1527,9 +1902,20 @@ mod platform {
                 select_best_usb_mode_index(&candidates, config.width, config.height, config.fps);
             let mut format_fallback = best_selection.map(|(_, fb)| fb).unwrap_or(false);
 
+            let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
             let set_res: Result<(), windows::core::Error> =
                 if let Some((best_idx, _)) = best_selection {
                     let (best_candidate, ref best_native_mt) = native_modes[best_idx];
+                    // Explicitly lock the device's selected native media type BEFORE requesting
+                    // RGB32 output so MF does not leave the source on a lower default mode (T4).
+                    if let Err(err) = reader.SetCurrentMediaType(stream, None, best_native_mt) {
+                        tracing::warn!(
+                            "failed to set native USB media type ({}x{}@{}fps) first ({err}); continuing with RGB32 request",
+                            best_candidate.width,
+                            best_candidate.height,
+                            best_candidate.display_fps()
+                        );
+                    }
                     try_set_usb_rgb32_from_native(&reader, best_native_mt)
                         .or_else(|_| try_set_usb_rgb32_rational(&reader, Some(best_candidate)))
                 } else {
@@ -1574,7 +1960,7 @@ mod platform {
             }
 
             let actual = reader
-                .GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)
+                .GetCurrentMediaType(stream)
                 .map_err(|e| e.to_string())?;
 
             let frame_size = actual
@@ -1613,6 +1999,55 @@ mod platform {
                             > NTSC_TOLERANCE_MFPS))
             {
                 format_fallback = true;
+            }
+
+            // Verify the hardware source's actual current native media type (T4) so
+            // format_fallback accurately detects when the device settled on a different
+            // native mode than requested or reported by the reader output.
+            if let Ok(native_actual) =
+                reader.GetNativeMediaType(stream, MF_SOURCE_READER_CURRENT_TYPE_INDEX.0 as u32)
+            {
+                if let Ok(native_size) = native_actual.GetUINT64(&MF_MT_FRAME_SIZE) {
+                    let native_w = (native_size >> 32) as u32;
+                    let native_h = (native_size & 0xFFFF_FFFF) as u32;
+                    let (native_fps_num, native_fps_den) = native_actual
+                        .GetUINT64(&MF_MT_FRAME_RATE)
+                        .ok()
+                        .map(|fr| {
+                            let num = ((fr >> 32) as u32).max(1);
+                            let den = ((fr & 0xFFFF_FFFF) as u32).max(1);
+                            (num, den)
+                        })
+                        .unwrap_or((fps_num, fps_den));
+                    let native_mode = UsbModeCandidate {
+                        width: native_w,
+                        height: native_h,
+                        fps_num: native_fps_num,
+                        fps_den: native_fps_den,
+                    };
+                    if native_w != width || native_h != height {
+                        tracing::warn!(
+                            "USB camera current native mode {}x{} differs from output {}x{}",
+                            native_w,
+                            native_h,
+                            width,
+                            height
+                        );
+                        format_fallback = true;
+                    }
+                    if config.width > 0
+                        && config.height > 0
+                        && (native_w != config.width
+                            || native_h != config.height
+                            || (config.fps > 0
+                                && native_mode
+                                    .milli_fps()
+                                    .abs_diff(u64::from(config.fps) * 1000)
+                                    > NTSC_TOLERANCE_MFPS))
+                    {
+                        format_fallback = true;
+                    }
+                }
             }
 
             let stride = actual
@@ -1801,7 +2236,7 @@ mod platform {
                 &crate::overlay::gdi::render_text,
             );
             Ok(ActiveRecording {
-                writer,
+                writer: Some(writer),
                 stream_index,
                 meta,
                 tmp_path,
@@ -1815,13 +2250,14 @@ mod platform {
                 max_duration,
                 overlay,
                 overlay_failures: 0,
+                disarmed: false,
             })
         }
     }
 
-    /// Moves an unfinalized temp file into `<base_dir>/recovered/` so it is never
-    /// deleted automatically. Returns where the file ended up.
-    fn preserve_failed_recording(tmp_path: &Path, base_dir: &Path) -> String {
+    /// Moves an unfinalized temp file (and its `.pcam-meta.json` sidecar, T31) into
+    /// `<base_dir>/recovered/` so it is never deleted automatically. Returns where the file ended up.
+    fn preserve_failed_recording(tmp_path: &Path, final_path: &Path, base_dir: &Path) -> String {
         let stem = tmp_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1836,17 +2272,28 @@ mod platform {
         if fs::create_dir_all(&dir).is_ok() {
             let target = unique_recovered_path(&dir, &format!("{stem}.incomplete"));
             if rename_with_retry_for(tmp_path, &target, 20, FINAL_RENAME_DELAY).is_ok() {
+                move_recording_sidecar(final_path, &target);
                 return target.display().to_string();
             }
         }
         tmp_path.display().to_string()
     }
 
+    fn abort_unstarted_recording(mut rec: ActiveRecording) {
+        rec.disarmed = true;
+        if let Some(writer) = rec.writer.take() {
+            let _ = unsafe { writer.Finalize() };
+            drop(writer);
+        }
+        let _ = fs::remove_file(&rec.tmp_path);
+        remove_recording_sidecar(&rec.meta.final_path);
+    }
+
     /// Finalizes the MP4 and moves it to its final path WITHOUT computing SHA-256 so the
     /// capture thread never stalls on disk hashing (R12). A file that was written successfully
     /// is never deleted here: on failure it stays on disk (or in `recovered/`) and the error
     /// says where.
-    fn finalize_sink_writer(rec: ActiveRecording) -> Result<FinalizedRecording, String> {
+    fn finalize_sink_writer(mut rec: ActiveRecording) -> Result<FinalizedRecording, String> {
         let ended_wall = Utc::now();
         let wall_ms = rec.started_at.elapsed().as_millis() as u64;
         let frame_ms = 1000 / u64::from(rec.format.fps.max(1));
@@ -1856,13 +2303,17 @@ mod platform {
             .filter(|ms| *ms > 0)
             .unwrap_or(wall_ms);
 
-        let finalize_res = unsafe { rec.writer.Finalize() };
-        drop(rec.writer);
+        let finalize_res = if let Some(writer) = rec.writer.take() {
+            let res = unsafe { writer.Finalize() };
+            drop(writer);
+            res
+        } else {
+            Ok(())
+        };
         if let Err(e) = finalize_res {
-            let kept = preserve_failed_recording(&rec.tmp_path, &rec.meta.base_dir);
-            if !rec.meta.final_path.exists() {
-                remove_recording_sidecar(&rec.meta.final_path);
-            }
+            let kept =
+                preserve_failed_recording(&rec.tmp_path, &rec.meta.final_path, &rec.meta.base_dir);
+            rec.disarmed = true;
             return Err(format!(
                 "ปิดไฟล์ MP4 ไม่สำเร็จ: {e} — เก็บไฟล์ส่วนที่บันทึกได้ไว้ที่ {kept}"
             ));
@@ -1874,11 +2325,13 @@ mod platform {
             FINAL_RENAME_ATTEMPTS,
             FINAL_RENAME_DELAY,
         ) {
+            rec.disarmed = true;
             return Err(format!(
                 "ย้ายไฟล์ MP4 ไปปลายทางไม่สำเร็จ: {err} — ไฟล์ที่บันทึกเสร็จแล้วยังอยู่ที่ {} และจะถูกย้ายไปโฟลเดอร์ {RECOVERED_DIR_NAME} อัตโนมัติ",
                 rec.tmp_path.display()
             ));
         }
+        rec.disarmed = true;
 
         let keep_note = format!(
             "ไฟล์คลิปอยู่ที่ {} และจะถูกนำเข้าฐานข้อมูลอัตโนมัติเมื่อเปิดโปรแกรมครั้งถัดไป",
@@ -1889,12 +2342,12 @@ mod platform {
             .len();
 
         Ok(FinalizedRecording {
-            final_path: rec.meta.final_path,
-            rel_path: rec.meta.rel_path,
+            final_path: rec.meta.final_path.clone(),
+            rel_path: rec.meta.rel_path.clone(),
             base_dir: rec.meta.base_dir.to_string_lossy().to_string(),
-            order: rec.meta.order,
-            operator: rec.meta.operator,
-            station: rec.meta.station,
+            order: rec.meta.order.clone(),
+            operator: rec.meta.operator.clone(),
+            station: rec.meta.station.clone(),
             width: rec.format.width,
             height: rec.format.height,
             fps: rec.format.fps,
@@ -2132,6 +2585,7 @@ mod platform {
         let Some(rec) = recording.take() else {
             return;
         };
+        let order = rec.meta.order.clone();
         // Enter finalizing BEFORE clearing recording_flag so is_recording_or_finalizing()
         // never briefly drops to false during Finalize + rename (R13).
         let _finalizing = FinalizingGuard::enter(&shared.finalizing_flag);
@@ -2139,7 +2593,17 @@ mod platform {
         if let Ok(mut guard) = shared.active_recording.lock() {
             *guard = None;
         }
+        // Notify UI immediately upon stopping capture BEFORE finalizing and slow hash+DB persist (T14).
+        emit_event(
+            &shared.app_handle,
+            "recording-stopped",
+            RecordingStoppedPayload {
+                reason: reason.to_string(),
+                order,
+            },
+        );
         let result = finalize_sink_writer(rec);
+        let persist_guard = shared.pending_persist.begin();
         drop(_finalizing);
         set_shutdown_block(&shared.app_handle, &shared.main_hwnd, None);
         let callback = shared
@@ -2151,6 +2615,7 @@ mod platform {
             reason,
             result,
             callback,
+            _persist_guard: Some(persist_guard),
         }) {
             tracing::error!("failed to enqueue auto-stop completion ({reason}): {err}");
         }
@@ -2291,7 +2756,28 @@ mod platform {
                             &shared.main_hwnd,
                             Some("กำลังบันทึกวิดีโอการแพ็กสินค้า"),
                         );
-                        let _ = reply.send(Ok(()));
+                        deliver_start_reply(reply, || {
+                            if let Some(orphaned_rec) = recording.take() {
+                                let _finalizing = FinalizingGuard::enter(&shared.finalizing_flag);
+                                shared.recording_flag.store(false, Ordering::Release);
+                                if let Ok(mut guard) = shared.active_recording.lock() {
+                                    *guard = None;
+                                }
+                                abort_unstarted_recording(orphaned_rec);
+                            } else {
+                                shared.recording_flag.store(false, Ordering::Release);
+                                if let Ok(mut guard) = shared.active_recording.lock() {
+                                    *guard = None;
+                                }
+                            }
+                            set_shutdown_block(&shared.app_handle, &shared.main_hwnd, None);
+                            emit_event(
+                                &shared.app_handle,
+                                "recording-warning",
+                                "คำสั่งเริ่มอัดวิดีโอหมดเวลาระหว่างเตรียมไฟล์ ระบบได้ยกเลิกการอัดที่ค้างไว้แล้ว กรุณาสแกนใหม่อีกครั้ง"
+                                    .to_string(),
+                            );
+                        });
                     }
                     Err(err) => {
                         let _ = reply.send(Err(err));
@@ -2309,14 +2795,19 @@ mod platform {
                     *guard = None;
                 }
                 let res = finalize_sink_writer(rec);
-                drop(_finalizing);
                 set_shutdown_block(&shared.app_handle, &shared.main_hwnd, None);
                 let fallback_cb = shared
                     .completion_callback
                     .lock()
                     .ok()
                     .and_then(|guard| guard.clone());
-                deliver_stop_reply(reply, res, &shared.completion_tx, fallback_cb);
+                deliver_stop_reply_with_persist(
+                    reply,
+                    res,
+                    &shared.completion_tx,
+                    fallback_cb,
+                    Some(&shared.pending_persist),
+                );
             }
             EngineCommand::Shutdown { reply } => {
                 let _finalizing = FinalizingGuard::enter(&shared.finalizing_flag);
@@ -2337,7 +2828,7 @@ mod platform {
         LoopControl::Continue
     }
 
-    pub fn run_capture_loop(cmd_rx: Receiver<EngineCommand>, shared: CaptureLoopShared) {
+    pub fn run_capture_loop(cmd_rx: &Receiver<EngineCommand>, shared: &CaptureLoopShared) {
         let _guard = match ComGuard::init() {
             Ok(g) => g,
             Err(err) => {
@@ -2353,7 +2844,7 @@ mod platform {
 
         'outer: loop {
             while let Ok(cmd) = cmd_rx.try_recv() {
-                if handle_command(cmd, &mut camera, &mut recording, &shared) == LoopControl::Exit {
+                if handle_command(cmd, &mut camera, &mut recording, shared) == LoopControl::Exit {
                     break 'outer;
                 }
             }
@@ -2361,7 +2852,7 @@ mod platform {
             if camera.is_none() {
                 match cmd_rx.recv() {
                     Ok(cmd) => {
-                        if handle_command(cmd, &mut camera, &mut recording, &shared)
+                        if handle_command(cmd, &mut camera, &mut recording, shared)
                             == LoopControl::Exit
                         {
                             break 'outer;
@@ -2469,12 +2960,14 @@ mod platform {
                                         if let (Some(rec), Some(rel_ts)) =
                                             (recording.as_mut(), rel_ts)
                                         {
-                                            let write_res = unsafe {
-                                                let _ = sample.SetSampleTime(rel_ts);
-                                                rec.writer.WriteSample(rec.stream_index, &sample)
-                                            };
-                                            if let Err(err) = write_res {
-                                                note_write_error(rec, &shared.app_handle, &err);
+                                            if let Some(writer) = rec.writer.as_ref() {
+                                                let write_res = unsafe {
+                                                    let _ = sample.SetSampleTime(rel_ts);
+                                                    writer.WriteSample(rec.stream_index, &sample)
+                                                };
+                                                if let Err(err) = write_res {
+                                                    note_write_error(rec, &shared.app_handle, &err);
+                                                }
                                             }
                                         }
                                     }
@@ -2495,6 +2988,7 @@ mod platform {
                     ActiveSource::Cctv(ref cctv) => {
                         match cctv.frame_rx.recv_timeout(Duration::from_millis(15)) {
                             Ok(mut frame) => {
+                                cctv.in_flight.fetch_sub(1, Ordering::Release);
                                 let rel_ts = recording.as_mut().map(|rec| {
                                     let raw_ts =
                                         (rec.started_at.elapsed().as_nanos() / 100) as i64;
@@ -2527,14 +3021,17 @@ mod platform {
                                     if let Some(sample) =
                                         create_bgra_mf_sample(&frame, rel_ts, dur_100ns)
                                     {
-                                        let write_res = unsafe {
-                                            rec.writer.WriteSample(rec.stream_index, &sample)
-                                        };
-                                        if let Err(err) = write_res {
-                                            note_write_error(rec, &shared.app_handle, &err);
+                                        if let Some(writer) = rec.writer.as_ref() {
+                                            let write_res = unsafe {
+                                                writer.WriteSample(rec.stream_index, &sample)
+                                            };
+                                            if let Err(err) = write_res {
+                                                note_write_error(rec, &shared.app_handle, &err);
+                                            }
                                         }
                                     }
                                 }
+                                let _ = cctv.recycle_tx.try_send(frame);
                             }
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => {
@@ -2561,7 +3058,7 @@ mod platform {
             }
 
             if stride_changed_during_recording {
-                auto_stop_recording(&mut recording, &shared, "format_changed");
+                auto_stop_recording(&mut recording, shared, "format_changed");
                 continue;
             }
 
@@ -2572,12 +3069,12 @@ mod platform {
                 emit_event(&shared.app_handle, "camera-disconnected", msg);
                 // Keep what was captured so far instead of leaving an open clip with no
                 // camera behind it.
-                auto_stop_recording(&mut recording, &shared, "camera_disconnected");
+                auto_stop_recording(&mut recording, shared, "camera_disconnected");
                 continue;
             }
 
             if let Some(reason) = recording.as_mut().and_then(recording_limit_reason) {
-                auto_stop_recording(&mut recording, &shared, reason);
+                auto_stop_recording(&mut recording, shared, reason);
             }
         }
 
@@ -2606,7 +3103,7 @@ mod platform {
 mod platform {
     use super::*;
 
-    pub fn run_capture_loop(cmd_rx: Receiver<EngineCommand>, shared: CaptureLoopShared) {
+    pub fn run_capture_loop(cmd_rx: &Receiver<EngineCommand>, shared: &CaptureLoopShared) {
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 EngineCommand::ListCameras { deadline, reply } => {
@@ -2883,7 +3380,7 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::channel::<Result<FinalizedRecording, String>>();
         drop(reply_rx);
 
-        deliver_stop_reply(reply_tx, Ok(finalized), &completion_tx, Some(callback));
+        deliver_stop_reply_with_persist(reply_tx, Ok(finalized), &completion_tx, Some(callback), None);
         drop(completion_tx);
 
         let (reason, worker_tid, completed_res) = done_rx
@@ -2977,5 +3474,251 @@ mod tests {
             !err_after.contains("กำลังปิด"),
             "should no longer reject for shutdown after clearing flag: {err_after}"
         );
+    }
+
+    #[test]
+    fn engine_cmd_deadline_subtracts_safety_margin() {
+        let before = Instant::now();
+        let d = engine_cmd_deadline(Duration::from_secs(20));
+        let remaining = d.saturating_duration_since(before);
+        assert!(
+            remaining <= Duration::from_secs(17) + Duration::from_millis(200)
+                && remaining >= Duration::from_secs(16),
+            "expected ~17s deadline (20s - 3s safety margin), got {remaining:?}"
+        );
+
+        let zero_d = engine_cmd_deadline(Duration::from_secs(2));
+        assert!(
+            zero_d.saturating_duration_since(before) < Duration::from_millis(200),
+            "timeout smaller than safety margin should saturate to zero"
+        );
+    }
+
+    #[test]
+    fn dropped_start_reply_invokes_abort_callback() {
+        let (tx_alive, rx_alive) = mpsc::channel::<Result<(), String>>();
+        let aborted_alive = Arc::new(AtomicBool::new(false));
+        let flag_a = Arc::clone(&aborted_alive);
+        let delivered = deliver_start_reply(tx_alive, move || {
+            flag_a.store(true, Ordering::Release);
+        });
+        assert!(delivered);
+        assert!(!aborted_alive.load(Ordering::Acquire));
+        assert!(rx_alive.recv().unwrap().is_ok());
+
+        let (tx_dropped, rx_dropped) = mpsc::channel::<Result<(), String>>();
+        drop(rx_dropped);
+        let aborted_dropped = Arc::new(AtomicBool::new(false));
+        let flag_d = Arc::clone(&aborted_dropped);
+        let delivered = deliver_start_reply(tx_dropped, move || {
+            flag_d.store(true, Ordering::Release);
+        });
+        assert!(!delivered);
+        assert!(aborted_dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pending_persist_guard_tracks_is_recording_or_finalizing_and_wait_drains() {
+        let engine = CameraEngine::new();
+        assert!(!engine.is_recording_or_finalizing());
+        assert!(engine.wait_for_pending_persists(Duration::from_millis(10)));
+
+        let g1 = engine.begin_pending_persist();
+        let g2 = engine.begin_pending_persist();
+        assert!(engine.is_recording_or_finalizing());
+        assert!(!engine.wait_for_pending_persists(Duration::from_millis(15)));
+
+        drop(g1);
+        assert!(
+            engine.is_recording_or_finalizing(),
+            "still one pending persist active"
+        );
+
+        let killer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            drop(g2);
+        });
+        assert!(
+            engine.wait_for_pending_persists(Duration::from_secs(2)),
+            "wait_for_pending_persists must wake up as soon as last guard drops"
+        );
+        killer.join().unwrap();
+        assert!(!engine.is_recording_or_finalizing());
+    }
+
+    #[test]
+    fn completion_worker_retries_errors_and_survives_panic() {
+        const ZERO_BACKOFF: [Duration; 2] = [Duration::ZERO, Duration::ZERO];
+
+        // 1. retry_with_backoff succeeds on attempt 3 after 2 transient errors, and stops after cap.
+        let mut count = 0usize;
+        let ok = retry_with_backoff(3, &ZERO_BACKOFF, || {
+            count += 1;
+            if count < 3 {
+                Err("transient busy".to_string())
+            } else {
+                Ok("ok")
+            }
+        });
+        assert_eq!(ok.unwrap(), "ok");
+        assert_eq!(count, 3);
+
+        let mut fail_count = 0usize;
+        let err = retry_with_backoff::<(), _>(3, &ZERO_BACKOFF, || {
+            fail_count += 1;
+            Err(format!("err-{fail_count}"))
+        })
+        .unwrap_err();
+        assert_eq!(fail_count, 3);
+        assert_eq!(err, "err-3");
+
+        // 2. Worker survives panic in catch_unwind, drops PendingPersistGuard, and processes next job.
+        let dir = temp_test_dir("worker-panic");
+        let final_path = dir.join("clip.mp4");
+        fs::write(&final_path, b"abc").unwrap();
+
+        let (completion_tx, completion_rx) = mpsc::channel::<BackgroundCompletionJob>();
+        let app_handle = Arc::new(Mutex::new(None));
+        spawn_completion_worker_with_backoff(completion_rx, app_handle, &ZERO_BACKOFF);
+
+        let pending = PendingPersistTracker::new();
+        let panic_cb: CompletionCallback = Arc::new(|_, _| {
+            panic!("simulated worker panic");
+        });
+        let (done_tx, done_rx) = mpsc::channel();
+        let ok_cb: CompletionCallback = Arc::new(move |reason, res| {
+            let _ = done_tx.send((reason, res));
+        });
+
+        let sample_finalized = FinalizedRecording {
+            final_path: final_path.clone(),
+            rel_path: "clip.mp4".to_string(),
+            base_dir: dir.to_string_lossy().to_string(),
+            order: "ORD-1".to_string(),
+            operator: String::new(),
+            station: String::new(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+            duration_ms: 1000,
+            bytes: 3,
+            created_at: "2026-12-04T07:30:00Z".to_string(),
+            ended_at: "2026-12-04T07:30:01Z".to_string(),
+            write_errors: 0,
+        };
+
+        // Route via dropped reply with PendingPersistTracker, triggering panic in job 1.
+        let (rtx1, rrx1) = mpsc::channel();
+        drop(rrx1);
+        deliver_stop_reply_with_persist(
+            rtx1,
+            Ok(sample_finalized.clone()),
+            &completion_tx,
+            Some(panic_cb),
+            Some(&pending),
+        );
+
+        // Enqueue job 2 right after: worker must survive job 1's panic and process job 2!
+        let (rtx2, rrx2) = mpsc::channel();
+        drop(rrx2);
+        deliver_stop_reply_with_persist(
+            rtx2,
+            Ok(sample_finalized),
+            &completion_tx,
+            Some(ok_cb),
+            Some(&pending),
+        );
+
+        let (reason, completed_res) = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker must survive first panic and complete second job");
+        assert_eq!(reason, "stop_timeout");
+        assert_eq!(
+            completed_res.unwrap().sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(
+            pending.wait_until_drained(Duration::from_secs(2)),
+            "PendingPersistGuard must drop even when a job panics"
+        );
+        assert_eq!(completion_event_name("stop_timeout"), "recording-finalize-late");
+        assert_eq!(completion_event_name("max_duration"), "recording-auto-stopped");
+
+        drop(completion_tx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_cctv_frame_skips_when_channel_full_and_recycles_buffers() {
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(2);
+        let in_flight = AtomicUsize::new(0);
+        let frame_bytes = 16;
+
+        let mut frame = vec![1u8; frame_bytes];
+        assert!(push_cctv_frame(
+            &mut frame,
+            frame_bytes,
+            &frame_tx,
+            &recycle_rx,
+            &in_flight
+        ));
+        assert_eq!(in_flight.load(Ordering::Acquire), 1);
+
+        frame.fill(2);
+        assert!(push_cctv_frame(
+            &mut frame,
+            frame_bytes,
+            &frame_tx,
+            &recycle_rx,
+            &in_flight
+        ));
+        assert_eq!(in_flight.load(Ordering::Acquire), 2);
+
+        // Channel is full (in_flight == 2): frame 3 is skipped without modifying channel contents.
+        frame.fill(3);
+        let ptr_before = frame.as_ptr();
+        assert!(push_cctv_frame(
+            &mut frame,
+            frame_bytes,
+            &frame_tx,
+            &recycle_rx,
+            &in_flight
+        ));
+        assert_eq!(
+            frame.as_ptr(),
+            ptr_before,
+            "must keep buffer in place when full"
+        );
+        assert_eq!(in_flight.load(Ordering::Acquire), 2);
+
+        // Drain frame 1 and recycle it back.
+        let popped = frame_rx.recv().unwrap();
+        assert_eq!(popped[0], 1);
+        in_flight.fetch_sub(1, Ordering::Release);
+        let recycled_ptr = popped.as_ptr();
+        recycle_tx.try_send(popped).unwrap();
+
+        // Next push uses the recycled buffer rather than allocating fresh memory.
+        assert!(push_cctv_frame(
+            &mut frame,
+            frame_bytes,
+            &frame_tx,
+            &recycle_rx,
+            &in_flight
+        ));
+        assert_eq!(frame.as_ptr(), recycled_ptr);
+        assert_eq!(frame_rx.recv().unwrap()[0], 2);
+        assert_eq!(frame_rx.recv().unwrap()[0], 3);
+    }
+
+    #[test]
+    fn capture_respawn_backoff_caps_at_five_seconds() {
+        assert_eq!(capture_respawn_backoff(0), Duration::from_millis(500));
+        assert_eq!(capture_respawn_backoff(1), Duration::from_secs(1));
+        assert_eq!(capture_respawn_backoff(2), Duration::from_secs(2));
+        assert_eq!(capture_respawn_backoff(3), Duration::from_secs(4));
+        assert_eq!(capture_respawn_backoff(4), Duration::from_secs(5));
+        assert_eq!(capture_respawn_backoff(10), Duration::from_secs(5));
     }
 }

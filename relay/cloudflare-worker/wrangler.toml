@@ -5,14 +5,36 @@ compatibility_date = "2026-01-01"
 [vars]
 # Target GitHub repository pinned on the server side (owner/repo)
 GITHUB_REPO = "Korraphol/Packing-Cam"
-# In-memory sliding-window rate limit fallback (requests per IP per window)
+# In-memory sliding-window rate limit fallback (requests per IP / IPv6 /64 per window)
 RATE_LIMIT_MAX = "5"
 RATE_LIMIT_WINDOW_SEC = "600"
+# Retry-After (seconds) returned when Cloudflare native RATE_LIMITER denies (matches period = 60 below)
+RATE_LIMITER_WINDOW_SEC = "60"
+# Global UTC daily report cap across all callers (uses RELAY_STATE KV if bound, else in-memory fallback)
+DAILY_REPORT_LIMIT = "100"
 
 # ---------------------------------------------------------------------------
 # Required / optional secrets (NEVER put real secrets in wrangler.toml):
+#
+# Option A (Recommended): GitHub App authentication (posts issues as bot)
+#   npx wrangler secret put GITHUB_APP_ID
+#   npx wrangler secret put GITHUB_APP_INSTALLATION_ID
+#   npx wrangler secret put GITHUB_APP_PRIVATE_KEY   # PKCS#8 PEM
+#
+# Option B (Fallback): Personal Access Token (used when GitHub App vars are unset)
 #   npx wrangler secret put GITHUB_TOKEN
-#   npx wrangler secret put INTAKE_KEY   # optional shared key (X-Packing-Cam-Key)
+#
+# Optional shared intake key (X-Packing-Cam-Key):
+#   npx wrangler secret put INTAKE_KEY
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Optional: Workers KV namespace for distributed daily cap & reportId idempotency
+# Uncomment and set your namespace id if you want persistence across isolates:
+#
+# [[kv_namespaces]]
+# binding = "RELAY_STATE"
+# id = "<your-kv-namespace-id>"
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------

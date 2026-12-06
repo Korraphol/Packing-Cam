@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  PUBLIC_ISSUE_DISCLOSURE_TEXT,
   buildReportContext,
   canAutoOpenReport,
+  canSubmitIssueReport,
+  createReportId,
   describeExportResult,
   describeIssueDeliveryStatus,
   describeIssueEndpointSource,
@@ -13,6 +16,7 @@ import {
   normalizeUiError,
   primaryIncidentKind,
   removeIncidents,
+  requiresCustomEndpointConfirmation,
   unsnoozedIncidents,
 } from './issueReport.js'
 
@@ -51,11 +55,47 @@ test('unsnoozedIncidents hides incidents postponed with "later"', () => {
   assert.deepEqual(unsnoozedIncidents([hang], undefined), [hang])
 })
 
-test('canAutoOpenReport never interrupts recording or another dialog', () => {
+test('canAutoOpenReport never interrupts station tab, recording, or another dialog', () => {
   assert.equal(canAutoOpenReport({}), true)
+  assert.equal(canAutoOpenReport({ view: 'station' }), false)
   assert.equal(canAutoOpenReport({ busy: true }), false)
   assert.equal(canAutoOpenReport({ dialogOpen: true }), false)
   assert.equal(canAutoOpenReport({ otherModalOpen: true }), false)
+})
+
+test('public disclosure, consent gate, reportId, and custom endpoint confirmation helpers (T16/T36/T39)', () => {
+  assert.equal(
+    PUBLIC_ISSUE_DISCLOSURE_TEXT,
+    'รายงานนี้จะถูกเผยแพร่เป็นสาธารณะบน github.com ทุกคนบนอินเทอร์เน็ตสามารถอ่านได้',
+  )
+  assert.equal(canSubmitIssueReport({ sending: false, publicConsent: false }), false)
+  assert.equal(canSubmitIssueReport({ sending: true, publicConsent: true }), false)
+  assert.equal(canSubmitIssueReport({ sending: false, publicConsent: true }), true)
+
+  const id1 = createReportId()
+  const id2 = createReportId()
+  assert.ok(id1.length > 0 && id1.length <= 80)
+  assert.match(id1, /^[A-Za-z0-9_-]+$/)
+  assert.notEqual(id1, id2)
+
+  assert.equal(
+    requiresCustomEndpointConfirmation({
+      nextEndpoint: 'https://custom.example/v1/report',
+      savedEndpoint: 'https://default.workers.dev/v1/report',
+    }),
+    true,
+  )
+  assert.equal(
+    requiresCustomEndpointConfirmation({
+      nextEndpoint: 'https://default.workers.dev/v1/report',
+      savedEndpoint: 'https://default.workers.dev/v1/report',
+    }),
+    false,
+  )
+  assert.equal(
+    requiresCustomEndpointConfirmation({ nextEndpoint: '   ', savedEndpoint: '' }),
+    false,
+  )
 })
 
 test('buildReportContext keeps flat, short, printable values only', () => {

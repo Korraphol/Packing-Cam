@@ -609,3 +609,282 @@ test('submitScan preserves Kedmanee pre-notice across start and D3 transitions',
   assert.match(ctrl.getState().notice, /หยุดคลิป ORD-1 แล้ว/)
   assert.match(ctrl.getState().notice, /แป้นพิมพ์ภาษาไทย/)
 })
+
+test('Appendix A P1 (T11): re-scanning lastStopCode during slow stopping (> debounceMs) is unconditionally rejected', async () => {
+  const ipc = []
+  const stopGate = deferred()
+  let clock = 1000
+
+  const ctrl = createScanController({
+    now: () => clock,
+    debounceMs: 1500,
+    startRecording: async (order) => {
+      ipc.push(`start:${order}`)
+    },
+    stopRecording: async () => {
+      ipc.push('stop:ORD-1')
+      await stopGate.promise
+      return { order: 'ORD-1' }
+    },
+    getRuntimeInfo: async () => ({ activeRecording: null }),
+  })
+  ctrl.setReady(true)
+
+  await ctrl.submitScan('ORD-1')
+  clock += 5000
+  const stopping = ctrl.submitScan('ORD-1')
+  assert.equal(ctrl.getState().phase, 'stopping')
+
+  // 2000ms (> 1500ms debounceMs) passes while stopRecording is still finalizing.
+  clock += 2000
+  await ctrl.submitScan('ORD-1')
+  assert.equal(ctrl.getState().queuedOrder, '')
+  assert.match(ctrl.getState().notice, /สแกนซ้ำ/)
+
+  stopGate.resolve()
+  await stopping
+
+  assert.deepEqual(ipc, ['start:ORD-1', 'stop:ORD-1'])
+  assert.equal(ctrl.getState().phase, 'idle')
+  assert.match(ctrl.getState().notice, /สแกนซ้ำ/)
+})
+
+test('Appendix A P2 (T10): auto-stop during stopping with queued ORD-2 + late stop reject avoids false error and notifies dropped queue', async () => {
+  const ipc = []
+  const stopGate = deferred()
+  let backendRecording = ''
+  let clock = 1000
+
+  const ctrl = createScanController({
+    now: () => clock,
+    startRecording: async (order) => {
+      ipc.push(`start:${order}`)
+      backendRecording = order
+    },
+    stopRecording: async () => {
+      ipc.push('stop:ORD-1')
+      await stopGate.promise
+      throw new Error('not recording')
+    },
+    getRuntimeInfo: async () => ({
+      activeRecording: backendRecording ? { order: backendRecording, startedAtMs: clock } : null,
+    }),
+  })
+  ctrl.setReady(true)
+
+  await ctrl.submitScan('ORD-1')
+  clock += 3000
+  const stopping = ctrl.submitScan('ORD-1')
+  await ctrl.submitScan('ORD-2')
+  assert.equal(ctrl.getState().queuedOrder, 'ORD-2')
+
+  // Backend auto-stops ORD-1 while stopRecording is still pending.
+  backendRecording = ''
+  ctrl.handleAutoStopped({
+    reasonText: 'พื้นที่ดิสก์ใกล้เต็ม',
+    video: { order: 'ORD-1' },
+  })
+  assert.equal(ctrl.getState().phase, 'idle')
+  assert.equal(ctrl.getState().queuedOrder, '')
+  assert.match(ctrl.getState().notice, /ORD-2/)
+
+  // Operator scans ORD-2 and starts recording ORD-2.
+  clock += 200
+  await ctrl.submitScan('ORD-2')
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-2')
+
+  // Late stopRecording rejects with 'not recording' — must NOT overwrite ORD-2 or show error.
+  stopGate.reject(new Error('not recording'))
+  await stopping
+
+  assert.deepEqual(ipc, ['start:ORD-1', 'stop:ORD-1', 'start:ORD-2'])
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-2')
+  assert.equal(ctrl.getState().error, '')
+})
+
+test('Appendix A P3 (T10): auto-stop during stopping with queued ORD-2 + late stop resolve keeps ORD-2 recording intact', async () => {
+  const ipc = []
+  const stopGate = deferred()
+  let backendRecording = ''
+  let clock = 1000
+
+  const ctrl = createScanController({
+    now: () => clock,
+    startRecording: async (order) => {
+      ipc.push(`start:${order}`)
+      backendRecording = order
+    },
+    stopRecording: async () => {
+      ipc.push('stop:ORD-1')
+      await stopGate.promise
+      return { order: 'ORD-1', file: '2026/12/05/ORD-1.mp4' }
+    },
+    getRuntimeInfo: async () => ({
+      activeRecording: backendRecording ? { order: backendRecording, startedAtMs: clock } : null,
+    }),
+  })
+  ctrl.setReady(true)
+
+  await ctrl.submitScan('ORD-1')
+  clock += 3000
+  const stopping = ctrl.submitScan('ORD-1')
+  await ctrl.submitScan('ORD-2')
+
+  // Auto-stop moves UI to idle and notifies that queued ORD-2 was dropped.
+  backendRecording = ''
+  ctrl.handleAutoStopped({
+    reasonText: 'ถึงเวลาสูงสุด',
+    video: { order: 'ORD-1' },
+  })
+  assert.match(ctrl.getState().notice, /ORD-2/)
+
+  // Operator scans ORD-2 -> actively recording ORD-2.
+  clock += 200
+  await ctrl.submitScan('ORD-2')
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-2')
+
+  // Late stopRecording resolves — must NOT flip UI to idle or overwrite activeOrder.
+  stopGate.resolve()
+  await stopping
+
+  assert.deepEqual(ipc, ['start:ORD-1', 'stop:ORD-1', 'start:ORD-2'])
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-2')
+  assert.equal(ctrl.getState().lastVideo?.order, 'ORD-1')
+})
+
+test('Appendix A P4 (T10): failed stopRecording while still recording notifies that queued order was dropped', async () => {
+  let clock = 1000
+  const stopGate = deferred()
+
+  const ctrl = createScanController({
+    now: () => clock,
+    startRecording: async () => {},
+    stopRecording: async () => {
+      await stopGate.promise
+      throw new Error('encoder busy')
+    },
+    getRuntimeInfo: async () => ({
+      activeRecording: { order: 'ORD-1', startedAtMs: 1000 },
+    }),
+  })
+  ctrl.setReady(true)
+
+  await ctrl.submitScan('ORD-1')
+  clock += 3000
+  const stopping = ctrl.submitScan('ORD-1')
+  await ctrl.submitScan('ORD-2')
+  assert.equal(ctrl.getState().queuedOrder, 'ORD-2')
+
+  stopGate.resolve()
+  await stopping
+
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-1')
+  assert.equal(ctrl.getState().queuedOrder, '')
+  assert.match(ctrl.getState().error, /จบคลิปไม่สำเร็จ/)
+  assert.match(ctrl.getState().notice, /ORD-2/)
+})
+
+test('Appendix A P5 (T10): auto-stop during starting reconciles with backend instead of flipping to recording', async () => {
+  const startGate = deferred()
+  let clock = 1000
+
+  const ctrl = createScanController({
+    now: () => clock,
+    startRecording: async () => {
+      await startGate.promise
+    },
+    stopRecording: async () => ({ order: 'ORD-1' }),
+    getRuntimeInfo: async () => ({ activeRecording: null }),
+  })
+  ctrl.setReady(true)
+
+  const starting = ctrl.submitScan('ORD-1')
+  assert.equal(ctrl.getState().phase, 'starting')
+
+  // Auto-stop fires while startRecording is still in flight.
+  ctrl.handleAutoStopped({
+    reasonText: 'กล้องขาดการเชื่อมต่อ',
+    video: null,
+    error: 'device lost',
+  })
+  assert.equal(ctrl.getState().phase, 'idle')
+
+  // Late startRecording resolves — epoch mismatch triggers reconcileFromBackend, keeping idle.
+  startGate.resolve()
+  await starting
+
+  assert.equal(ctrl.getState().phase, 'idle')
+  assert.equal(ctrl.getState().activeOrder, '')
+})
+
+test('handleRecordingStoppedEarly (T14) transitions out of recording immediately and ignores unrelated order', async () => {
+  let clock = 1000
+  const stopGate = deferred()
+  const ctrl = createScanController({
+    now: () => clock,
+    startRecording: async () => {},
+    stopRecording: async () => {
+      await stopGate.promise
+      return { order: 'ORD-1' }
+    },
+    getRuntimeInfo: async () => ({ activeRecording: null }),
+  })
+  ctrl.setReady(true)
+
+  await ctrl.submitScan('ORD-1')
+  assert.equal(ctrl.getState().phase, 'recording')
+
+  // Unrelated order event does not clobber ORD-1.
+  ctrl.handleRecordingStoppedEarly({ reasonText: 'ถึงเวลาสูงสุด', order: 'ORD-OTHER' })
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-1')
+
+  // Matching order transitions immediately to idle before DB finalize completes.
+  const prevEpoch = ctrl.getSyncEpoch()
+  ctrl.handleRecordingStoppedEarly({ reasonText: 'ถึงเวลาสูงสุด', order: 'ORD-1' })
+  assert.equal(ctrl.getState().phase, 'idle')
+  assert.equal(ctrl.getState().activeOrder, '')
+  assert.match(ctrl.getState().notice, /ถึงเวลาสูงสุด/)
+  assert.match(ctrl.getState().notice, /เบื้องหลัง/)
+  assert.ok(ctrl.getSyncEpoch() > prevEpoch)
+
+  // Dropping queued order during stopping via handleRecordingStoppedEarly names dropped order.
+  await ctrl.submitScan('ORD-1')
+  clock += 3000
+  const stopping = ctrl.submitScan('ORD-1')
+  await ctrl.submitScan('ORD-2')
+  ctrl.handleRecordingStoppedEarly({ reasonText: 'พื้นที่ดิสก์ใกล้เต็ม', order: 'ORD-1' })
+  assert.equal(ctrl.getState().phase, 'idle')
+  assert.equal(ctrl.getState().queuedOrder, '')
+  assert.match(ctrl.getState().notice, /ORD-2/)
+  stopGate.resolve()
+  await stopping
+})
+
+test('handleLateFinalize (T33) updates lastVideo and notice without clobbering active recording', async () => {
+  const ctrl = createScanController({
+    startRecording: async () => {},
+    stopRecording: async () => ({ order: 'ORD-2' }),
+    getRuntimeInfo: async () => ({ activeRecording: null }),
+  })
+  ctrl.setReady(true)
+
+  await ctrl.submitScan('ORD-2')
+  const beforeEpoch = ctrl.getSyncEpoch()
+
+  ctrl.handleLateFinalize({
+    reasonText: 'บันทึกคลิปในเบื้องหลังเสร็จแล้ว',
+    video: { order: 'ORD-1', file: '2026/12/05/ORD-1.mp4' },
+  })
+
+  assert.equal(ctrl.getState().phase, 'recording')
+  assert.equal(ctrl.getState().activeOrder, 'ORD-2')
+  assert.equal(ctrl.getState().lastVideo?.order, 'ORD-1')
+  assert.match(ctrl.getState().notice, /ORD-1/)
+  assert.equal(ctrl.getSyncEpoch(), beforeEpoch)
+})

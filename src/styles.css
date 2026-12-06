@@ -322,6 +322,7 @@ textarea,
 .recent-item:focus-visible,
 .data-row:focus-visible,
 .settings-nav-item:focus-visible,
+.license-tab:focus-visible,
 .status-link:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -535,6 +536,26 @@ textarea,
   border-color: transparent;
   background: var(--success-soft);
   color: var(--success);
+}
+.tag-warning {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.tag-danger {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.tag-info {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info);
+}
+.tag-compact {
+  padding: 0 6px;
+  font-size: 10.5px;
+  line-height: 1.5;
 }
 .pin-mark {
   display: inline-flex;
@@ -777,6 +798,22 @@ textarea,
   background: var(--rec);
   animation: pulse 1.2s ease-in-out infinite;
 }
+.rail-badge-count {
+  position: absolute;
+  top: -5px;
+  right: -8px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border: 1.5px solid var(--bg-rail);
+  border-radius: 999px;
+  background: var(--warning);
+  color: #1a1a1a;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 13px;
+  text-align: center;
+}
 .rail-spacer {
   flex: 1 1 auto;
 }
@@ -786,18 +823,36 @@ textarea,
 .status-bar {
   grid-column: 1 / -1;
   grid-row: 2;
+  /* Flexible footer: one row when everything fits, otherwise the meta group wraps onto
+     a second row instead of being clipped. Height always follows the content (no fixed
+     height), so Thai vowels/tone marks and OS text scaling never get cut. */
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  justify-content: space-between;
+  column-gap: 12px;
+  row-gap: 0;
   min-height: 32px;
-  padding: 4px 10px;
+  padding: 3px 10px;
   border-top: 1px solid var(--border);
   background: var(--bg-rail);
   color: var(--text);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.6;
   white-space: nowrap;
-  overflow-x: clip;
+}
+.status-group {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.status-group-main {
+  flex: 1 1 auto;
+}
+.status-group-meta {
+  flex: 0 1 auto;
+  margin-left: auto;
 }
 .status-item {
   display: flex;
@@ -806,14 +861,16 @@ textarea,
   flex: 0 1 auto;
   min-width: 0;
   padding: 2px 8px;
-  line-height: 1.5;
+}
+.status-item.status-fixed {
+  flex-shrink: 0;
 }
 .status-item-text {
   min-width: 0;
-  padding-block: 2px;
-  margin-block: -2px;
-  line-height: 1.55;
-  overflow: hidden;
+  /* Clip only horizontally (for the ellipsis); never vertically, so stacked Thai marks
+     above/below the baseline stay visible. */
+  overflow-x: clip;
+  overflow-y: visible;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -827,12 +884,6 @@ textarea,
 }
 .status-muted {
   color: var(--text-2);
-}
-.status-spacer {
-  flex: 1 1 auto;
-}
-.status-spacer + .status-item::before {
-  display: none;
 }
 .status-dot {
   width: 8px;
@@ -867,8 +918,8 @@ textarea,
   border: 0;
   background: transparent;
   color: var(--text-2);
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: inherit;
+  line-height: inherit;
   cursor: default;
 }
 .status-link:hover {
@@ -1428,6 +1479,26 @@ textarea,
   border-bottom-color: var(--accent);
   box-shadow: inset 0 -1px 0 var(--accent);
 }
+.filter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--control-border);
+  border-radius: var(--radius-sm);
+  background: var(--control-bg);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+.filter-toggle input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--warning);
+}
 
 .calendar-browser {
   flex: 0 1 auto;
@@ -1691,6 +1762,10 @@ textarea,
 }
 .data-row:hover {
   background: var(--surface-hover);
+}
+.data-row.is-missing {
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--warning-soft) 35%, transparent);
 }
 .data-row.is-selected {
   background: var(--accent-soft);
@@ -2097,6 +2172,39 @@ textarea,
   font-size: 12px;
 }
 
+.license-tabs {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 2px;
+  margin: 0 22px 10px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.license-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--radius-sm) - 1px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.license-tab:hover:not(.is-selected) {
+  color: var(--text);
+}
+.license-tab.is-selected {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-card);
+}
+
 .license-text {
   flex: 1 1 auto;
   min-height: 60px;
@@ -2195,6 +2303,13 @@ textarea,
   margin: 0;
   accent-color: var(--accent);
 }
+.report-consent {
+  padding: 8px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+  background: var(--warning-soft);
+  font-weight: 500;
+}
 
 .report-note {
   margin: 0;
@@ -2230,9 +2345,26 @@ textarea,
   color: var(--text-2);
   font-size: 12.5px;
 }
+.report-preview-payload {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.report-preview-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
 .report-preview-text {
   max-height: 260px;
-  margin: 8px 0 0;
+  margin: 0;
   padding: 12px;
   overflow: auto;
   border: 1px solid var(--border);

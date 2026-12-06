@@ -13,17 +13,22 @@
 ### 2. ต้องมี log ทุกครั้ง
 - งานทุกชิ้นต้องมีบรรทัดใน `WORKLOG.md`
 - รูปแบบ: `## [YYYY-MM-DD] ใคร | ทำอะไร — ผล`
-- `WORKLOG.md` เป็น append-only ห้ามลบของเก่า
+- `WORKLOG.md` เป็น append-only (รายการใหม่สุดอยู่ล่างสุด ห้ามแทรกกลางหรือลบของเก่า)
 
 ### 3. ทดสอบจริงก่อนขึ้นระบบ
-- รัน `npm test` และต้องผ่านจริง
-- test ตก = ห้าม deploy
+- รันชุดตรวจให้ผ่านจริงทั้งหมด:
+  - `npm test` (รวม `scripts/check-notices.test.mjs`)
+  - `npm run test:relay`
+  - `npm run build`
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked`
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` (และ `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` เมื่อพัฒนาบน macOS/Linux)
+- test หรือ clippy ตก = ห้าม deploy
 - ถ้ายังไม่มี test ให้เพิ่มหลักฐานผลรันจริงใน `WORKLOG.md`
 
 ## Definition of Done
 
 - [ ] งานตรงกับ `TODO.md`
-- [ ] test ผ่านจริง
+- [ ] test, build และ clippy (`-D warnings`) ผ่านจริง
 - [ ] มี log ใน `WORKLOG.md`
 - [ ] ไม่มี secret/token/ข้อมูลส่วนตัว hardcode
 - [ ] อัปเดตสถานะใน `TODO.md`

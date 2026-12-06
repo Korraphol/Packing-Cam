@@ -4,6 +4,7 @@ import {
   describeExportResult,
   describeIssueDeliveryStatus,
   describeIssueEndpointSource,
+  requiresCustomEndpointConfirmation,
 } from '../lib/issueReport.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
@@ -23,6 +24,8 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
   const [message, setMessage] = useState(null)
   const [exporting, setExporting] = useState(false)
   const [exportMessage, setExportMessage] = useState(null)
+  const [pendingDisableRedact, setPendingDisableRedact] = useState(false)
+  const [pendingEndpointConfirm, setPendingEndpointConfirm] = useState(false)
 
   useEffect(() => {
     setRepoInput(savedRepo)
@@ -30,7 +33,12 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
 
   useEffect(() => {
     setEndpointInput(savedEndpoint)
+    setPendingEndpointConfirm(false)
   }, [savedEndpoint])
+
+  useEffect(() => {
+    if (!redact) setPendingDisableRedact(false)
+  }, [redact])
 
   async function apply(changes, successText) {
     setSaving(true)
@@ -61,16 +69,42 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
     }
   }
 
-  async function handleSave(event) {
-    event.preventDefault()
+  function collectChanges() {
     const changes = {}
     const endpoint = endpointInput.trim()
     const repo = repoInput.trim()
     if (endpoint && endpoint !== savedEndpoint) changes.endpoint = endpoint
     if (repo && repo !== savedRepo) changes.repo = repo
     if (tokenInput.trim()) changes.token = tokenInput.trim()
+    return changes
+  }
+
+  async function saveChangesNow() {
+    const changes = collectChanges()
     if (!changes.endpoint && !changes.repo && !changes.token) return
-    if (await apply(changes, 'บันทึกการตั้งค่ารายงานปัญหาแล้ว')) setTokenInput('')
+    if (await apply(changes, 'บันทึกการตั้งค่ารายงานปัญหาแล้ว')) {
+      setTokenInput('')
+      setPendingEndpointConfirm(false)
+    }
+  }
+
+  async function handleSave(event) {
+    event.preventDefault()
+    const changes = collectChanges()
+    if (!changes.endpoint && !changes.repo && !changes.token) return
+    if (
+      changes.endpoint &&
+      requiresCustomEndpointConfirmation({
+        nextEndpoint: changes.endpoint,
+        savedEndpoint,
+      }) &&
+      !pendingEndpointConfirm
+    ) {
+      setPendingEndpointConfirm(true)
+      setMessage(null)
+      return
+    }
+    await saveChangesNow()
   }
 
   const dirty = Boolean(
@@ -85,7 +119,15 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
       icon="bug"
       title="รายงานปัญหา"
       description="ส่งปัญหาเข้า GitHub Issues พร้อม log การทำงานและข้อมูลเครื่อง · เมื่อโปรแกรมค้าง ปิดตัวเอง หรือเกิดข้อผิดพลาด จะมีหน้าต่างให้กดรายงานอัตโนมัติ"
-      aside={<span className="tag">{delivery.tag}</span>}
+      aside={
+        <div className="toolbar-group">
+          {!redact && <span className="tag tag-warning">ปิดการปิดบังข้อมูล</span>}
+          {endpointSource === 'config' && savedEndpoint && (
+            <span className="tag tag-warning">ตัวกลางกำหนดเอง</span>
+          )}
+          <span className="tag">{delivery.tag}</span>
+        </div>
+      }
     >
       <SettingRow title="รายงานปัญหาตอนนี้" description={delivery.description}>
         <button type="button" className="btn" onClick={onOpenReport}>
@@ -119,16 +161,61 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
             type="checkbox"
             checked={redact}
             disabled={saving}
-            onChange={(event) =>
-              void apply(
-                { redact: event.target.checked },
-                event.target.checked ? 'เปิดการปิดบังข้อมูลแล้ว' : 'ปิดการปิดบังข้อมูลแล้ว',
-              )
-            }
+            onChange={(event) => {
+              const nextChecked = event.target.checked
+              if (nextChecked) {
+                setPendingDisableRedact(false)
+                void apply({ redact: true }, 'เปิดการปิดบังข้อมูลแล้ว')
+              } else {
+                setPendingDisableRedact(true)
+              }
+            }}
           />
           <span>{redact ? 'เปิด' : 'ปิด'}</span>
+          {!redact && <span className="tag tag-warning">เสี่ยงข้อมูลหลุด</span>}
         </label>
       </SettingRow>
+      {pendingDisableRedact && redact && (
+        <div className="setting-row-messages">
+          <InfoBar
+            tone="warning"
+            title="ยืนยันการปิดการปิดบังข้อมูล"
+            action={
+              <div className="toolbar-group">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={saving}
+                  onClick={() => setPendingDisableRedact(false)}
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  disabled={saving}
+                  onClick={() => {
+                    void apply({ redact: false }, 'ปิดการปิดบังข้อมูลแล้ว').then((ok) => {
+                      if (ok) setPendingDisableRedact(false)
+                    })
+                  }}
+                >
+                  ยืนยันปิดการปิดบัง
+                </button>
+              </div>
+            }
+          >
+            หากปิดการปิดบังข้อมูล เลขออเดอร์ ชื่อพนักงาน ชื่อเครื่อง และเส้นทางโฟลเดอร์จะถูกส่งโดยไม่ปิดบังไปยัง GitHub สาธารณะ
+          </InfoBar>
+        </div>
+      )}
+      {!redact && (
+        <div className="setting-row-messages">
+          <InfoBar tone="warning">
+            การปิดบังข้อมูลปิดอยู่ — รายงานปัญหาและ log ที่ส่งออกไปจะเปิดเผยเลขออเดอร์ ชื่อพนักงาน และข้อมูลเครื่องต่อสาธารณะ
+          </InfoBar>
+        </div>
+      )}
       <details className="update-source-config">
         <summary className="update-source-summary">
           <span>ตัวกลางส่งรายงาน ปลายทาง และ GitHub Token (สำหรับผู้ดูแลระบบ)</span>
@@ -137,7 +224,10 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
           <label className="update-source-field" htmlFor="issue-endpoint-input">
             <span className="update-source-label">
               URL ตัวกลางส่งรายงาน (Issue Relay Endpoint · HTTPS) · แหล่งที่มา:{' '}
-              {describeIssueEndpointSource(endpointSource)}
+              {describeIssueEndpointSource(endpointSource)}{' '}
+              {endpointSource === 'config' && savedEndpoint && (
+                <span className="tag tag-warning">ใช้ตัวกลางกำหนดเอง</span>
+              )}
             </span>
             <input
               id="issue-endpoint-input"
@@ -146,6 +236,7 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
               disabled={saving}
               onChange={(event) => {
                 setEndpointInput(event.target.value)
+                setPendingEndpointConfirm(false)
                 setMessage(null)
               }}
               placeholder="https://packing-cam-issue-relay.<your-subdomain>.workers.dev/v1/report"
@@ -197,9 +288,10 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
                 type="button"
                 className="btn btn-sm"
                 disabled={saving}
-                onClick={() =>
+                onClick={() => {
+                  setPendingEndpointConfirm(false)
                   void apply({ clearEndpoint: true }, 'ล้าง URL ตัวกลางส่งรายงานที่ตั้งค่าเองแล้ว')
-                }
+                }}
               >
                 ล้างค่ากำหนดเอง
               </button>
@@ -215,6 +307,34 @@ export default function IssueReportSettings({ runtimeInfo, onRuntimeInfo, onOpen
               </button>
             )}
           </div>
+          {pendingEndpointConfirm && (
+            <InfoBar
+              tone="warning"
+              title="ยืนยันการใช้ URL ตัวกลางส่งรายงานที่กำหนดเอง"
+              action={
+                <div className="toolbar-group">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={saving}
+                    onClick={() => setPendingEndpointConfirm(false)}
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-accent btn-sm"
+                    disabled={saving}
+                    onClick={() => void saveChangesNow()}
+                  >
+                    ยืนยันบันทึก URL นี้
+                  </button>
+                </div>
+              }
+            >
+              รายงานปัญหาและ log ทั้งหมดจะถูกส่งไปยัง {endpointInput.trim()} แทนค่าเริ่มต้นของโปรแกรม — กรุณาตรวจสอบว่าเป็นเซิร์ฟเวอร์ที่เชื่อถือได้
+            </InfoBar>
+          )}
           <p className="update-source-hint">
             หากมี URL ตัวกลางส่งรายงาน โปรแกรมจะส่งรายงานเข้า GitHub Issues อัตโนมัติโดยไม่ต้องตั้ง Token
             บนแต่ละเครื่อง · หากตั้ง GitHub Token ไว้จะใช้ส่งตรงแทนตัวกลาง (เข้ารหัส DPAPI ต่อผู้ใช้ Windows

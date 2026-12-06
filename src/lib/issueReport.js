@@ -2,6 +2,8 @@
 // logs / machine info, masks private data and posts the GitHub issue.
 
 export const HEARTBEAT_INTERVAL_MS = 5000
+export const PUBLIC_ISSUE_DISCLOSURE_TEXT =
+  'รายงานนี้จะถูกเผยแพร่เป็นสาธารณะบน github.com ทุกคนบนอินเทอร์เน็ตสามารถอ่านได้'
 
 const KINDS = {
   manual: {
@@ -84,11 +86,39 @@ export function unsnoozedIncidents(incidents, snoozedIds) {
 }
 
 /**
- * The report pops up by itself only when it cannot swallow barcode scans: never while a
- * clip is starting / recording / saving, nor over another dialog.
+ * The report pops up by itself only when it cannot swallow barcode scans: never on the
+ * station tab, never while a clip is starting / recording / saving, nor over another dialog.
  */
-export function canAutoOpenReport({ busy = false, dialogOpen = false, otherModalOpen = false } = {}) {
-  return !busy && !dialogOpen && !otherModalOpen
+export function canAutoOpenReport({
+  busy = false,
+  view = '',
+  dialogOpen = false,
+  otherModalOpen = false,
+} = {}) {
+  return view !== 'station' && !busy && !dialogOpen && !otherModalOpen
+}
+
+export function createReportId() {
+  const randomUuid = globalThis.crypto?.randomUUID?.()
+  if (typeof randomUuid === 'string' && randomUuid) {
+    return randomUuid.slice(0, 80)
+  }
+  const timePart = Date.now().toString(36)
+  const randPart = Math.random().toString(36).slice(2, 10)
+  return `rpt-${timePart}-${randPart}`.slice(0, 80)
+}
+
+export function canSubmitIssueReport({ sending = false, publicConsent = false } = {}) {
+  return !sending && Boolean(publicConsent)
+}
+
+export function requiresCustomEndpointConfirmation({
+  nextEndpoint = '',
+  savedEndpoint = '',
+} = {}) {
+  const next = String(nextEndpoint ?? '').trim()
+  const saved = String(savedEndpoint ?? '').trim()
+  return Boolean(next && next !== saved)
 }
 
 const MAX_CONTEXT_VALUE = 300

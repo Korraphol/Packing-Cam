@@ -20,13 +20,26 @@ node scripts/release-signing-key.mjs generate
 - `packing-cam-update-signing.key` — **Private key (ความลับ ห้าม commit ลง Git)** สำหรับนำไปใส่ใน GitHub Environment Secret แล้ว **ลบทิ้งจากเครื่องทันทีหลังอัปโหลดเสร็จ** (หรือเก็บสำรองแบบออฟไลน์ในที่ปลอดภัย)
 - `packing-cam-update-signing.pub` — **Public key (64-hex)** สำหรับนำไปใส่ใน GitHub Repository Variable (เป็นค่า public ไม่ใช่ความลับ)
 
-หากต้องการตรวจสอบลายเซ็นของไฟล์ด้วยตนเอง สามารถใช้:
+หากต้องการตรวจสอบลายเซ็นของไฟล์ด้วยตนเอง สามารถใช้คำสั่งแบบระบุครบ `--file`, `--sig` และ `--version` (และ `--pub` หรือตัวแปรสภาพแวดล้อม `PACKING_CAM_UPDATE_PUBLIC_KEY`):
 
 ```bash
-node scripts/release-signing-key.mjs verify
+node scripts/release-signing-key.mjs verify \
+  --file SHA256SUMS.txt \
+  --sig SHA256SUMS.txt.sig \
+  --version 1.0.21 \
+  --pub <64-hex-public-key>
 ```
 
-### ขั้นตอนที่ 2: ตั้งค่า GitHub Environment `windows-signing` และ Repository Variable
+### ขั้นตอนที่ 2: สถานะการตั้งค่าบน Repo / CI vs สิ่งที่เจ้าของต้องตั้งใน GitHub Admin UI
+
+> **แยกสถานะให้ชัดเจน (`T3`, `S61`, `S81`):**
+> - **✅ เสร็จแล้วฝั่ง Repo / CI (`.github/workflows/build-windows.yml`, `scripts/release-signing-key.mjs`, `updater.rs`):** แยก job `build-windows` (ไม่มี signing secrets) ออกจาก `sign-and-bundle`, รองรับ `PACKING_CAM_UPDATE_PUBLIC_KEY` + กุญแจสำรอง `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`, บังคับ `--locked` และ `.cargo/audit.toml`, `sign_release` ปฏิเสธการลงนามหาก `github.ref != refs/tags/v<package.json version>`, `tag build` (`refs/tags/v*`) จะ fail ทันทีหากไม่มี public key หรือไม่มี `.sig`/Authenticode, และ normalize thumbprint ที่มี `-`
+> - **✅ ตั้งค่าใน GitHub Admin UI ของ `Korraphol/Packing-Cam` แล้ว (`S81`, 2026-12-06):**
+>   1. Environment `windows-signing`: เปิด **Required reviewers** (`Korraphol`) และตั้ง **Deployment branches and tags** เฉพาะ **Tag `v*`** (คง `PACKING_CAM_UPDATE_SIGNING_KEY` ไว้ครบ)
+>   2. **Repository Rulesets:** สร้าง tag ruleset `Protect release tags v*` (`refs/tags/v*` ห้ามแก้/ลบ/force-push) และ branch ruleset `Protect main branch` (`main` ห้ามลบ/force-push)
+>   3. **Immutable releases:** เปิดใช้งานแล้ว (`enabled: true`)
+>   4. **Repository Variables:** ตั้ง `PACKING_CAM_UPDATE_PUBLIC_KEY` และ `REQUIRE_SIGNED_RELEASE=true` แล้ว (ส่วน `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY` เป็นตัวเลือกเสริมหากสร้างกุญแจสำรองภายหลัง)
+>   5. **ลบ Secret เดิมที่ไม่ได้ใช้แล้ว:** ลบ `TAURI_SIGNING_PRIVATE_KEY` และ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` ออกจาก Repository Secrets เรียบร้อยแล้ว
 
 เข้าไปที่ GitHub Repo **Settings → Environments → `windows-signing`** (สร้างใหม่ถ้ายังไม่มี):
 
@@ -43,15 +56,45 @@ node scripts/release-signing-key.mjs verify
 | Repository Variable | ค่าที่ใส่ | หน้าที่ |
 |---|---|---|
 | `PACKING_CAM_UPDATE_PUBLIC_KEY` | ค่า 64-hex public key จากไฟล์ `packing-cam-update-signing.pub` | ฝังในไบนารีตอน `build-windows` เพื่อให้ตัวอัปเดตตรวจลายเซ็น `SHA256SUMS.txt.sig` ก่อนดาวน์โหลดและติดตั้ง |
+| `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY` *(แนะนำ)* | ค่า 64-hex public key ของกุญแจสำรอง (เก็บ private key แบบ offline) | ฝังเป็นกุญแจสำรองในไบนารี (`updater.rs` ยอมรับลายเซ็นจากกุญแจใดก็ได้ในชุด primary + backup) ใช้หมุนกุญแจโดยไม่ตัดสถานีเก่า |
+| `REQUIRE_SIGNED_RELEASE` *(แนะนำ)* | `true` | บังคับให้ tag release ล้มเหลวทันทีหากไม่มีกุญแจหรือขั้นตอนลงนามไม่ทำงาน |
 
 > **ลบ Secret เก่าของตัวอัปเดตเดิม (ถ้ามี):** เข้าไปตรวจที่ **Settings → Secrets and variables → Actions → Secrets** ทั้งระดับ Repository และ Environment หากมี `TAURI_SIGNING_PRIVATE_KEY` หรือ `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` **ให้ลบทิ้งทั้งหมด** เพราะโปรเจกต์ไม่ได้ใช้งานแล้ว
 
 ### ขั้นตอนที่ 3: สิ่งที่ CI ทำเมื่อ push tag `v*`
 
-1. `build-windows` ตรวจว่าเลข tag `vX.Y.Z` ตรงกับ `package.json`, `src-tauri/Cargo.toml` และ `src-tauri/tauri.conf.json`, รัน test/lint/audit (`--locked` + `.cargo/audit.toml`), ดาวน์โหลดและตรวจ SHA-256 + `LICENSE.txt` ของ FFmpeg, และคอมไพล์ `packing-cam.exe` พร้อมฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` (ไม่มี signing secrets ใน job นี้)
-2. `sign-and-bundle` (รันใน Environment `windows-signing` หลังผู้ตรวจอนุมัติ) สร้าง bundle `.exe` (NSIS) และ `.msi` (WiX), สร้าง `SHA256SUMS.txt` และลงนามด้วย `PACKING_CAM_UPDATE_SIGNING_KEY` ได้เป็น `SHA256SUMS.txt.sig`
-3. `smoke-test-windows` ตรวจลายเซ็น `SHA256SUMS.txt.sig` ด้วย `PACKING_CAM_UPDATE_PUBLIC_KEY` + ตรวจค่า `SHA256SUMS.txt`, ทดสอบติดตั้ง `.exe` แบบ silent (`/S`) + เปิดแอปสั้น ๆ + ถอนการติดตั้ง และทดสอบติดตั้ง/ถอน `.msi` แบบ silent (`msiexec /qn /norestart`)
+1. `build-windows` ตรวจว่าเลข tag `vX.Y.Z` ตรงกับ `package.json`, `src-tauri/Cargo.toml` และ `src-tauri/tauri.conf.json`, รัน test/lint/audit (`--locked` + `.cargo/audit.toml`), ดาวน์โหลดและตรวจ SHA-256 + `LICENSE.txt` ของ FFmpeg, และคอมไพล์ `packing-cam.exe` พร้อมฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` + `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY` (ไม่มี signing secrets ใน job นี้)
+2. `sign-and-bundle` (รันใน Environment `windows-signing` หลังผู้ตรวจอนุมัติ และตรวจ `github.ref == refs/tags/v<version>`) สร้าง bundle `.exe` (NSIS) และ `.msi` (WiX), สร้าง `SHA256SUMS.txt` และลงนามด้วย `PACKING_CAM_UPDATE_SIGNING_KEY` ได้เป็น `SHA256SUMS.txt.sig` (หากเป็น branch `workflow_dispatch` หรือ version ไม่ตรง จะไม่ลงนาม `.sig`/Authenticode)
+3. `smoke-test-windows` ตรวจลายเซ็น `SHA256SUMS.txt.sig` ด้วย `node scripts/release-signing-key.mjs verify --file ... --sig ... --version ...`, ตรวจค่า `SHA256SUMS.txt`, ทดสอบติดตั้ง `.exe` แบบ silent (`/S`), เปิดแอปจริงและตรวจ log `"Packing Cam desktop backend ready"`, ทดสอบ silent upgrade (`/P /UPDATE /R`), ถอนการติดตั้ง และทดสอบติดตั้ง/เปิด/ถอน `.msi` แบบ silent (`msiexec /qn /norestart`)
 4. `release` สร้าง **Draft Release** บน GitHub พร้อมแบนเนอร์ **Internal Organization Build** (ไม่ publish ทันทีและไม่เขียนทับ release ที่ publish แล้ว) เพื่อให้เจ้าของทดสอบบนเครื่องสถานีจริงก่อนกด **Publish release** ด้วยมือ
+
+### ขั้นตอนที่ 4: การหมุน/กู้คืนกุญแจ Ed25519 ด้วยกุญแจสำรอง (`T19`)
+
+- **การเตรียมล่วงหน้า:** สร้างคู่กุญแจสำรอง 1 ชุดด้วย `node scripts/release-signing-key.mjs generate --out-dir <offline-vault>`, เก็บ `.key` ไว้ในที่ปลอดภัยแบบ offline (ห้ามอัปโหลดขึ้น GitHub จนกว่าจะหมุนกุญแจ), และนำ `.pub` ใส่ไว้ใน Repository Variable `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`
+- **เมื่อต้องการหมุนกุญแจ (หรือกุญแจหลักเดิมหาย/สงสัยว่ารั่ว):**
+  1. ออก release เปลี่ยนผ่าน (ถ้าไบนารีบนสถานียังไม่มี public key ใหม่): นำ public key ใหม่ใส่ใน `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY` (ยังเซ็นด้วยกุญแจหลักเดิมจนสถานีอัปเดตผ่านรุ่นเปลี่ยนผ่าน หรือใช้คู่กุญแจสำรองที่ฝังไว้แล้วตั้งแต่แรก)
+  2. เมื่อสถานีอัปเดตมารุ่นที่ฝังกุญแจสำรองแล้ว ให้เปลี่ยน Environment Secret `PACKING_CAM_UPDATE_SIGNING_KEY` เป็น private key ของกุญแจใหม่, ย้าย public key ใหม่ขึ้น `PACKING_CAM_UPDATE_PUBLIC_KEY`, และสร้าง/ใส่กุญแจสำรองชุดถัดไปใน `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY` (หรือคงกุญแจเดิมไว้ใน backup ชั่วคราวถ้ายังมีสถานีรุ่นเก่าค้างอยู่ — แต่ถ้ากุญแจเดิม **รั่ว** ให้ถอดออกจากทั้ง `PUBLIC_KEY` และ `BACKUP_PUBLIC_KEY` ทันที)
+  3. ออก release ใหม่และตรวจสอบด้วย `node scripts/release-signing-key.mjs verify --file SHA256SUMS.txt --sig SHA256SUMS.txt.sig --version <semver>`
+
+---
+
+## แผนอัปเกรดสถานีเวอร์ชันเก่าด้วยมือ (`<= v1.0.15` — `S94` / `T50`)
+
+- **สถานี `<= v1.0.14`:** ใช้ตัวอัปเดตแบบเดิมที่ตรวจแค่ `SHA256SUMS.txt` โดย **ไม่ตรวจลายเซ็น Ed25519** — จึงไม่ควรพึ่ง auto-update บนรุ่นนี้และควรอัปเกรดด้วยมือให้เร็วที่สุด
+- **สถานี `v1.0.15`:** build ในรุ่นนี้ไม่ได้ฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` หรือ `PACKING_CAM_SIGNER_THUMBPRINT` ทำให้ตัวอัปเดตในแอป **ถูกปิดถาวร**
+- **ขั้นตอนอัปเกรดด้วยมือต่อสถานี (คงการตั้งค่า, วิดีโอ และ SQLite เดิมไว้ครบ):**
+  1. ดาวน์โหลดตัวติดตั้งล่าสุด (`.exe` NSIS หรือ `.msi` WiX ตามชนิดที่สถานีนั้นติดตั้งอยู่), `SHA256SUMS.txt` และ `SHA256SUMS.txt.sig` จาก GitHub Releases
+  2. ตรวจลายเซ็นและแฮชบนเครื่องผู้ดูแลก่อนนำไปติดตั้ง:
+     ```bash
+     node scripts/release-signing-key.mjs verify --file SHA256SUMS.txt --sig SHA256SUMS.txt.sig --version <semver> --pub <64-hex-public-key>
+     ```
+     และใน PowerShell ตรวจแฮชของตัวติดตั้ง:
+     ```powershell
+     Get-FileHash .\Packing.Cam_<semver>_x64-setup.exe -Algorithm SHA256
+     ```
+     เทียบค่าที่ได้กับบรรทัดใน `SHA256SUMS.txt` ให้ตรงกันทุกตัวอักษร
+  3. ปิดโปรแกรม Packing Cam บนสถานี (ตรวจว่าไม่ได้อัดคลิปค้างอยู่) แล้วรันตัวติดตั้งรุ่นใหม่ทับ (`Packing.Cam_<semver>_x64-setup.exe` หรือ `msiexec /i Packing.Cam_<semver>_x64_en-US.msi`)
+  4. เปิดโปรแกรมตรวจในหน้า **ตั้งค่า → เกี่ยวกับ/อัปเดต** ว่าเลขเวอร์ชันอัปเดตแล้ว, ตัวอัปเดตในแอปเปิดใช้งานอยู่, และข้อมูลคลิปเดิมในหน้า **คลิป** ยังอยู่ครบ
 
 *(สถานะชั่วคราวก่อนตั้งกุญแจ: หากยังไม่ตั้งทั้ง `PACKING_CAM_UPDATE_PUBLIC_KEY` (หรือ `PACKING_CAM_SIGNER_THUMBPRINT`) และ secret สำหรับลงนาม workflow จะยัง build ตัวติดตั้งลงใน **Draft Release** ให้ได้ แต่ **ปุ่มติดตั้งอัปเดตในโปรแกรมจะถูกปิดไว้โดยอัตโนมัติ** จนกว่าจะผูกกุญแจหรือใบรับรองผู้เผยแพร่)*
 

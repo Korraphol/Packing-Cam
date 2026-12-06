@@ -26,6 +26,51 @@ export function normalizePublicKeyHex(raw) {
 }
 
 /**
+ * Parse one or more comma/semicolon-separated Ed25519 public key hex strings
+ * into a deduplicated array of 64-char lowercase hex strings.
+ */
+export function parsePublicKeyHexList(raw) {
+  if (typeof raw !== 'string') {
+    throw new Error('Public key list must be a string.');
+  }
+  const keys = [];
+  for (const segment of raw.split(/[,;]/)) {
+    const trimmed = segment.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const normalized = normalizePublicKeyHex(trimmed);
+    if (!keys.includes(normalized)) {
+      keys.push(normalized);
+    }
+  }
+  if (keys.length === 0) {
+    throw new Error(
+      'PACKING_CAM_UPDATE_PUBLIC_KEY must contain at least one 64-character hex Ed25519 public key.',
+    );
+  }
+  return keys;
+}
+
+/**
+ * Collect deduplicated public keys from primary and optional backup strings.
+ */
+export function collectConfiguredPublicKeys(primaryRaw, backupRaw) {
+  const keys = [];
+  for (const source of [primaryRaw, backupRaw]) {
+    if (typeof source !== 'string' || source.trim().length === 0) {
+      continue;
+    }
+    for (const key of parsePublicKeyHexList(source)) {
+      if (!keys.includes(key)) {
+        keys.push(key);
+      }
+    }
+  }
+  return keys;
+}
+
+/**
  * Normalize a semantic version string to `<major>.<minor>.<patch>` without leading 'v'.
  */
 export function normalizeVersion(raw) {
@@ -139,6 +184,17 @@ export function verifyManifestBytes(version, rawSumsBytes, sigHex, publicKeyHex)
   return crypto.verify(null, payload, pubKeyObj, Buffer.from(normalizedSig, 'hex'));
 }
 
+/**
+ * Verify canonical manifest bytes against any Ed25519 public key in a list
+ * (array of hex strings or comma/semicolon-separated hex string).
+ */
+export function verifyManifestBytesAny(version, rawSumsBytes, sigHex, publicKeyHexes) {
+  const keys = Array.isArray(publicKeyHexes)
+    ? publicKeyHexes.map((k) => normalizePublicKeyHex(k))
+    : parsePublicKeyHexList(publicKeyHexes);
+  return keys.some((keyHex) => verifyManifestBytes(version, rawSumsBytes, sigHex, keyHex));
+}
+
 function parseCliArgs(argv) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h') {
@@ -241,14 +297,14 @@ function runSign(flags) {
   const privateKey = parsePrivateKey(process.env.PACKING_CAM_UPDATE_SIGNING_KEY ?? '');
   const derivedPubHex = derivePublicKeyHex(privateKey);
 
-  const envPub = process.env.PACKING_CAM_UPDATE_PUBLIC_KEY;
-  if (typeof envPub === 'string' && envPub.trim().length > 0) {
-    const normalizedEnvPub = normalizePublicKeyHex(envPub);
-    if (normalizedEnvPub !== derivedPubHex) {
-      throw new Error(
-        `PACKING_CAM_UPDATE_PUBLIC_KEY (${normalizedEnvPub}) does not match private key public key (${derivedPubHex}).`,
-      );
-    }
+  const configuredKeys = collectConfiguredPublicKeys(
+    process.env.PACKING_CAM_UPDATE_PUBLIC_KEY,
+    process.env.PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY,
+  );
+  if (configuredKeys.length > 0 && !configuredKeys.includes(derivedPubHex)) {
+    throw new Error(
+      `Signing private key public key (${derivedPubHex}) does not match PACKING_CAM_UPDATE_PUBLIC_KEY / PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY (${configuredKeys.join(', ')}).`,
+    );
   }
 
   const rawSumsBytes = fs.readFileSync(filePath);
@@ -270,15 +326,25 @@ function runVerify(flags) {
   const filePath = flags.file;
   const sigPath = flags.sig;
   const version = flags.version;
-  const pubRaw = flags.pub ?? process.env.PACKING_CAM_UPDATE_PUBLIC_KEY;
 
   if (!filePath || !sigPath || !version) {
     throw new Error('verify requires --file <path> --sig <sig-path> --version <semver>.');
   }
 
+  const keys =
+    typeof flags.pub === 'string'
+      ? parsePublicKeyHexList(flags.pub)
+      : collectConfiguredPublicKeys(
+          process.env.PACKING_CAM_UPDATE_PUBLIC_KEY,
+          process.env.PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY,
+        );
+  if (keys.length === 0) {
+    throw new Error('Public key must be provided via --pub or PACKING_CAM_UPDATE_PUBLIC_KEY.');
+  }
+
   const rawSumsBytes = fs.readFileSync(filePath);
   const sigText = fs.readFileSync(sigPath, 'utf8');
-  const valid = verifyManifestBytes(version, rawSumsBytes, sigText, pubRaw);
+  const valid = verifyManifestBytesAny(version, rawSumsBytes, sigText, keys);
   if (!valid) {
     console.error(`Signature verification FAILED for ${filePath} (version ${normalizeVersion(version)}).`);
     process.exitCode = 1;

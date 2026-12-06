@@ -1,6 +1,10 @@
 node_modules/
 dist/
 .env
+.env.*
+.dev.vars
+.wrangler/
+.claude/
 .DS_Store
 *.log
 *.pfx

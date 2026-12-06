@@ -78,10 +78,14 @@ fn compute_key_id(key: &[u8; KEY_LEN]) -> String {
     to_hex(&Sha256::digest(key)[..4])
 }
 
-/// Extracts a valid 8-hex-character key ID from `<key_id>:<hex_mac>`.
+/// Extracts a valid 8-hex-character key ID from `<key_id>:<hex_mac>` or `v2:<key_id>:<hex_mac>`.
 pub fn extract_key_id(tagged_mac: &str) -> Option<String> {
     let trimmed = tagged_mac.trim();
-    let (key_id, _) = trimmed.split_once(':')?;
+    let rest = trimmed
+        .strip_prefix("v2:")
+        .or_else(|| trimmed.strip_prefix("V2:"))
+        .unwrap_or(trimmed);
+    let (key_id, _) = rest.split_once(':')?;
     if key_id.len() == 8 && key_id.chars().all(|c| c.is_ascii_hexdigit()) {
         Some(key_id.to_ascii_lowercase())
     } else {
@@ -136,45 +140,110 @@ pub fn keyring_path_for(key_path: &Path) -> PathBuf {
     key_path.with_file_name("record-keyring.bin")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyringLoadStatus {
+    NotFound,
+    Loaded(Vec<(String, [u8; KEY_LEN])>),
+    TransientIo(String),
+    Corrupt(String),
+}
+
+impl KeyringLoadStatus {
+    fn prior_key_id(&self) -> Option<String> {
+        match self {
+            KeyringLoadStatus::Loaded(entries) => entries.last().map(|(id, _)| id.clone()),
+            _ => None,
+        }
+    }
+}
+
 fn load_keyring_entries(
     keyring_path: &Path,
     attempts: u32,
     delay: Duration,
-) -> Vec<(String, [u8; KEY_LEN])> {
-    let meta = match retry_io(attempts, delay, || fs::symlink_metadata(keyring_path)) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+) -> KeyringLoadStatus {
+    load_keyring_entries_with_io(
+        keyring_path,
+        attempts,
+        delay,
+        |p| fs::symlink_metadata(p).map(|m| (m.file_type().is_symlink(), m.is_file(), m.len())),
+        |p| fs::read(p),
+        unprotect,
+    )
+}
+
+fn load_keyring_entries_with_io<FStat, FRead, FUnprotect>(
+    keyring_path: &Path,
+    attempts: u32,
+    delay: Duration,
+    mut stat_fn: FStat,
+    mut read_fn: FRead,
+    mut unprotect_fn: FUnprotect,
+) -> KeyringLoadStatus
+where
+    FStat: FnMut(&Path) -> std::io::Result<(bool, bool, u64)>,
+    FRead: FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    FUnprotect: FnMut(&[u8]) -> Result<Vec<u8>, String>,
+{
+    let (is_symlink, is_file, len) = match retry_io(attempts, delay, || stat_fn(keyring_path)) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return KeyringLoadStatus::NotFound;
+        }
         Err(err) => {
             tracing::warn!("failed to stat keyring {:?}: {err}", keyring_path);
-            return Vec::new();
+            return KeyringLoadStatus::TransientIo(format!(
+                "ตรวจไฟล์ keyring ไม่สำเร็จ: {err}"
+            ));
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_KEYRING_FILE_BYTES {
-        tracing::warn!("ignoring invalid keyring file {:?}", keyring_path);
-        return Vec::new();
+    if is_symlink || !is_file || len > MAX_KEYRING_FILE_BYTES {
+        tracing::warn!("corrupt or invalid keyring file {:?}", keyring_path);
+        return KeyringLoadStatus::Corrupt("ไฟล์ keyring ไม่ถูกต้อง".to_string());
     }
-    let stored = match retry_io(attempts, delay, || fs::read(keyring_path)) {
+    let stored = match retry_io(attempts, delay, || read_fn(keyring_path)) {
         Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return KeyringLoadStatus::NotFound;
+        }
         Err(err) => {
             tracing::warn!("failed to read keyring {:?}: {err}", keyring_path);
-            return Vec::new();
+            return KeyringLoadStatus::TransientIo(format!(
+                "อ่านไฟล์ keyring ไม่สำเร็จ: {err}"
+            ));
         }
     };
-    let raw = match unprotect(&stored) {
+    let raw = match unprotect_fn(&stored) {
         Ok(bytes) => bytes,
         Err(err) => {
             tracing::warn!("failed to unprotect keyring {:?}: {err}", keyring_path);
-            return Vec::new();
+            return KeyringLoadStatus::Corrupt(format!(
+                "ถอดรหัสไฟล์ keyring ไม่สำเร็จ: {err}"
+            ));
         }
     };
     let parsed: KeyringFile = match serde_json::from_slice(&raw) {
         Ok(kr) => kr,
         Err(err) => {
             tracing::warn!("failed to parse keyring {:?}: {err}", keyring_path);
-            return Vec::new();
+            return KeyringLoadStatus::Corrupt(format!(
+                "อ่านโครงสร้างไฟล์ keyring ไม่สำเร็จ: {err}"
+            ));
         }
     };
+    if parsed.version != KEYRING_FORMAT_VERSION {
+        tracing::warn!(
+            "unsupported keyring version {} in {:?}",
+            parsed.version,
+            keyring_path
+        );
+        return KeyringLoadStatus::Corrupt(format!(
+            "เวอร์ชันไฟล์ keyring ไม่รองรับ ({})",
+            parsed.version
+        ));
+    }
 
+    let total_entries = parsed.keys.len();
     let mut out = Vec::new();
     let mut seen = BTreeMap::new();
     for entry in parsed.keys {
@@ -189,7 +258,27 @@ fn load_keyring_entries(
             out.push((derived_id, bytes));
         }
     }
-    out
+    if total_entries > 0 && out.is_empty() {
+        tracing::warn!("keyring {:?} contained no valid key entries", keyring_path);
+        return KeyringLoadStatus::Corrupt("ไม่มีข้อมูลกุญแจที่ใช้งานได้ในไฟล์ keyring".to_string());
+    }
+    KeyringLoadStatus::Loaded(out)
+}
+
+fn corrupt_keyring_backup_path(keyring_path: &Path) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let candidate = keyring_path.with_file_name(format!("record-keyring.bin.corrupt.{ts}"));
+    if !candidate.exists() {
+        candidate
+    } else {
+        keyring_path.with_file_name(format!(
+            "record-keyring.bin.corrupt.{ts}.{}",
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
 }
 
 fn save_keyring_entries(
@@ -357,32 +446,69 @@ impl RecordSigner {
 
     fn build_with_keyring(
         active: [u8; KEY_LEN],
-        mut entries: Vec<(String, [u8; KEY_LEN])>,
+        keyring_status: KeyringLoadStatus,
         keyring_path: &Path,
         key_rotated_from: Option<String>,
         was_missing_key_file: bool,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let active_id = compute_key_id(&active);
-        let already_in_keyring = entries.iter().any(|(id, _)| id == &active_id);
-        if !already_in_keyring {
-            entries.push((active_id.clone(), active));
-        }
-        if !already_in_keyring || !keyring_path.exists() {
-            if let Err(err) = save_keyring_entries(keyring_path, &entries) {
-                tracing::warn!("could not persist keyring {:?}: {err}", keyring_path);
+        let mut entries = match keyring_status {
+            KeyringLoadStatus::NotFound => {
+                let fresh = vec![(active_id.clone(), active)];
+                if let Err(err) = save_keyring_entries(keyring_path, &fresh) {
+                    tracing::warn!("could not persist keyring {:?}: {err}", keyring_path);
+                }
+                fresh
             }
+            KeyringLoadStatus::Loaded(mut loaded) => {
+                let already_in_keyring = loaded.iter().any(|(id, _)| id == &active_id);
+                if !already_in_keyring {
+                    loaded.push((active_id.clone(), active));
+                    if let Err(err) = save_keyring_entries(keyring_path, &loaded) {
+                        tracing::warn!("could not persist keyring {:?}: {err}", keyring_path);
+                    }
+                }
+                loaded
+            }
+            KeyringLoadStatus::TransientIo(msg) => {
+                tracing::warn!(
+                    "refusing to overwrite keyring {:?} after transient I/O error: {msg}",
+                    keyring_path
+                );
+                return Err(msg);
+            }
+            KeyringLoadStatus::Corrupt(reason) => {
+                let aside = corrupt_keyring_backup_path(keyring_path);
+                rename_with_retry(keyring_path, &aside).map_err(|e| {
+                    format!("{reason}; ย้ายไฟล์ keyring เดิมออกไม่สำเร็จ: {e}")
+                })?;
+                tracing::warn!(
+                    "renamed corrupt keyring {:?} to {:?} before writing fresh keyring ({reason})",
+                    keyring_path,
+                    aside
+                );
+                let fresh = vec![(active_id.clone(), active)];
+                if let Err(err) = save_keyring_entries(keyring_path, &fresh) {
+                    tracing::warn!("could not persist fresh keyring {:?}: {err}", keyring_path);
+                }
+                fresh
+            }
+        };
+
+        if !entries.iter().any(|(id, _)| id == &active_id) {
+            entries.push((active_id.clone(), active));
         }
         let mut keyring = BTreeMap::new();
         for (id, bytes) in entries {
             keyring.insert(id, bytes);
         }
         keyring.insert(active_id, active);
-        Self {
+        Ok(Self {
             key: active,
             keyring,
             key_rotated_from,
             was_missing_key_file,
-        }
+        })
     }
 
     /// Loads the key from `path` (retrying transient I/O errors), creating and persisting
@@ -415,27 +541,18 @@ impl RecordSigner {
         let keyring_path = keyring_path_for(path);
         match read_key_with_io(path, attempts, delay, stat_fn, read_fn, unprotect_fn) {
             Ok(key) => {
-                let entries = load_keyring_entries(&keyring_path, attempts, delay);
-                Ok(Self::build_with_keyring(
-                    key,
-                    entries,
-                    &keyring_path,
-                    None,
-                    false,
-                ))
+                let status = load_keyring_entries(&keyring_path, attempts, delay);
+                Self::build_with_keyring(key, status, &keyring_path, None, false)
             }
             Err(KeyLoadError::NotFound) => {
-                let entries = load_keyring_entries(&keyring_path, attempts, delay);
-                let prior_id = entries.last().map(|(id, _)| id.clone());
+                let status = load_keyring_entries(&keyring_path, attempts, delay);
+                if let KeyringLoadStatus::TransientIo(msg) = status {
+                    return Err(msg);
+                }
+                let prior_id = status.prior_key_id();
                 let key = random_key();
                 write_new_key_file(path, &key)?;
-                Ok(Self::build_with_keyring(
-                    key,
-                    entries,
-                    &keyring_path,
-                    prior_id,
-                    true,
-                ))
+                Self::build_with_keyring(key, status, &keyring_path, prior_id, true)
             }
             Err(err) => Err(err.into_message()),
         }
@@ -472,23 +589,26 @@ impl RecordSigner {
         let keyring_path = keyring_path_for(path);
         match read_key_with_io(path, attempts, delay, stat_fn, read_fn, unprotect_fn) {
             Ok(key) => {
-                let entries = load_keyring_entries(&keyring_path, attempts, delay);
-                let signer = Self::build_with_keyring(key, entries, &keyring_path, None, false);
+                let status = load_keyring_entries(&keyring_path, attempts, delay);
+                let signer = Self::build_with_keyring(key, status, &keyring_path, None, false)?;
                 Ok((signer, None))
             }
             Err(KeyLoadError::NotFound) => {
-                let entries = load_keyring_entries(&keyring_path, attempts, delay);
-                let prior_id = entries.last().map(|(id, _)| id.clone());
+                let status = load_keyring_entries(&keyring_path, attempts, delay);
+                if let KeyringLoadStatus::TransientIo(msg) = status {
+                    return Err(msg);
+                }
+                let prior_id = status.prior_key_id();
                 let key = random_key();
                 write_new_key_file(path, &key)?;
                 let new_id = compute_key_id(&key);
                 let signer = Self::build_with_keyring(
                     key,
-                    entries,
+                    status,
                     &keyring_path,
                     prior_id.clone(),
                     true,
-                );
+                )?;
                 let rotation_detail = prior_id.map(|old| {
                     format!("from={old} to={new_id} reason=record-key.bin missing")
                 });
@@ -499,8 +619,11 @@ impl RecordSigner {
                 Err(msg)
             }
             Err(KeyLoadError::Definitive(reason)) => {
-                let entries = load_keyring_entries(&keyring_path, attempts, delay);
-                let prior_id = entries.last().map(|(id, _)| id.clone());
+                let status = load_keyring_entries(&keyring_path, attempts, delay);
+                if let KeyringLoadStatus::TransientIo(msg) = status {
+                    return Err(msg);
+                }
+                let prior_id = status.prior_key_id();
                 let aside = path.with_extension(format!(
                     "bin.unreadable-{}",
                     uuid::Uuid::new_v4().simple()
@@ -513,11 +636,11 @@ impl RecordSigner {
                 let new_id = compute_key_id(&key);
                 let signer = Self::build_with_keyring(
                     key,
-                    entries,
+                    status,
                     &keyring_path,
                     prior_id.clone(),
                     false,
-                );
+                )?;
                 let detail = match prior_id {
                     Some(old) => format!("from={old} to={new_id} reason={reason}"),
                     None => format!("to={new_id} reason={reason}"),
@@ -839,6 +962,95 @@ mod tests {
         assert_eq!(next.key_rotated_from(), Some(first.key_id().as_str()));
         assert!(reason.unwrap().contains(&format!("from={}", first.key_id())));
         assert_eq!(next.check("msg", &mac), MacCheck::Valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_key_id_supports_v1_and_v2_macs() {
+        assert_eq!(
+            extract_key_id("a1b2c3d4:001122"),
+            Some("a1b2c3d4".to_string())
+        );
+        assert_eq!(
+            extract_key_id("v2:A1B2C3D4:001122"),
+            Some("a1b2c3d4".to_string())
+        );
+        assert_eq!(extract_key_id("v2:short:001122"), None);
+        assert_eq!(extract_key_id("not-tagged"), None);
+    }
+
+    #[test]
+    fn t22_transient_io_on_keyring_refuses_overwrite_and_preserves_prior_keys() {
+        let dir = temp_dir("keyring-transient");
+        let key_path = dir.join("record-key.bin");
+        let keyring_path = keyring_path_for(&key_path);
+
+        let first = RecordSigner::load_or_create(&key_path).unwrap();
+        let old_mac = first.sign("legacy-msg");
+        // Corrupt active key so rotation occurs and keyring holds [first, rotated].
+        fs::write(&key_path, b"bad").unwrap();
+        let (rotated, _) = RecordSigner::load_or_rotate(&key_path).unwrap();
+        let original_keyring_bytes = fs::read(&keyring_path).unwrap();
+        assert!(rotated.has_key_id(&first.key_id()));
+
+        // Transient I/O failure on keyring MUST return TransientIo and never overwrite keyring.
+        let status = load_keyring_entries_with_io(
+            &keyring_path,
+            3,
+            Duration::ZERO,
+            |_| Ok((false, true, original_keyring_bytes.len() as u64)),
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "AV lock on keyring",
+                ))
+            },
+            unprotect,
+        );
+        assert!(matches!(status, KeyringLoadStatus::TransientIo(_)));
+
+        let active_key: [u8; KEY_LEN] = fs::read(&key_path).unwrap().try_into().unwrap();
+        let err = RecordSigner::build_with_keyring(active_key, status, &keyring_path, None, false);
+        assert!(err.is_err());
+        assert_eq!(fs::read(&keyring_path).unwrap(), original_keyring_bytes);
+
+        // Once lock clears, both keys remain intact and verifiable.
+        let (reloaded, reason) = RecordSigner::load_or_rotate(&key_path).unwrap();
+        assert!(reason.is_none());
+        assert_eq!(reloaded.check("legacy-msg", &old_mac), MacCheck::Valid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t22_corrupt_keyring_is_renamed_aside_before_writing_fresh_keyring() {
+        let dir = temp_dir("keyring-corrupt");
+        let key_path = dir.join("record-key.bin");
+        let keyring_path = keyring_path_for(&key_path);
+
+        let signer = RecordSigner::load_or_create(&key_path).unwrap();
+        let corrupt_payload = b"{not-valid-json";
+        fs::write(&keyring_path, corrupt_payload).unwrap();
+
+        let (reloaded, reason) = RecordSigner::load_or_rotate(&key_path).unwrap();
+        assert!(reason.is_none());
+        assert_eq!(reloaded.key_id(), signer.key_id());
+
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with("record-keyring.bin.corrupt."))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(dir.join(&backups[0])).unwrap(), corrupt_payload);
+
+        // Fresh keyring is valid JSON with active key.
+        assert!(matches!(
+            load_keyring_entries(&keyring_path, 1, Duration::ZERO),
+            KeyringLoadStatus::Loaded(entries) if entries.len() == 1 && entries[0].0 == signer.key_id()
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

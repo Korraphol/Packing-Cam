@@ -49,6 +49,8 @@ function makeVideo(id, createdAt, overrides = {}) {
     ended_at: new Date(createdAt + durationMs).toISOString(),
     pinned: overrides.pinned ?? id % 11 === 0,
     sha256: fakeHash(id + 17),
+    origin: overrides.origin ?? (id === 1 ? 'legacy' : id === 2 ? 'reconciled' : 'recorded'),
+    missing: overrides.missing ?? false,
   }
 }
 
@@ -336,7 +338,7 @@ export function installTauriMock() {
     export_video_as: async (args) => {
       await sleep(300)
       const video = state.videos.find((v) => v.file === args.file)
-      if (!video) {
+      if (!video || video.missing) {
         emit('videos-changed', null)
         throw new Error('ไม่พบไฟล์วิดีโอในเครื่อง')
       }
@@ -345,7 +347,7 @@ export function installTauriMock() {
     verify_video_integrity: async (args) => {
       await sleep(600)
       const video = state.videos.find((v) => v.file === args.file)
-      if (!video) {
+      if (!video || video.missing) {
         emit('videos-changed', null)
         throw new Error('ไม่พบไฟล์วิดีโอในเครื่อง')
       }
@@ -353,7 +355,7 @@ export function installTauriMock() {
         valid: true,
         expected: video.sha256 ?? '',
         actual: video.sha256 ?? '',
-        recordSignature: video.id < 5 ? 'unsigned' : 'valid',
+        recordSignature: video.record_signature ?? (video.id < 5 ? 'unsigned' : 'valid'),
       }
     },
     verify_audit_log: async () => {
@@ -432,19 +434,34 @@ export function installTauriMock() {
     preview_issue_report: async (args) => {
       await sleep(200)
       const req = args.request ?? {}
+      const reportId = req.reportId || `mock-${Date.now().toString(36)}`
+      const activeOrder = req.activeOrder || req.context?.activeOrder || ''
+      const queuedOrder = req.queuedOrder || req.context?.queuedOrder || ''
+      const redactOrder = (text) => {
+        if (!state.issueRedact || !text) return text
+        let out = String(text)
+        for (const order of [activeOrder, queuedOrder]) {
+          if (order) out = out.split(order).join('[REDACTED_ORDER]')
+        }
+        return out
+      }
       return {
-        title: `[รายงานปัญหา] ${req.title} · v${APP_VERSION}`,
-        text: `# [รายงานปัญหา] ${req.title}\n\n### รายละเอียดจากผู้ใช้\n\n${req.description || '_ผู้ใช้ไม่ได้ระบุรายละเอียด_'}\n\n### เครื่องที่ใช้งาน\n\n| ชื่อเครื่อง | PACK-PC-01 |\n| ระบบปฏิบัติการ | Windows 11 Pro 23H2 (build 22631.4602) x86_64 |\n\n### สถานะโปรแกรม (ui)\n\n${JSON.stringify(req.context, null, 2)}\n\n${req.includeLogs ? '### Log\n\n2026-12-04T10:00:00 INFO Packing Cam starting (mock)' : '_ผู้ใช้เลือกไม่แนบ log_'}`,
+        title: redactOrder(`[รายงานปัญหา] ${req.title} · v${APP_VERSION}`),
+        text: redactOrder(
+          `# [รายงานปัญหา] ${req.title}\n\n### รายละเอียดจากผู้ใช้\n\n${req.description || '_ผู้ใช้ไม่ได้ระบุรายละเอียด_'}\n\n### เครื่องที่ใช้งาน\n\n| ชื่อเครื่อง | ${state.issueRedact ? '[REDACTED_HOST]' : 'PACK-PC-01'} |\n| ระบบปฏิบัติการ | Windows 11 Pro 23H2 (build 22631.4602) x86_64 |\n\n### สถานะโปรแกรม (ui)\n\n${JSON.stringify(req.context, null, 2)}\n\n${req.includeLogs ? '### Log\n\n2026-12-04T10:00:00 INFO Packing Cam starting (mock)' : '_ผู้ใช้เลือกไม่แนบ log_'}`,
+        ),
         repo: state.issueRepo,
         redact: state.issueRedact,
         hasToken: state.hasIssueToken,
         commentCount: 0,
+        reportId,
       }
     },
     submit_issue_report: async (args) => {
       await sleep(400)
       const ids = new Set(args.request?.incidentIds ?? [])
       state.incidents = state.incidents.filter((item) => !ids.has(item.id))
+      const reportId = args.request?.reportId || `mock-${Date.now().toString(36)}`
       if (args.mode !== 'browser') {
         if (state.hasIssueToken) {
           state.issueCount += 1
@@ -453,6 +470,7 @@ export function installTauriMock() {
             issueUrl: `https://github.com/${state.issueRepo}/issues/${100 + state.issueCount}`,
             issueNumber: 100 + state.issueCount,
             savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+            reportId,
             warning: null,
           }
         }
@@ -463,6 +481,7 @@ export function installTauriMock() {
             issueUrl: `https://github.com/${state.issueRepo}/issues/${100 + state.issueCount}`,
             issueNumber: 100 + state.issueCount,
             savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+            reportId,
             warning: null,
           }
         }
@@ -475,6 +494,7 @@ export function installTauriMock() {
         issueUrl: null,
         issueNumber: null,
         savedPath: 'C:\\Users\\packer\\AppData\\Local\\PackingCam\\reports\\report-mock.md',
+        reportId,
         warning: null,
       }
     },
@@ -599,6 +619,13 @@ export function installTauriMock() {
       const idx = state.videos.findIndex((v) => v.file === file)
       if (idx < 0) return false
       state.videos.splice(idx, 1)
+      if (notify) emit('videos-changed', null)
+      return true
+    },
+    markMissing(file, missing = true, { notify = false } = {}) {
+      const video = state.videos.find((v) => v.file === file)
+      if (!video) return false
+      video.missing = Boolean(missing)
       if (notify) emit('videos-changed', null)
       return true
     },

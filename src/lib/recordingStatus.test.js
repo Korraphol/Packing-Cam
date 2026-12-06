@@ -4,6 +4,7 @@ import {
   describeAuditStatus,
   describeAutoStopReason,
   describeRecordSignature,
+  describeVideoOrigin,
   estimateRemainingRecordingHours,
   evaluateAutoCleanupThreshold,
   formatMaxRecording,
@@ -36,13 +37,31 @@ test('describeRecordSignature flags tampered and unverifiable records and marks 
   assert.equal(invalid.blocksExport, true)
   assert.equal(invalid.tone, 'error')
   assert.match(invalid.text, /ไม่อนุญาตให้ส่งออก/)
+  assert.equal(describeRecordSignature('Invalid').blocksExport, true)
 
   const unverifiable = describeRecordSignature('unverifiable')
   assert.equal(unverifiable.ok, false)
   assert.equal(unverifiable.blocksExport, false)
+  assert.equal(unverifiable.tone, 'warning')
   assert.match(unverifiable.text, /key_rotated/)
+  assert.equal(describeRecordSignature('Unverifiable').tone, 'warning')
+  assert.equal(describeRecordSignature('Unverifiable').blocksExport, false)
 
   assert.equal(describeRecordSignature(undefined).ok, false)
+})
+
+test('describeVideoOrigin maps reconciled and legacy origins (T24)', () => {
+  const rec = describeVideoOrigin('reconciled')
+  assert.equal(rec.label, 'นำเข้าจากไฟล์')
+  assert.equal(rec.tone, 'info')
+
+  const leg = describeVideoOrigin('legacy')
+  assert.equal(leg.label, 'รุ่นเก่า')
+  assert.equal(leg.tone, 'neutral')
+
+  assert.equal(describeVideoOrigin('recorded'), null)
+  assert.equal(describeVideoOrigin(''), null)
+  assert.equal(describeVideoOrigin(undefined), null)
 })
 
 test('describeAuditStatus reports broken chains and rotated keys', () => {

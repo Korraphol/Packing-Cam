@@ -5,7 +5,15 @@ const VIEWS = [
   { id: 'history', label: 'คลิป', icon: 'clips', shortcut: 'Ctrl+2' },
 ]
 
-function RailButton({ active = false, icon, label, title, onClick, badge = false }) {
+function RailButton({
+  active = false,
+  icon,
+  label,
+  title,
+  onClick,
+  badge = false,
+  badgeCount = 0,
+}) {
   return (
     <button
       type="button"
@@ -16,7 +24,13 @@ function RailButton({ active = false, icon, label, title, onClick, badge = false
     >
       <span className="rail-icon">
         <Icon name={icon} size={20} />
-        {badge && <span className="rail-badge" aria-hidden="true" />}
+        {badgeCount > 0 ? (
+          <span className="rail-badge-count" aria-label={`${badgeCount} เหตุการณ์รอรายงาน`}>
+            {badgeCount > 9 ? '9+' : badgeCount}
+          </span>
+        ) : (
+          badge && <span className="rail-badge" aria-hidden="true" />
+        )}
       </span>
       <span className="rail-label">{label}</span>
     </button>
@@ -27,11 +41,16 @@ export default function NavRail({
   view,
   onNavigate,
   recording = false,
+  reportBadgeCount = 0,
   resolvedTheme,
   onToggleTheme,
   onOpenReport = null,
 }) {
   const nextThemeLabel = resolvedTheme === 'dark' ? 'โหมดสว่าง' : 'โหมดมืด'
+  const reportTitle =
+    reportBadgeCount > 0
+      ? `รายงานปัญหา (${reportBadgeCount} เหตุการณ์รอรายงาน)`
+      : 'รายงานปัญหา (ส่งเข้า GitHub Issues พร้อม log)'
   return (
     <nav className="nav-rail" aria-label="เมนูหลัก">
       <div className="rail-brand" title="Packing Cam">
@@ -56,7 +75,8 @@ export default function NavRail({
         <RailButton
           icon="bug"
           label="รายงาน"
-          title="รายงานปัญหา (ส่งเข้า GitHub Issues พร้อม log)"
+          title={reportTitle}
+          badgeCount={reportBadgeCount}
           onClick={onOpenReport}
         />
       )}

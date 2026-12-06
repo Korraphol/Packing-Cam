@@ -141,11 +141,23 @@ export function isLikelyInvertedCapsLock(value) {
   return INVERTED_CAPSLOCK_RE.test(trimmed)
 }
 
+function isPureKedmaneeInput(value) {
+  if (ASCII_LETTER_RE.test(value)) return false
+  for (const ch of value) {
+    if (/\s/.test(ch)) continue
+    if (!Object.prototype.hasOwnProperty.call(KEDMANEE_TO_QWERTY, ch)) {
+      return false
+    }
+  }
+  return true
+}
+
 export function normalizeScannedCode(rawValue, { capsLockOn = false } = {}) {
   const original = String(rawValue ?? '').trim()
   if (!original) {
     return {
       code: '',
+      rejected: false,
       converted: false,
       original: '',
       thaiDetected: false,
@@ -155,14 +167,29 @@ export function normalizeScannedCode(rawValue, { capsLockOn = false } = {}) {
   }
 
   if (hasThaiChars(original)) {
+    if (!isPureKedmaneeInput(original)) {
+      return {
+        code: '',
+        rejected: true,
+        converted: false,
+        original,
+        thaiDetected: true,
+        capsLockSuspected: false,
+        warning: `พบรหัสที่มีภาษาไทยปนอักขระอื่น (${original}) — ไม่แปลงรหัสอัตโนมัติ กรุณาสลับแป้นเป็น EN แล้วสแกนใหม่`,
+      }
+    }
+
     const code = convertKedmaneeToQwerty(original).trim()
-    const capsNote = capsLockOn ? ' และปิด Caps Lock' : ''
+    const invertedCaps = isLikelyInvertedCapsLock(code)
+    const capsLockSuspected = invertedCaps || (Boolean(capsLockOn) && ASCII_LETTER_RE.test(code))
+    const capsNote = capsLockSuspected ? ' และปิด Caps Lock' : ''
     return {
       code,
+      rejected: false,
       converted: true,
       original,
       thaiDetected: true,
-      capsLockSuspected: Boolean(capsLockOn),
+      capsLockSuspected,
       warning: `ตรวจพบแป้นพิมพ์ภาษาไทย — แปลงรหัสเป็น ${code} อัตโนมัติ (กรุณาสลับแป้นเป็น EN${capsNote})`,
     }
   }
@@ -175,6 +202,7 @@ export function normalizeScannedCode(rawValue, { capsLockOn = false } = {}) {
 
   return {
     code: original,
+    rejected: false,
     converted: false,
     original,
     thaiDetected: false,

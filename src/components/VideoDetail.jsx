@@ -7,7 +7,7 @@ import {
   formatVideoFormat,
 } from '../lib/format.js'
 import { isMissingClipError } from '../lib/historySync.js'
-import { describeRecordSignature } from '../lib/recordingStatus.js'
+import { describeRecordSignature, describeVideoOrigin } from '../lib/recordingStatus.js'
 import Icon from './Icon.jsx'
 import InfoBar from './InfoBar.jsx'
 
@@ -31,6 +31,10 @@ export default function VideoDetail({
   const signature = verifyResult?.recordSignature
     ? describeRecordSignature(verifyResult.recordSignature)
     : null
+  const originBadge = describeVideoOrigin(video.origin)
+  const exportBlocked = Boolean(
+    video.missing || signature?.blocksExport || (verifyResult && !verifyResult.valid),
+  )
 
   function handleActionError(err) {
     if (isMissingClipError(err) && onClipMissing) {
@@ -111,12 +115,13 @@ export default function VideoDetail({
     ['รูปแบบวิดีโอ', formatVideoFormat(video) || '-'],
     ['ผู้บันทึก', video.operator || '-'],
     ['สถานี', video.station || '-'],
+    ...(originBadge ? [['ที่มา', originBadge.label]] : []),
   ]
 
   return (
     <div className="video-detail">
       <div className="video-stage">
-        {video.url ? (
+        {video.url && !video.missing ? (
           <video
             key={`${video.url}#${videoReloadKey}`}
             src={video.url}
@@ -128,8 +133,8 @@ export default function VideoDetail({
           />
         ) : (
           <div className="video-stage-empty">
-            <Icon name="play" size={28} />
-            <span>ไม่สามารถโหลดไฟล์วิดีโอนี้</span>
+            <Icon name={video.missing ? 'warning' : 'play'} size={28} />
+            <span>{video.missing ? 'ไม่พบไฟล์วิดีโอในดิสก์' : 'ไม่สามารถโหลดไฟล์วิดีโอนี้'}</span>
           </div>
         )}
       </div>
@@ -137,6 +142,30 @@ export default function VideoDetail({
       <div className="video-detail-head">
         <div className="video-detail-title">
           <h2 className="selectable">{video.order}</h2>
+          {video.missing && <span className="tag tag-warning">ไม่พบไฟล์ในดิสก์</span>}
+          {originBadge && (
+            <span
+              className={`tag${originBadge.tone === 'info' ? ' tag-info' : ''}`}
+              title={originBadge.title}
+            >
+              {originBadge.label}
+            </span>
+          )}
+          {signature && (
+            <span
+              className={`tag${
+                signature.tone === 'error'
+                  ? ' tag-danger'
+                  : signature.tone === 'warning'
+                    ? ' tag-warning'
+                    : signature.tone === 'success'
+                      ? ' tag-success'
+                      : ' tag-info'
+              }`}
+            >
+              {signature.badgeLabel}
+            </span>
+          )}
           {video.pinned && (
             <span className="tag tag-accent">
               <Icon name="pin" size={12} />
@@ -149,7 +178,19 @@ export default function VideoDetail({
 
       {video.file && (
         <div className="command-bar">
-          <button type="button" className="btn btn-sm" onClick={() => void handleExport()}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={exportBlocked}
+            title={
+              signature?.blocksExport
+                ? 'ไม่อนุญาตให้ส่งออกเนื่องจากลายเซ็นข้อมูลไม่ถูกต้อง'
+                : video.missing
+                  ? 'ไม่พบไฟล์ต้นฉบับในดิสก์'
+                  : undefined
+            }
+            onClick={() => void handleExport()}
+          >
             <Icon name="save" size={15} />
             ส่งออก...
           </button>
@@ -182,6 +223,11 @@ export default function VideoDetail({
       )}
 
       <div className="stack-sm">
+        {video.missing && (
+          <InfoBar tone="warning" title="ไม่พบไฟล์ในดิสก์">
+            ไม่พบไฟล์วิดีโอนี้ในโฟลเดอร์เก็บวิดีโอ (อาจถูกลบ ย้ายออก หรือไดรฟ์ไม่ได้เชื่อมต่อ)
+          </InfoBar>
+        )}
         {playbackError && (
           <InfoBar
             tone="warning"
@@ -210,7 +256,9 @@ export default function VideoDetail({
           </InfoBar>
         )}
         {signature && (
-          <InfoBar tone={signature.tone}>{signature.text}</InfoBar>
+          <InfoBar tone={signature.tone} title={signature.badgeLabel}>
+            {signature.text}
+          </InfoBar>
         )}
         {message && (
           <InfoBar tone={message.tone} onDismiss={() => setMessage(null)}>

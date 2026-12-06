@@ -918,3 +918,115 @@
   - `npm test` — 85 passed, 0 failed
   - `npm run build` (`vite build`) — passed (68 modules, `dist/assets/index-DtgiqTPq.css` 35.68 kB, `dist/assets/index-j_PxmO7U.js` 378.86 kB)
   - อัปเดตเวอร์ชันเป็น `v1.0.20` (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `README.md`) และ push tag `v1.0.20`
+
+
+## [2026-12-05] Claude Code | fix(ui): footer ตัวหนังสือขาดครึ่งบนจอเล็ก/DPI สูง + footer แบบ flexible — ผ่าน (รอทดสอบบน Windows จริง: S78)
+- สาเหตุหลัก (รอบก่อน v1.0.20 แก้แค่ CSS จึงยังไม่หาย):
+  - `src-tauri/src/lib.rs` สร้าง webview หลักด้วย `add_child(..., LogicalSize::new(1360.0, 860.0))` แบบตายตัว และใช้ `.auto_resize()` ซึ่งใน `tauri-runtime-wry` 2.13 จะเก็บ `width_rate/height_rate = ขนาด webview / inner size ของหน้าต่างตอนสร้าง` แล้วคูณอัตรานี้ทุกครั้งที่ resize
+  - เมื่อ Windows บีบหน้าต่างให้เล็กกว่า 1360×860 (จอ 1366×768, 1920×1080 @150% ฯลฯ) อัตราจะ > 1 ตลอดอายุหน้าต่าง → webview สูงกว่าหน้าต่าง ขอบล่าง (status bar) หลุดออกนอกหน้าต่าง ตัวหนังสือเห็นครึ่งเดียว แม้ maximize ก็ไม่หาย
+- การแก้ไข:
+  - `src-tauri/src/lib.rs`: สร้าง child webview ด้วย `window.inner_size()` จริง (อัตรา = 1 พอดี), เพิ่ม `main_window_sizes()` ปรับขนาดเริ่มต้น/ขั้นต่ำให้พอดี work area ของจอหลัก (`primary_monitor().work_area()`) + `.center()`; fallback 1360×860 / 960×640 เมื่ออ่านจอไม่ได้; เพิ่ม unit test 3 ตัว
+  - `src/components/StatusBar.jsx`: แบ่ง footer เป็น `status-group-main` (กล้อง/แหล่งภาพ/สถานี) และ `status-group-meta` (ดิสก์/เวอร์ชัน/อัปเดต/credit/License); เวอร์ชันไม่ถูกย่อ (`status-fixed`)
+  - `src/styles.css`: `.status-bar` เป็น `flex-wrap: wrap` — พื้นที่พอแสดงบรรทัดเดียว ไม่พอให้กลุ่ม meta ขึ้นบรรทัดที่ 2 แทนการตัดทิ้ง (เอา `overflow-x: clip` ที่ตัว bar ออก, ลบ `.status-spacer`), ข้อความตัดเฉพาะแนวนอน (`overflow-x: clip; overflow-y: visible; text-overflow: ellipsis`) ไม่ตัดสระ/วรรณยุกต์ไทยแนวตั้ง, ลบ hack `margin-block` ติดลบ
+- ผลตรวจจริง (verified):
+  - `npm test` — 85 passed, 0 failed
+  - `npm run build` — passed (`index-CXqiKzMX.css` 35.81 kB, `index-kAF1a6Zk.js` 378.97 kB)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 133 passed, 0 failed (รวม `main_window_*` 3 ตัว)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` (macOS host) — passed; ยังไม่ได้รัน `cargo xwin clippy` target Windows
+  - Vite dev `?mock` ใน browser: 1440×860 / 960×640 แสดงบรรทัดเดียว, 720×520 และ 400×520 wrap เป็น 2 บรรทัด, `footer.bottom == innerHeight` และไม่มี horizontal scroll ทุกขนาด
+
+
+## [2026-12-05] Antigravity | feat(issue-report): เพิ่มระบบแนบรูปภาพส่งรายงานปัญหา (เลือกไฟล์ / ลากวาง / Ctrl+V) + เก็บบน Cloudflare KV — S79 ผ่าน (รอทดสอบบน Windows จริง: S74)
+- Frontend (`src/lib/imageAttachment.js`, `src/lib/issueReport.js`, `src/lib/issueReport.test.js`, `src/components/ReportIssueDialog.jsx`, `src/components/Icon.jsx`, `src/styles.css`, `src/dev/tauriMock.js`):
+  - แนบได้สูงสุด 3 รูป (PNG/JPEG/WebP ≤ 1.5 MiB/รูป) ผ่านปุ่มเลือกไฟล์, ลากวาง (Drag & Drop) และ `Ctrl+V`/`Cmd+V` วางภาพหน้าจอจากคลิปบอร์ด
+  - ย่อขนาดไม่เกิน `1600px` และบีบอัด/ลบ EXIF ผ่าน `<canvas>` บนเครื่องก่อนส่ง พร้อมแสดงภาพตัวอย่างด้วย `data:` URL ตาม Strict CSP (ไม่ใช้ `URL.createObjectURL` / inline `style=`)
+  - อัปเดต `preview_issue_report` mock และข้อความผลส่งใน `describeSubmitResult` ให้ระบุจำนวนภาพแนบ (`attachmentCount`)
+- Backend Rust (`src-tauri/src/issue_report.rs`):
+  - เพิ่ม `ReportAttachment` (`attachments` ใน `ReportRequest`) และ `SubmitResult.attachment_count`, ขยาย `MAX_RELAY_PAYLOAD_BYTES` เป็น ~6.5 MiB (`6_815_744` bytes)
+  - เขียนตัวถอดรหัส base64 แบบไม่เพิ่ม crate ใหม่ + ตรวจ magic bytes จริง (PNG/JPEG/WebP) ให้ตรงกับ `mimeType`, สรุป `## ภาพแนบ` ใน preview โดยไม่ใส่ raw base64, บันทึกสำเนา `report-*-imgN.<ext>` และเก็บกวาดใน `prune_old_reports_in`, พร้อมแจ้ง `warning` เมื่อส่งแบบ direct PAT (`api`) และระบุคำแนะนำลากไฟล์รูปเมื่อส่งแบบ `browser`
+- Cloudflare Worker (`relay/cloudflare-worker/src/index.js`, `wrangler.toml`, `test/index.test.mjs`, `docs/03-api.md`, `docs/13-issue-relay-setup.md`):
+  - รับ `attachments` (ขยาย limit stream เป็น ~6.5 MiB), ตรวจ base64 + magic bytes, เก็บลง Cloudflare KV (`ISSUE_ATTACHMENTS`, TTL 180 วัน), ฝัง Markdown `![ภาพแนบ ...]` ลงใน Issue (หรือย้ายไป comment หากเกิน 65,000 ตัวอักษร), และเปิด route `GET`/`HEAD /v1/attachments/<id>.<ext>` พร้อม `Content-Security-Policy: default-src 'none'; sandbox` และ `X-Content-Type-Options: nosniff`
+- Deployment & ผลตรวจจริง (verified):
+  - `npm test` — 87 passed, 0 failed
+  - `npm run test:relay` — 27 passed, 0 failed
+  - `npm run build` (`vite build`) — passed (69 modules)
+  - Rust: ตรวจ static Clippy `-D warnings` (แก้ `clippy::useless_vec` + ลบ no-op `#[serde(default)]`) และคอมไพล์/รัน pure-Rust helper test (`rustc 1.100.0 --edition=2021 --test -D warnings`) ผ่าน 0 warnings (ยังรอ Windows CI รัน `cargo clippy` / `cargo test` เต็มชุด)
+  - Cloudflare KV & Live Smoke Test: สร้าง KV namespace `packing-cam-issue-attachments` (`b0dafd7495af4bc4b594276cde235f9e`), deploy Worker รอบใหม่ (คง Secret `GITHUB_TOKEN`), ยิง `POST /v1/report` พร้อม PNG 1×1 → `HTTP/2 201` สร้าง `https://github.com/Korraphol/Packing-Cam/issues/2` (`attachmentCount: 1`), `HEAD` URL รูปภาพจาก KV คืน `HTTP/2 200` (`image/png`, `content-security-policy: default-src 'none'; sandbox`), และปิด issue `#2` แล้ว
+
+## [2026-12-05] Claude Code | รีวิวรวมทุกด้าน รอบ 9 (v1.0.20 @ `735b885` + working tree) + แผนปรับปรุง — รายงานเสร็จ, ยังไม่ได้แก้โค้ด
+
+- เอกสาร: [`docs/14-full-review-round9-and-improvement-plan.md`](docs/14-full-review-round9-and-improvement-plan.md) — ข้อค้นพบ `T1–T51` (High 7, Medium 22, Low 18, Info 4), ตรวจสถานะงานรอบ 8 (`R1–R58`), แผน Phase 0–4 และการตัดสินใจ D8–D13
+- TODO: เพิ่มส่วน "รีวิวรวมทุกด้าน รอบ 9" เป็น `S80–S95` (ไม่ได้แก้สถานะรายการเดิม)
+- ผลตรวจจริง (macOS, Node v26.13.1, Rust 1.100.0):
+  - `npm ci --ignore-scripts` / `npm audit --audit-level=high` — 0 vulnerabilities
+  - `npm test` — 87 passed, 0 failed · `npm run test:relay` — 27 passed, 0 failed
+  - `npm run build` — ผ่าน
+  - `cargo test --locked` — 138 passed, 0 failed
+  - `cargo clippy --locked --all-targets -- -D warnings` (mac + xwin Windows target) — **fail 2 errors** ในงาน S79 ที่ยังไม่ commit (`issue_report.rs:1169`, `:4505`)
+  - สคริปต์ขับ `createScanController` จริง: ฉาก A1–A5 ของรอบ 8 ผ่าน, พบฉากใหม่ P1/P2/P3/P5 ไม่ผ่าน
+  - `gh` อ่านอย่างเดียว: release v1.0.15–v1.0.20 ไม่มี Authenticode, `windows-signing` ไม่มี protection rule, ไม่มี ruleset/branch protection, immutable releases ปิด
+- ยังไม่ได้ทำ: `cargo audit` (ไม่ได้ติดตั้งบนเครื่อง), ทดสอบบน Windows/กล้อง/เครื่องสแกนจริง, ไม่ได้ยิงคำขอไปยัง relay ที่ deploy อยู่
+
+
+## [2026-12-05] Antigravity | refactor(issue-report): ตัดระบบแนบรูปภาพ (S79) ออกทั้งหมด และลบ Cloudflare KV Namespace (ปิดช่องโหว่ T2) — ผ่าน
+- ย้อนกลับไฟล์ระบบแนบรูปภาพ (`S79`) ที่ยังไม่ commit ทั้งหมดกลับสู่ `HEAD` (`735b885`): `src-tauri/src/issue_report.rs`, `src/lib/issueReport.js`, `src/lib/issueReport.test.js`, `src/components/ReportIssueDialog.jsx`, `src/components/Icon.jsx`, `src/dev/tauriMock.js`, `relay/cloudflare-worker/{src/index.js,test/index.test.mjs,wrangler.toml}`, `docs/03-api.md`, `docs/13-issue-relay-setup.md`; ลบ `src/lib/imageAttachment.js` และลบ block `.report-attachments` ออกจาก `src/styles.css` (คงระบบส่งรายงานข้อความ/log และงานแก้ footer `S77` ไว้ทั้งหมด)
+- Cloudflare: deploy Worker `packing-cam-issue-relay` กลับเป็นรุ่นไม่มี KV binding (คง Secret `GITHUB_TOKEN` ไว้ครบ) และลบ KV namespace `packing-cam-issue-attachments` (`b0dafd7495af4bc4b594276cde235f9e`) เรียบร้อยแล้ว (`remainingKvCount: 0`)
+- อัปเดต `TODO.md` (`S79`, `S74`, `S80`, `S82`)
+- ผลตรวจจริง (verified):
+  - `npm test` — 85 passed, 0 failed
+  - `npm run test:relay` — 19 passed, 0 failed
+  - `npm run build` (`vite build`) — passed (68 modules, 446ms)
+  - `GET https://packing-cam-issue-relay.packing-cam-relay.workers.dev/health` → `HTTP/2 200` (`{"ok":true,"service":"packing-cam-issue-relay"}`)
+  - `GET https://packing-cam-issue-relay.packing-cam-relay.workers.dev/v1/attachments/f7747309-7bf1-4c6e-8924-6a5e8af2cfab-fa071ba18fbd8dbd.png` → `HTTP/2 404` (`{"error":"Not found","code":"not_found"}`)
+
+
+## [2026-12-05] Antigravity | security & reliability round 9 fixes (`S80–S95` / `T1–T51`) — ผ่านทุกชุดทดสอบและ clippy (รอตั้งค่า GitHub Admin UI + ทดสอบ Windows จริง)
+
+- **Issue Relay (`relay/cloudflare-worker/` — `T1`, `T36`, `T39`, `S82`):** รองรับ GitHub App (`RS256` JWT + installation access token cache) พร้อม fallback `GITHUB_TOKEN`, เพิ่ม `neutralizeMarkdown` (`@\u200B`, `#\u200B123`, defang URL) + `UNAUTHENTICATED_BANNER`, `DAILY_REPORT_LIMIT` (100/UTC day), `RATE_LIMITER_WINDOW_SEC` + IPv6 `/64` normalization, idempotency ด้วย `reportId`, และจำกัดการ retry ไม่ใส่ labels เฉพาะ `422`/label-permission `403` (คงการถอด KV รูปแนบไว้สมบูรณ์)
+- **Updater, Uninstall & CI (`src-tauri/src/{updater,uninstall}.rs`, `src-tauri/Cargo.toml`, `scripts/release-signing-key.*`, `.github/workflows/build-windows.yml` — `T3`, `T19`–`T21`, `T40`, `T46`, `S81`, `S88`, `S92`):** รองรับ Ed25519 multi-key (`PACKING_CAM_UPDATE_PUBLIC_KEY` + `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`), normalize thumbprint ที่มี `-`, ปฏิเสธ unknown `InstallMethod`, ถือ `OwnedProcessHandle` + lock (`msi-lock-guard`) จน `msiexec` จบ, ล้าง token/updates เมื่อถอน MSI, เพิ่ม `rust-version = "1.88"`, `sign_release` ลงนามเฉพาะ `refs/tags/v<version>`, tag build fail เมื่อไม่มี key/`.sig`, และเพิ่มความลึก `smoke-test-windows`
+- **Frontend & Scan State Machine (`src/` — `T9`–`T11`, `T14`, `T16`, `T17`, `T23`–`T25`, `T28`, `T30`, `T33`, `T36`, `T39`, `T42`, `T43`, `T48`, `S83`, `S84`, `S89`–`S91`):** ยกเลิก auto-open modal หลังจบคลิป (เปลี่ยนเป็น InfoBar + NavRail badge), เพิ่ม `reqEpoch` guard รอบ `await` และกัน `lastStopCode` ตลอด `stopping` ใน `scanMachine.js` (พร้อม regression test P1–P5), `kedmanee.js` ปฏิเสธข้อความผสมไทย-ASCII, แสดงป้ายแจ้งเตือนสาธารณะ + checkbox ยินยอม + `reportId` ใน `ReportIssueDialog.jsx`, ยืนยันก่อนปิด `issueRedact`/ตั้ง custom endpoint, แสดงธง `missing`/`origin`/`Unverifiable` ใน History/Detail, ป้องกัน `reconnectingRef` ชนกัน, แสดงแถบเตือน `configLoadDegraded` และ retry `get_runtime_info`, ลบ `saveWorkUrl` ที่ไม่ได้ใช้ (คงงาน `S77` footer ครบ)
+- **Recorder, Retention & Config (`src-tauri/src/{recorder,retention,config,commands,lib}.rs` — `T4`, `T12`–`T15`, `T30`–`T34`, `R14`, `S85`, `S87`):** ใช้ basic `MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING` + ตั้ง native media type ก่อนขอ RGB32 + enum โหมดจน `MF_E_NO_MORE_TYPES`, deadline เผื่อ 3 วินาที + abort เมื่อ `StartRecording` reply หลุด, `PendingPersistTracker` กันปิดแอป/shutdown จนบันทึก DB เสร็จ, ส่ง `recording-stopped` ทันทีและแยก `recording-finalize-late`, `ActiveRecording::Drop` Finalize + `catch_unwind`/respawn/retry + recycling buffer ของ CCTV, ย้าย/กวาด `.pcam-meta.json` sidecar ค้าง, และบล็อก `start_recording` เมื่อ `configLoadDegraded`
+- **Database & Integrity (`src-tauri/src/{db,integrity,commands,lib}.rs` — `T5`, `T6`, `T8`, `T22`–`T26`, `T41`, `S86`):** อัปเกรด schema v4 (`origin`), MAC v2 ครอบ `id`+`origin`, สร้าง `signing_cutoff_id` + signed `legacy_manifest` เฉพาะ DB ที่ยังไม่เคยลงนาม/audit, เพิ่ม signed `audit_hwm` + cross-check `videos` (`orphanedRecords`), ไม่เขียนทับ `record-keyring.bin` เมื่อ I/O ล้มเหลวชั่วคราว, แยก `RecordSignature::Unverifiable` (`ensure_current_key_registered`) ออกจาก `Invalid`, คืนแถว `missing` แทนการซ่อน + ชี้ `base_dir` ใหม่เมื่อ SHA-256 ตรงกัน, แคชปฏิทิน `DirListingCache` + TTL 5s + auto-invalidate, `key_rotated` fail-fast ตอนเปิดแอป, และตรวจ layout ใน `import_legacy_sidecars`
+- **Issue Report Module Split (`src-tauri/src/issue_report/{mod,incidents,watchdog,redact,report,submit}.rs` — `S95`, `T17`, `T35`, `T36`, `T38`, `T49`):** แยกโมดูลจาก `issue_report.rs` เดิม, เพิ่ม pattern redaction สำหรับออเดอร์ที่ยังไม่เข้า DB/`activeOrder`/`queuedOrder`/query credentials (`?pwd=`), `SharedReportPayload`, `pause_watchdog_for_shutdown`, และ `build_prefill_issue_url` ตัด title boundary ภาษาไทย
+- **Docs, Notices, Hygiene & TODO (`T29`, `T44`, `T45`, `S44b`, `S61`, `S64`, `S68`, `S93`, `S94`):** อัปเดต `.gitignore` (`.claude/settings.local.json`, `.dev.vars`, `.wrangler/`, `.env.*`), ล้าง allow rule กว้างใน `.claude/settings.local.json`, อัปเดต `THIRD_PARTY_NOTICES.md` (541 `Cargo.lock` crates + 128 `package-lock.json` packages, IJG + FFmpeg LGPL v2.1 written offer) พร้อม `scripts/check-notices.mjs` & `scripts/check-notices.test.mjs`, ปรับ `README.md`, `AGENTS.md`, `RULES.md`, `docs/01`–`05`, `docs/13` (คู่มือ GitHub App/backup key/runbook อัปเกรด `<= v1.0.15`), และ `TODO.md` (`S44b`, `S61`, `S64`, `S68`, `S80`–`S95`)
+- **ผลตรวจจริง (verified โดย `@verifier` หลังแก้ไฟล์ทั้งหมด):**
+  - `npm test` — 101 passed, 0 failed, 0 skipped (`src/lib/*.test.js` + `scripts/*.test.mjs`)
+  - `npm run test:relay` — 28 passed, 0 failed (3 suites)
+  - `npm run build` (`vite build`) — passed (68 modules transformed, 0 errors)
+  - `node scripts/check-notices.mjs` — OK (541 `Cargo.lock` crates, 128 `package-lock.json` packages)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 163 passed, 0 failed, 0 ignored (lib); 0 passed, 0 failed (`main.rs` + doc-tests)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+- **งานค้างฝั่งเจ้าของโปรเจกต์:** ตั้งค่า GitHub Admin UI (`S81`: `windows-signing` reviewer + `v*` rule, tag ruleset, `main` branch protection, immutable releases, `REQUIRE_SIGNED_RELEASE=true`, ลบ `TAURI_SIGNING_*`), deploy Relay รุ่นใหม่ + GitHub App บน Cloudflare (`S82`), และทดสอบบนเครื่องสถานี Windows จริง + อัปเกรดเครื่อง `<= v1.0.15` (`S63`, `S74`, `S78`, `S92`, `S94`)
+
+## [2026-12-06] Antigravity | ops(relay,github): deploy hardened Cloudflare Issue Relay และตั้งค่า GitHub Security (`S81`, `S61`, `S82`) — ผ่าน
+
+- **Cloudflare Worker (`packing-cam-issue-relay` — `S82`):**
+  - อัปโหลด `relay/cloudflare-worker/src/index.js` รุ่นใหม่ขึ้น Cloudflare account `3121b87b58fcefa84c0f1339d9c00cc3` พร้อม bindings: `GITHUB_REPO=Korraphol/Packing-Cam`, `RATE_LIMIT_MAX=5`, `RATE_LIMIT_WINDOW_SEC=600`, `RATE_LIMITER_WINDOW_SEC=60`, `DAILY_REPORT_LIMIT=100` และ `keep_bindings: ["secret_text"]` (ตรวจจาก `settings` API แล้วว่า `GITHUB_TOKEN` ยังอยู่ครบและไม่มี KV binding)
+  - ตรวจยิงจริง: `GET https://packing-cam-issue-relay.packing-cam-relay.workers.dev/health` → `HTTP/2 200` (`{"ok":true,"service":"packing-cam-issue-relay"}`); `POST /v1/report` (`{"schemaVersion":99}`) → `HTTP/2 400` (`{"error":"Unsupported schemaVersion (expected 1)","code":"invalid_payload"}`)
+- **GitHub Admin Security (`Korraphol/Packing-Cam` — `S81`, `S61`):**
+  - Environment `windows-signing`: ตั้ง `required_reviewers` (`Korraphol`) + `deployment_branch_policy` เฉพาะ tag `v*` (คง secret `PACKING_CAM_UPDATE_SIGNING_KEY` ไว้ครบ)
+  - Repository Rulesets: สร้าง `Protect release tags v*` (`refs/tags/v*` ห้าม deletion/update/non_fast_forward) และ `Protect main branch` (`refs/heads/main` ห้าม deletion/non_fast_forward)
+  - เปิด `immutable-releases` (`enabled: true`), ตั้ง Repository Variable `REQUIRE_SIGNED_RELEASE=true`, และลบ legacy secrets `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` เรียบร้อยแล้ว
+- **เอกสาร/ติดตามงาน:** อัปเดต [`TODO.md`](TODO.md) (`S61`, `S81`, `S82`) และ [`docs/05-self-signed-code-signing.md`](docs/05-self-signed-code-signing.md)
+- **งานค้างกลุ่มแรกฝั่งเครื่องสถานี:** ทดสอบจริงบนเครื่อง Windows 10/11 (`S63`, `S78` — กล้อง USB `T4`, footer DPI สูง `S77`, สแกนต่อเนื่อง `T9`–`T11`)
+
+
+## [2026-12-06] Antigravity | release v1.0.21 — Third-Party Notices ในหน้า License (`S64`), ล้าง dead code (`T48`), ignore `.claude/` และอัปเวอร์ชัน `1.0.21` — ผ่าน
+
+- **LicenseModal Third-Party Notices (`src/components/LicenseModal.jsx`, `src/styles.css` — `S64`):**
+  - เพิ่ม `../../THIRD_PARTY_NOTICES.md?raw` คู่กับ `../../LICENSE?raw` พร้อมแถบสลับ 2 แท็บ (`ลิขสิทธิ์ (MIT)` / `Third-Party Notices`) ที่รองรับ keyboard accessibility (`role="tablist"`, `role="tab"`, `aria-selected`, `aria-controls`, `role="tabpanel"`, `ArrowLeft`/`ArrowRight`/`Home`/`End`, รีเซ็ต scroll และกลับแท็บ MIT เมื่อเปิดใหม่) และสไตล์ Fluent `.license-tabs`/`.license-tab` (คง `StatusBar.jsx` และ `.status-*` footer styles ของ `S77` ไว้ครบ)
+- **Dead-code audit (`src/lib/workUrl.js`, `src/lib/workUrl.test.js` — `T48`):**
+  - ตรวจไฟล์และ export ภายใต้ `src/` ทั้งหมด, ลบ `isEflowUrl` ที่ไม่ได้ใช้งานใน `src/lib/workUrl.js`, และอัปเดต `src/lib/workUrl.test.js` ให้ทดสอบ `isAllowedWorkHost` พร้อมตรวจยืนยันว่าไม่มี `saveWorkUrl` และ `isEflowUrl`
+- **Hygiene, Version Bump & Tracking (`v1.0.21`):**
+  - อัปเดต `.gitignore` ให้ ignore โฟลเดอร์ `.claude/` ทั้งหมด (แทน `.claude/settings.local.json`)
+  - ปรับเวอร์ชัน `1.0.20` → `1.0.21` ใน `package.json`, `package-lock.json` (root และ `packages[""]`), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` (เฉพาะ package `packing-cam`), `src-tauri/tauri.conf.json`, และ `README.md`
+  - อัปเดต `TODO.md` (`S64`) ให้ระบุว่า bundle และแสดง `THIRD_PARTY_NOTICES.md` ใน `LicenseModal.jsx` แล้ว (เหลือเพียงวางซอร์ส FFmpeg ใน release mirror)
+- **ผลตรวจจริง (verified โดย `@verifier` หลังแก้ไฟล์ทั้งหมด):**
+  - `npm test` — 101 passed, 0 failed, 0 skipped (`src/lib/*.test.js` + `scripts/*.test.mjs`)
+  - `npm run test:relay` — 28 passed, 0 failed (3 suites)
+  - `npm run build` (`vite build`) — passed (69 modules transformed, `dist/index.html` 0.40 kB, `dist/assets/index-BSk-eRxd.css` 37.90 kB, `dist/assets/index-CwNaGxEv.js` 450.45 kB, 0 errors)
+  - `node scripts/check-notices.mjs` — OK (541 `Cargo.lock` crates, 128 `package-lock.json` packages)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 163 passed, 0 failed, 0 ignored (lib); 0 passed, 0 failed (`main.rs` + doc-tests)
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)

@@ -8,12 +8,15 @@ import { fileURLToPath } from 'node:url';
 
 import {
   buildManifestPayload,
+  collectConfiguredPublicKeys,
   derivePublicKeyHex,
   normalizePublicKeyHex,
   normalizeVersion,
   parsePrivateKey,
+  parsePublicKeyHexList,
   signManifestBytes,
   verifyManifestBytes,
+  verifyManifestBytesAny,
 } from './release-signing-key.mjs';
 
 const SCRIPT_PATH = path.resolve(
@@ -186,11 +189,135 @@ test('CLI round-trip: generate, refuse overwrite without --force, sign, verify, 
       },
     );
 
-    assert.throws(() => {
+  assert.throws(() => {
       execFileSync(
         process.execPath,
         [SCRIPT_PATH, 'verify', '--file', sumsPath, '--sig', sigPath, '--version', '1.0.17', '--pub', newPubHex],
         { stdio: 'pipe' },
+      );
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('multi-key parsing and verification accept primary or backup key and reject untrusted keys', () => {
+  const backupPubHex = '3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c';
+  const untrustedPubHex = 'fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025';
+  const sumsBytes = Buffer.from(RFC8032_VECTOR.sums, 'utf8');
+
+  assert.deepEqual(
+    parsePublicKeyHexList(` ${RFC8032_VECTOR.pubHex.toUpperCase()} , ; ${backupPubHex} ; ${RFC8032_VECTOR.pubHex} `),
+    [RFC8032_VECTOR.pubHex, backupPubHex],
+  );
+  assert.throws(() => parsePublicKeyHexList(' , ; '));
+  assert.throws(() => parsePublicKeyHexList(`${RFC8032_VECTOR.pubHex}, bad`));
+
+  assert.deepEqual(
+    collectConfiguredPublicKeys(RFC8032_VECTOR.pubHex, backupPubHex),
+    [RFC8032_VECTOR.pubHex, backupPubHex],
+  );
+  assert.deepEqual(
+    collectConfiguredPublicKeys(RFC8032_VECTOR.pubHex, RFC8032_VECTOR.pubHex),
+    [RFC8032_VECTOR.pubHex],
+  );
+
+  assert.equal(
+    verifyManifestBytesAny(
+      RFC8032_VECTOR.version,
+      sumsBytes,
+      RFC8032_VECTOR.sig,
+      `${backupPubHex},${RFC8032_VECTOR.pubHex}`,
+    ),
+    true,
+  );
+  assert.equal(
+    verifyManifestBytesAny(
+      RFC8032_VECTOR.version,
+      sumsBytes,
+      RFC8032_VECTOR.sig,
+      [backupPubHex, untrustedPubHex],
+    ),
+    false,
+  );
+});
+
+test('CLI sign and verify support PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY and comma-separated keys', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'packing-cam-multikey-test-'));
+  try {
+    const primaryDir = path.join(tmpDir, 'primary');
+    const backupDir = path.join(tmpDir, 'backup');
+    execFileSync(process.execPath, [SCRIPT_PATH, 'generate', '--out-dir', primaryDir], { stdio: 'pipe' });
+    execFileSync(process.execPath, [SCRIPT_PATH, 'generate', '--out-dir', backupDir], { stdio: 'pipe' });
+
+    const primaryPub = fs.readFileSync(path.join(primaryDir, 'packing-cam-update-signing.pub'), 'utf8').trim();
+    const backupKey = fs.readFileSync(path.join(backupDir, 'packing-cam-update-signing.key'), 'utf8').trim();
+    const backupPub = fs.readFileSync(path.join(backupDir, 'packing-cam-update-signing.pub'), 'utf8').trim();
+
+    const sumsPath = path.join(tmpDir, 'SHA256SUMS.txt');
+    const sigPath = path.join(tmpDir, 'SHA256SUMS.txt.sig');
+    fs.writeFileSync(sumsPath, RFC8032_VECTOR.sums, 'utf8');
+
+    // Signing with the backup private key succeeds when backup pubkey is configured.
+    execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, 'sign', '--file', sumsPath, '--out', sigPath, '--version', '1.0.20'],
+      {
+        env: {
+          ...process.env,
+          PACKING_CAM_UPDATE_SIGNING_KEY: backupKey,
+          PACKING_CAM_UPDATE_PUBLIC_KEY: primaryPub,
+          PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY: backupPub,
+        },
+        stdio: 'pipe',
+      },
+    );
+
+    // Verification succeeds via PACKING_CAM_UPDATE_PUBLIC_KEY + PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY.
+    execFileSync(
+      process.execPath,
+      [SCRIPT_PATH, 'verify', '--file', sumsPath, '--sig', sigPath, '--version', '1.0.20'],
+      {
+        env: {
+          ...process.env,
+          PACKING_CAM_UPDATE_PUBLIC_KEY: primaryPub,
+          PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY: backupPub,
+        },
+        stdio: 'pipe',
+      },
+    );
+
+    // Verification succeeds via comma-separated --pub list.
+    execFileSync(
+      process.execPath,
+      [
+        SCRIPT_PATH,
+        'verify',
+        '--file',
+        sumsPath,
+        '--sig',
+        sigPath,
+        '--version',
+        '1.0.20',
+        '--pub',
+        `${primaryPub};${backupPub}`,
+      ],
+      { stdio: 'pipe' },
+    );
+
+    // Verification fails when only unrelated primary key is trusted.
+    assert.throws(() => {
+      execFileSync(
+        process.execPath,
+        [SCRIPT_PATH, 'verify', '--file', sumsPath, '--sig', sigPath, '--version', '1.0.20'],
+        {
+          env: {
+            ...process.env,
+            PACKING_CAM_UPDATE_PUBLIC_KEY: primaryPub,
+            PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY: '',
+          },
+          stdio: 'pipe',
+        },
       );
     });
   } finally {
