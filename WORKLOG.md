@@ -1087,3 +1087,16 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 167 passed, 0 failed
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+## [2026-12-08] Antigravity | fix(security): อัปเกรด `serde_json` เป็น `1.0.157` แก้ RustSec advisories และ release `v1.0.25` — ผ่าน
+
+- **การแก้ไข (`src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `THIRD_PARTY_NOTICES.md`):**
+  - อัปเกรด `serde_json` จาก `1.0.154` เป็น `1.0.157` เพื่อปิดช่องโหว่ใน `cargo audit` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) และอัปเดตเวอร์ชันใน `THIRD_PARTY_NOTICES.md`
+  - ขยับเวอร์ชันเป็น `1.0.25` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md`
+- **ผลตรวจจริง:**
+  - `npm test` — 104 passed, 0 failed
+  - `npm run test:relay` — 28 passed, 0 failed
+  - `npm run build` — passed (69 modules transformed, built in 396ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 167 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)

@@ -2,7 +2,7 @@
 
 โปรแกรมเดสก์ท็อปสำหรับสถานีแพ็กสินค้าบน **Windows 10/11 (64-bit)** ใช้เปิดกล้อง USB หรือกล้องเครือข่าย CCTV เพื่อบันทึกวิดีโอการแพ็กสินค้าเป็น H.264 MP4 พร้อมจัดเก็บ metadata และหลักฐานยืนยันความถูกต้องใน SQLite เพื่อตรวจสอบย้อนหลัง
 
-- **สถานะปัจจุบัน:** `v1.0.24` (Desktop-only — Tauri v2 + React 19 + Rust · Open Source, MIT License)
+- **สถานะปัจจุบัน:** `v1.0.25` (Desktop-only — Tauri v2 + React 19 + Rust · Open Source, MIT License)
 - **ความปลอดภัย:** ผ่านการทบทวนความปลอดภัย 5 รอบ ([รอบที่ 1](docs/06-security-review.md) · [รอบที่ 2](docs/07-security-review.md) · [รอบที่ 3](docs/08-security-review.md) · [รอบที่ 4](docs/09-security-review.md) · [รอบที่ 5](docs/10-security-review.md))
 
 ---
