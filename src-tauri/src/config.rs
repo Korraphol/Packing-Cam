@@ -27,6 +27,46 @@ pub fn default_camera_source() -> String {
     "usb".to_string()
 }
 
+pub fn default_video_quality() -> String {
+    "balanced".to_string()
+}
+
+pub fn default_camera_focus_mode() -> String {
+    "auto".to_string()
+}
+
+pub fn normalize_video_quality(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact".to_string(),
+        "high" => "high".to_string(),
+        _ => "balanced".to_string(),
+    }
+}
+
+pub fn validate_video_quality(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => Ok("compact".to_string()),
+        "balanced" => Ok("balanced".to_string()),
+        "high" => Ok("high".to_string()),
+        _ => Err("คุณภาพวิดีโอต้องเป็น compact, balanced หรือ high เท่านั้น".to_string()),
+    }
+}
+
+pub fn normalize_camera_focus_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "manual" => "manual".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+pub fn validate_camera_focus_mode(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto".to_string()),
+        "manual" => Ok("manual".to_string()),
+        _ => Err("โหมดโฟกัสกล้องต้องเป็น auto หรือ manual เท่านั้น".to_string()),
+    }
+}
+
 pub fn default_max_recording_minutes() -> u32 {
     DEFAULT_MAX_RECORDING_MINUTES
 }
@@ -60,6 +100,15 @@ pub struct AppConfig {
     pub camera_source: String,
     #[serde(default)]
     pub cctv_url: String,
+    /// Video encoding quality preset: `compact`, `balanced` (default), or `high`.
+    #[serde(default = "default_video_quality")]
+    pub video_quality: String,
+    /// Preferred USB camera focus mode: `auto` (default) or `manual`.
+    #[serde(default = "default_camera_focus_mode")]
+    pub camera_focus_mode: String,
+    /// Saved manual focus value when `camera_focus_mode` is `manual`.
+    #[serde(default)]
+    pub camera_focus_value: Option<i32>,
     /// Auto-stop a clip after this many minutes (0 = no limit, max 480).
     #[serde(default = "default_max_recording_minutes")]
     pub max_recording_minutes: u32,
@@ -178,6 +227,9 @@ impl AppConfig {
             allowed_work_hosts: default_allowed_work_hosts(),
             camera_source: default_camera_source(),
             cctv_url: String::new(),
+            video_quality: default_video_quality(),
+            camera_focus_mode: default_camera_focus_mode(),
+            camera_focus_value: None,
             max_recording_minutes: DEFAULT_MAX_RECORDING_MINUTES,
             auto_cleanup_min_free_gb: 0,
             update_repo: default_update_repo(),
@@ -278,6 +330,10 @@ impl AppConfig {
                                     "cctv" => "cctv".to_string(),
                                     _ => "usb".to_string(),
                                 };
+                                parsed.video_quality =
+                                    normalize_video_quality(&parsed.video_quality);
+                                parsed.camera_focus_mode =
+                                    normalize_camera_focus_mode(&parsed.camera_focus_mode);
                                 if !parsed.cctv_url.trim().is_empty() {
                                     if let Ok(valid_cctv) = validate_cctv_url(&parsed.cctv_url) {
                                         parsed.cctv_url = valid_cctv.to_string();
@@ -1904,6 +1960,60 @@ mod tests {
         fs::remove_dir_all(&day).unwrap();
         let mut after_dir_del = VideoPathPresence::new();
         assert!(!after_dir_del.exists(&base, Path::new(rel)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_quality_and_camera_focus_default_and_sanitize_on_load() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-qf-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_path = root.join("config").join("config.json");
+        let data_dir = root.join("data");
+        fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Missing fields fall back to defaults.
+        let defaults = AppConfig::load_from(&cfg_path, &data_dir);
+        assert_eq!(defaults.video_quality, "balanced");
+        assert_eq!(defaults.camera_focus_mode, "auto");
+        assert_eq!(defaults.camera_focus_value, None);
+
+        // Invalid values sanitize cleanly on load.
+        fs::write(
+            &cfg_path,
+            r#"{"videoQuality":"ultra","cameraFocusMode":"fixed","cameraFocusValue":75}"#,
+        )
+        .unwrap();
+        let sanitized = AppConfig::load_from(&cfg_path, &data_dir);
+        assert_eq!(sanitized.video_quality, "balanced");
+        assert_eq!(sanitized.camera_focus_mode, "auto");
+        assert_eq!(sanitized.camera_focus_value, Some(75));
+
+        // Valid values (with whitespace/casing) normalize and roundtrip.
+        fs::write(
+            &cfg_path,
+            r#"{"videoQuality":" HIGH ","cameraFocusMode":" Manual ","cameraFocusValue":120}"#,
+        )
+        .unwrap();
+        let valid = AppConfig::load_from(&cfg_path, &data_dir);
+        assert_eq!(valid.video_quality, "high");
+        assert_eq!(valid.camera_focus_mode, "manual");
+        assert_eq!(valid.camera_focus_value, Some(120));
+
+        // Validation helpers accept only known presets/modes.
+        assert_eq!(validate_video_quality(" Compact ").unwrap(), "compact");
+        assert_eq!(validate_video_quality("balanced").unwrap(), "balanced");
+        assert_eq!(validate_video_quality("HIGH").unwrap(), "high");
+        assert!(validate_video_quality("ultra").is_err());
+
+        assert_eq!(validate_camera_focus_mode(" Auto ").unwrap(), "auto");
+        assert_eq!(validate_camera_focus_mode("MANUAL").unwrap(), "manual");
+        assert!(validate_camera_focus_mode("unsupported").is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

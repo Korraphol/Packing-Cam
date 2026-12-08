@@ -1,8 +1,8 @@
 use crate::config::{
     build_video_rel_path, disk_free_bytes, disk_total_bytes, ensure_dir_writable, logs_dir,
-    rename_with_retry, resolve_safe_video_path, updates_dir, validate_cctv_url, validate_video_dir,
-    validate_work_url, AppConfig, MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT,
-    MAX_RETENTION_DAYS,
+    rename_with_retry, resolve_safe_video_path, updates_dir, validate_camera_focus_mode,
+    validate_cctv_url, validate_video_dir, validate_video_quality, validate_work_url, AppConfig,
+    MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT, MAX_RETENTION_DAYS,
 };
 use crate::db::{
     record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoCalendarDto,
@@ -11,8 +11,8 @@ use crate::db::{
 use crate::media_server::sanitize_rel_video_path;
 use crate::recorder::{
     compute_file_sha256, remove_recording_sidecar_for_completed, ActiveRecordingInfo,
-    ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine, CompletedRecording,
-    RecordingMeta,
+    ActualCameraFormat, CameraConfig, CameraDevice, CameraEngine, CameraFocusState,
+    CompletedRecording, RecordingMeta,
 };
 use crate::retention::count_recovered_files;
 use crate::uninstall::{detect_uninstall_target, spawn_uninstaller};
@@ -196,6 +196,9 @@ pub struct RuntimeInfo {
     pub allowed_work_hosts: Vec<String>,
     pub camera_source: String,
     pub cctv_url: String,
+    pub video_quality: String,
+    pub camera_focus_mode: String,
+    pub camera_focus_value: Option<i32>,
     pub max_recording_minutes: u32,
     pub auto_cleanup_min_free_gb: u32,
     pub update_repo: String,
@@ -395,6 +398,9 @@ pub(crate) fn build_runtime_info(
         allowed_work_hosts: cfg.allowed_work_hosts,
         camera_source: cfg.camera_source,
         cctv_url: cfg.cctv_url,
+        video_quality: cfg.video_quality,
+        camera_focus_mode: cfg.camera_focus_mode,
+        camera_focus_value: cfg.camera_focus_value,
         max_recording_minutes: cfg.max_recording_minutes,
         auto_cleanup_min_free_gb: cfg.auto_cleanup_min_free_gb,
         update_repo: cfg.update_repo,
@@ -616,6 +622,8 @@ pub async fn start_camera(
         width,
         height,
         fps,
+        focus_mode: cfg.camera_focus_mode,
+        focus_value: cfg.camera_focus_value,
     };
     run_blocking(move || engine.start_camera(camera_config)).await
 }
@@ -699,6 +707,7 @@ pub async fn start_recording(
             rel_path,
             base_dir: cfg.video_dir,
             max_duration_secs: u64::from(cfg.max_recording_minutes) * 60,
+            video_quality: cfg.video_quality,
         })
     })
     .await
@@ -1315,6 +1324,89 @@ pub async fn set_recording_policy(
             &media_token,
             active_recording,
         ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_video_quality(
+    state: State<'_, AppState>,
+    quality: String,
+) -> Result<RuntimeInfo, String> {
+    if state.is_shutting_down() {
+        return Err("โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้ง".to_string());
+    }
+    if state.engine.is_recording_or_finalizing() {
+        return Err("กรุณาจบคลิปก่อนเปลี่ยนคุณภาพวิดีโอ".to_string());
+    }
+    let clean_quality = validate_video_quality(&quality)?;
+
+    let config_arc = state.config.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    run_blocking(move || {
+        let snapshot = update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                cfg.video_quality = clean_quality;
+                Ok(())
+            },
+            AppConfig::save,
+        )?;
+        Ok(build_runtime_info(
+            snapshot,
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        ))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_camera_focus(state: State<'_, AppState>) -> Result<CameraFocusState, String> {
+    let engine = state.engine.clone();
+    run_blocking(move || engine.get_camera_focus()).await
+}
+
+#[tauri::command]
+pub async fn set_camera_focus(
+    state: State<'_, AppState>,
+    mode: String,
+    value: Option<i32>,
+) -> Result<CameraFocusState, String> {
+    if state.is_shutting_down() {
+        return Err("โปรแกรมกำลังปิดเพื่ออัปเดตหรือถอนการติดตั้ง".to_string());
+    }
+    if state.engine.is_recording_or_finalizing() {
+        return Err("กรุณาจบคลิปก่อนปรับโฟกัสกล้อง".to_string());
+    }
+    let clean_mode = validate_camera_focus_mode(&mode)?;
+
+    let engine = state.engine.clone();
+    let config_arc = state.config.clone();
+
+    run_blocking(move || {
+        let updated = engine.set_camera_focus(clean_mode.clone(), value)?;
+        let saved_value = if clean_mode == "manual" {
+            Some(updated.value)
+        } else {
+            None
+        };
+        update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                cfg.camera_focus_mode = clean_mode;
+                cfg.camera_focus_value = saved_value;
+                Ok(())
+            },
+            AppConfig::save,
+        )?;
+        Ok(updated)
     })
     .await
 }
@@ -1995,5 +2087,26 @@ mod tests {
         assert_eq!(throttled.test_emitted_count(), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_info_serializes_video_quality_and_focus_fields() {
+        use super::build_runtime_info;
+
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-cmd-rt-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut cfg = AppConfig::load_from_paths(&dir.join("cfg"), &dir.join("data"));
+        cfg.video_quality = "compact".to_string();
+        cfg.camera_focus_mode = "manual".to_string();
+        cfg.camera_focus_value = Some(45);
+
+        let info = build_runtime_info(cfg, "msi", "http://127.0.0.1:1234", "tok", None);
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["videoQuality"], "compact");
+        assert_eq!(json["cameraFocusMode"], "manual");
+        assert_eq!(json["cameraFocusValue"], 45);
     }
 }

@@ -10,6 +10,8 @@ export default function StatusBar({
   operator,
   diskFreeBytes,
   resolutionId,
+  fps = 30,
+  videoQuality = 'balanced',
   lowDisk = false,
   appVersion = '',
   updateInfo = null,
@@ -18,7 +20,9 @@ export default function StatusBar({
 }) {
   const format = formatVideoFormat(actualVideo)
   const remaining =
-    typeof diskFreeBytes === 'number' ? formatRemainingHours(diskFreeBytes, resolutionId) : ''
+    typeof diskFreeBytes === 'number'
+      ? formatRemainingHours(diskFreeBytes, resolutionId, fps, videoQuality)
+      : ''
 
   return (
     <footer className="status-bar">

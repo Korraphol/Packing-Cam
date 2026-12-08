@@ -1053,3 +1053,37 @@
 - **สาเหตุ (`v1.0.22` `smoke-test-windows`):** `SHA256SUMS.txt` และลายเซ็น Ed25519 รวมถึงการติดตั้งใหม่และตรวจ startup log ผ่านแล้ว แต่ขั้นตอนอัปเกรดใช้ `/P /UPDATE /R` บน Windows CI แบบ headless (โหมด passive GUI + `RunAsUser` ไม่มีหน้าจอโต้ตอบ และ `-Wait` ไม่มี timeout) ทำให้ค้างจนครบ timeout 20 นาที
 - **การแก้ไข (`.github/workflows/build-windows.yml`):** เพิ่ม `Invoke-NsisWithTimeout` (timeout 180 วินาที) ใช้กับการติดตั้ง (`/S`), อัปเกรดแบบ headless (`/S /UPDATE` แล้วค่อยเปิด `packing-cam.exe` ตรวจ startup log), และถอนการติดตั้ง (`/S`)
 - **เวอร์ชัน:** ขยับเวอร์ชันเป็น `1.0.23` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md`
+
+
+## [2026-12-08] Antigravity | feat(recorder,ui): ปรับแต่งการบีบอัด H.264 VBR (`videoQuality`) และควบคุมโฟกัสกล้อง USB Auto/Manual (`IAMCameraControl`) — ผ่าน
+
+- **Backend (`src-tauri/Cargo.toml`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/{config,recorder,commands,lib}.rs`):**
+  - เพิ่ม `videoQuality` (`"compact"` | `"balanced"` | `"high"`, ค่าเริ่มต้น `"balanced"`), `cameraFocusMode` (`"auto"` | `"manual"`, ค่าเริ่มต้น `"auto"`), และ `cameraFocusValue` (`Option<i32>`) ใน `AppConfig` และ `RuntimeInfo` พร้อม normalization/validation และบันทึกแบบ transaction
+  - เพิ่ม `EncodingProfile` และ `compute_encoding_profile(width, height, fps, quality)` ใน `recorder.rs` พร้อมปรับจูน `IMFSinkWriter` ใช้ `MF_MT_AVG_BITRATE`, `MF_MT_MPEG2_PROFILE = eAVEncH264VProfile_High` (มี fallback ลบ attribute เมื่อไม่รองรับ) และ `SetInputMediaType` encoder attributes (`PeakConstrainedVBR`, `CODECAPI_AVEncCommonMaxBitRate`, `CODECAPI_AVEncMPVGOPSize` 2 วินาที พร้อม fallback `None`)
+  - เพิ่ม feature `Win32_Media_DirectShow` ใน `Cargo.toml`, `CameraFocusState`, `clamp_focus_value`, คง `IMFMediaSource` ใน `ActiveSource::Usb`, และรองรับ `IAMCameraControl` query/set โฟกัสบน Windows (พร้อม non-Windows stubs) รวมถึงคืนค่าโฟกัสที่บันทึกไว้แบบ best-effort เมื่อเปิดกล้อง USB
+  - เพิ่มและลงทะเบียน Tauri commands `set_video_quality`, `get_camera_focus`, `set_camera_focus` (ปฏิเสธการแก้ไขขณะ shutdown หรือกำลังอัด/finalize) และแนบ `focus: CameraFocusState` ใน `ActualCameraFormat` จาก `start_camera`
+- **Frontend (`src/lib/{api,recordingStatus,recordingStatus.test}.js`, `src/dev/tauriMock.js`, `src/App.jsx`, `src/components/{SettingsView,StatusBar}.jsx`, `src/styles.css`):**
+  - เพิ่ม `setVideoQuality`, `getCameraFocus`, `setCameraFocus` ใน `api.js` และรองรับใน `tauriMock.js`
+  - เพิ่ม `VIDEO_QUALITY_OPTIONS`, `computeTargetBitrateBps` (สูตรเดียวกับ Rust), `formatEstimatedBitrate`, และอัปเดต `estimateRemainingRecordingHours` / `formatRemainingHours` ให้รองรับ `fps` และ `videoQuality` พร้อม unit tests
+  - เพิ่มตัวเลือก `20` FPS, เมนูเลือก **คุณภาพและขนาดวิดีโอ** พร้อมประมาณการขนาดไฟล์/คำแนะนำ 1080p @ 15–20 fps, และส่วน **โหมดโฟกัสกล้อง** (สลับ Auto/Manual, slider ปรับค่าแบบ throttle, ปุ่มค่าเริ่มต้น, กรอบ preview ขนาดเล็กเมื่อมี `previewUrl`, และล็อกการแก้ไขขณะอัดคลิป) โดยใช้ CSS classes ใน `styles.css` ตาม Strict CSP
+- **เอกสาร & ติดตามงาน (`docs/03-api.md`, `TODO.md`):**
+  - อัปเดต `docs/03-api.md` สำหรับ `set_video_quality`, `get_camera_focus`, `set_camera_focus`, ฟิลด์ใหม่ใน `RuntimeInfo` / `ActualCameraFormat`, โครงสร้าง `CameraFocusState`, และค่าใน `config.json`
+  - เพิ่มรายการเสร็จแล้วและรายการรอทดสอบจริงบน Windows 10/11 + ฮาร์ดแวร์จริงใน `TODO.md`
+- **ผลตรวจจริง (verified โดย `@verifier` หลังแก้ไฟล์ทั้งหมด):**
+  - `npm test` — 104 passed, 0 failed
+  - `npm run test:relay` — 28 passed, 0 failed
+  - `npm run build` — passed (69 modules transformed, built in 357ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 167 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+## [2026-12-08] Antigravity | release(v1.0.24): ขยับเวอร์ชันเตรียมออกตัวติดตั้งทดสอบ H.264 VBR และ Auto/Manual Focus — ผ่าน
+
+- **เวอร์ชัน:** ขยับเวอร์ชันเป็น `1.0.24` ใน `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, และ `README.md`
+- **ผลตรวจหลังขยับเวอร์ชัน:**
+  - `npm test` — 104 passed, 0 failed
+  - `npm run test:relay` — 28 passed, 0 failed
+  - `npm run build` — passed (69 modules transformed, built in 366ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 167 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)

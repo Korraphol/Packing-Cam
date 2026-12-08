@@ -3,13 +3,20 @@ import {
   launchUninstaller,
   openNativeVideoDir,
   pickNativeVideoDir,
+  setCameraFocus,
   setCameraSource as persistCameraSource,
   setRecordingPolicy,
   setVideoDir,
+  setVideoQuality,
 } from '../lib/api.js'
 import { validateCctvUrl } from '../lib/cctvUrl.js'
 import { formatFreeSpace, formatVideoFormat } from '../lib/format.js'
-import { evaluateAutoCleanupThreshold, formatRemainingHours } from '../lib/recordingStatus.js'
+import {
+  VIDEO_QUALITY_OPTIONS,
+  evaluateAutoCleanupThreshold,
+  formatEstimatedBitrate,
+  formatRemainingHours,
+} from '../lib/recordingStatus.js'
 import AppMaintenanceSettings from './AppMaintenanceSettings.jsx'
 import CameraPreview from './CameraPreview.jsx'
 import Icon from './Icon.jsx'
@@ -41,6 +48,35 @@ const SOURCE_OPTIONS = [
   { value: 'cctv', label: 'CCTV (URL)' },
 ]
 
+const FOCUS_MODE_OPTIONS = [
+  { value: 'auto', label: 'อัตโนมัติ (Auto)' },
+  { value: 'manual', label: 'กำหนดเอง (Manual)' },
+]
+
+function FocusPreviewBox({ previewUrl, ready }) {
+  const imgRef = useRef(null)
+
+  useEffect(() => {
+    const img = imgRef.current
+    return () => {
+      if (img && !img.isConnected) img.removeAttribute('src')
+    }
+  }, [])
+
+  if (!previewUrl || !ready) return null
+  return (
+    <div className="camera-focus-preview">
+      <img
+        ref={imgRef}
+        src={previewUrl}
+        alt="ภาพตัวอย่างสำหรับปรับโฟกัส"
+        className="camera-focus-preview-img"
+        draggable="false"
+      />
+    </div>
+  )
+}
+
 function policyDraftFrom(info) {
   return {
     retentionDays: String(info?.retentionDays ?? 30),
@@ -63,6 +99,8 @@ function CameraSettings({ camera, preview, lockCamera, runtimeInfo, onRuntimeInf
     resolutions,
     fpsOptions,
     actualVideo,
+    cameraFocus,
+    onCameraFocusChange,
     onRestartCamera,
     onSourceApplied,
   } = camera
@@ -70,10 +108,176 @@ function CameraSettings({ camera, preview, lockCamera, runtimeInfo, onRuntimeInf
   const cctvDirty = useRef(false)
   const [message, setMessage] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [qualityBusy, setQualityBusy] = useState(false)
+  const [focusBusy, setFocusBusy] = useState(false)
+
+  const videoQuality = runtimeInfo?.videoQuality || 'balanced'
+  const selectedQualityOption =
+    VIDEO_QUALITY_OPTIONS.find((item) => item.value === videoQuality) ?? VIDEO_QUALITY_OPTIONS[1]
+
+  const focusSupported = Boolean(cameraFocus?.supported)
+  const focusMode = cameraFocus?.mode === 'manual' ? 'manual' : 'auto'
+  const focusMin = typeof cameraFocus?.min === 'number' ? cameraFocus.min : 0
+  const focusMax = typeof cameraFocus?.max === 'number' ? cameraFocus.max : 250
+  const focusStep = typeof cameraFocus?.step === 'number' && cameraFocus.step > 0 ? cameraFocus.step : 1
+  const focusDefault =
+    typeof cameraFocus?.defaultValue === 'number' ? cameraFocus.defaultValue : focusMin
+  const [focusSliderValue, setFocusSliderValue] = useState(() =>
+    typeof cameraFocus?.value === 'number' ? cameraFocus.value : focusDefault,
+  )
+
+  const focusTimerRef = useRef(null)
+  const focusPendingValueRef = useRef(null)
+  const focusInFlightRef = useRef(false)
+  const focusLastSentAtRef = useRef(0)
+  const focusLastSentValRef = useRef(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (focusTimerRef.current) {
+        clearTimeout(focusTimerRef.current)
+        focusTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (focusPendingValueRef.current !== null || focusInFlightRef.current) return
+    const nextVal = typeof cameraFocus?.value === 'number' ? cameraFocus.value : focusDefault
+    setFocusSliderValue(nextVal)
+  }, [cameraFocus?.value, cameraFocus?.mode, focusDefault])
 
   useEffect(() => {
     if (!cctvDirty.current) setCctvInput(cctvUrl || '')
   }, [cctvUrl])
+
+  async function handleQualityChange(nextQuality) {
+    setMessage(null)
+    setQualityBusy(true)
+    try {
+      const next = await setVideoQuality(nextQuality)
+      onRuntimeInfo(next)
+    } catch (err) {
+      setMessage({ tone: 'error', text: err.message })
+    } finally {
+      setQualityBusy(false)
+    }
+  }
+
+  function scheduleFocusFlush(delayMs) {
+    if (focusTimerRef.current) clearTimeout(focusTimerRef.current)
+    focusTimerRef.current = setTimeout(() => {
+      focusTimerRef.current = null
+      void flushFocusValue()
+    }, delayMs)
+  }
+
+  async function flushFocusValue() {
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current)
+      focusTimerRef.current = null
+    }
+    if (focusInFlightRef.current) return
+    const target = focusPendingValueRef.current
+    if (target === null || target === focusLastSentValRef.current) {
+      focusPendingValueRef.current = null
+      return
+    }
+    focusPendingValueRef.current = null
+    focusInFlightRef.current = true
+    focusLastSentAtRef.current = Date.now()
+    focusLastSentValRef.current = target
+    try {
+      const next = await setCameraFocus({ mode: 'manual', value: target })
+      if (!mountedRef.current) return
+      onCameraFocusChange?.(next)
+      if (focusPendingValueRef.current === null && typeof next?.value === 'number') {
+        setFocusSliderValue(next.value)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setMessage({ tone: 'error', text: err.message })
+      }
+    } finally {
+      focusInFlightRef.current = false
+      if (
+        mountedRef.current &&
+        focusPendingValueRef.current !== null &&
+        focusPendingValueRef.current !== focusLastSentValRef.current
+      ) {
+        scheduleFocusFlush(0)
+      }
+    }
+  }
+
+  function handleFocusSliderChange(rawValue) {
+    const val = Number(rawValue)
+    if (!Number.isFinite(val)) return
+    setFocusSliderValue(val)
+    setMessage(null)
+    focusPendingValueRef.current = val
+    if (focusInFlightRef.current) return
+    const elapsed = Date.now() - focusLastSentAtRef.current
+    const wait = Math.max(0, 120 - elapsed)
+    scheduleFocusFlush(wait)
+  }
+
+  async function handleFocusModeChange(nextMode) {
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current)
+      focusTimerRef.current = null
+    }
+    focusPendingValueRef.current = null
+    focusLastSentValRef.current = null
+    if (nextMode === 'manual' && cameraFocus?.supportsManual === false) return
+    if (nextMode === 'auto' && cameraFocus?.supportsAuto === false) return
+    setMessage(null)
+    setFocusBusy(true)
+    try {
+      const payload =
+        nextMode === 'manual'
+          ? {
+              mode: 'manual',
+              value: typeof focusSliderValue === 'number' ? focusSliderValue : focusDefault,
+            }
+          : { mode: 'auto', value: null }
+      const next = await setCameraFocus(payload)
+      onCameraFocusChange?.(next)
+      if (typeof next?.value === 'number') {
+        setFocusSliderValue(next.value)
+      }
+    } catch (err) {
+      setMessage({ tone: 'error', text: err.message })
+    } finally {
+      setFocusBusy(false)
+    }
+  }
+
+  async function handleFocusReset() {
+    if (focusTimerRef.current) {
+      clearTimeout(focusTimerRef.current)
+      focusTimerRef.current = null
+    }
+    focusPendingValueRef.current = null
+    focusLastSentValRef.current = null
+    setFocusSliderValue(focusDefault)
+    setMessage(null)
+    setFocusBusy(true)
+    try {
+      const next = await setCameraFocus({ mode: 'manual', value: focusDefault })
+      onCameraFocusChange?.(next)
+      if (typeof next?.value === 'number') {
+        setFocusSliderValue(next.value)
+      }
+    } catch (err) {
+      setMessage({ tone: 'error', text: err.message })
+    } finally {
+      setFocusBusy(false)
+    }
+  }
 
   async function switchSource(nextSource) {
     setMessage(null)
@@ -257,6 +461,93 @@ function CameraSettings({ camera, preview, lockCamera, runtimeInfo, onRuntimeInf
         </select>
       </SettingRow>
 
+      <SettingRow
+        title="คุณภาพและขนาดวิดีโอ"
+        description={
+          <>
+            <span>{selectedQualityOption.description}</span>
+            <span className="camera-quality-estimate">
+              ประมาณ {formatEstimatedBitrate(resolutionId, fps, videoQuality)} · แนะนำ 1080p @ 15–20 fps
+            </span>
+          </>
+        }
+        htmlFor="camera-quality-select"
+      >
+        <select
+          id="camera-quality-select"
+          className="input select"
+          value={videoQuality}
+          disabled={lockCamera || qualityBusy}
+          onChange={(event) => void handleQualityChange(event.target.value)}
+        >
+          {VIDEO_QUALITY_OPTIONS.map((item) => (
+            <option key={item.value} value={item.value}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+      </SettingRow>
+
+      {cameraSource === 'usb' && (
+        <>
+          <SettingRow
+            title="โหมดโฟกัสกล้อง"
+            description="ปรับโฟกัสอัตโนมัติหรือล็อกระยะโฟกัสด้วยตนเองสำหรับกล้อง USB"
+          >
+            {!preview.ready ? (
+              <span className="setting-value">ยังไม่ได้เชื่อมต่อกล้อง USB</span>
+            ) : !focusSupported ? (
+              <span className="setting-value">
+                กล้องรุ่นนี้เป็นโฟกัสคงที่ (Fixed-focus) หรือไม่รองรับการปรับโฟกัส
+              </span>
+            ) : (
+              <Segmented
+                label="โหมดโฟกัสกล้อง"
+                value={focusMode}
+                options={FOCUS_MODE_OPTIONS.filter(
+                  (opt) =>
+                    (opt.value === 'auto' && cameraFocus?.supportsAuto !== false) ||
+                    (opt.value === 'manual' && cameraFocus?.supportsManual !== false),
+                )}
+                disabled={lockCamera || focusBusy}
+                onChange={(value) => void handleFocusModeChange(value)}
+              />
+            )}
+          </SettingRow>
+
+          {preview.ready && focusSupported && focusMode === 'manual' && (
+            <div className="camera-focus-manual">
+              <div className="camera-focus-manual-controls">
+                <label className="camera-focus-slider-label" htmlFor="camera-focus-slider">
+                  ระยะโฟกัส
+                </label>
+                <input
+                  id="camera-focus-slider"
+                  className="camera-focus-slider"
+                  type="range"
+                  min={focusMin}
+                  max={focusMax}
+                  step={focusStep}
+                  value={focusSliderValue}
+                  disabled={lockCamera || focusBusy || cameraFocus?.supportsManual === false}
+                  onChange={(event) => handleFocusSliderChange(event.target.value)}
+                />
+                <span className="tag mono camera-focus-value">{focusSliderValue}</span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={lockCamera || focusBusy || typeof cameraFocus?.defaultValue !== 'number'}
+                  onClick={() => void handleFocusReset()}
+                >
+                  ค่าเริ่มต้น
+                </button>
+              </div>
+              <FocusPreviewBox previewUrl={preview.previewUrl} ready={preview.ready} />
+            </div>
+          )}
+        </>
+      )}
+
       <SettingRow title="ค่าที่กล้องใช้จริง" description="กล้องบางรุ่นปรับความละเอียด/FPS ให้อัตโนมัติ">
         <span className="setting-value">
           {actualVideo
@@ -279,6 +570,8 @@ function StorageSettings({
   onRuntimeInfo,
   locked,
   resolutionId,
+  fps = 30,
+  videoQuality = 'balanced',
   onVideoDirChanged,
   onOpenedExternal = null,
 }) {
@@ -305,7 +598,8 @@ function StorageSettings({
   }
 
   const free = runtimeInfo?.diskFreeBytes
-  const remaining = typeof free === 'number' ? formatRemainingHours(free, resolutionId) : ''
+  const remaining =
+    typeof free === 'number' ? formatRemainingHours(free, resolutionId, fps, videoQuality) : ''
 
   return (
     <SettingsGroup
@@ -684,6 +978,8 @@ export default function SettingsView({
             onRuntimeInfo={onRuntimeInfo}
             locked={busyRecording}
             resolutionId={camera.resolutionId}
+            fps={camera.fps}
+            videoQuality={runtimeInfo?.videoQuality || 'balanced'}
             onVideoDirChanged={onVideoDirChanged}
             onOpenedExternal={onOpenedExternal}
           />

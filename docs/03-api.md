@@ -12,9 +12,9 @@
 
 | Command | Arguments | Return | หมายเหตุ |
 |---|---|---|---|
-| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `diskTotalBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `updateRepo`, `hasUpdateToken` (boolean เท่านั้น ไม่คืนค่า token), `issueRepo`, `hasIssueToken` (boolean), `issueRedact`, `issueEndpoint` (URL ของ Issue Relay ที่มีผลใช้งาน หรือ `""`), `issueEndpointSource` (`"config"` \| `"bundled"` \| `"env"` \| `"none"`), `hasIssueRelay` (boolean), `canSubmitDirectly` (`true` เมื่อมี `hasIssueToken` หรือ `hasIssueRelay`), `inAppUpdateEnabled` (`true` เฉพาะเมื่อฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` (Ed25519) และ/หรือ `PACKING_CAM_SIGNER_THUMBPRINT` (Authenticode) ที่ถูกต้องตอน build — รองรับกุญแจสำรอง `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`), `updateRepoReadOnly` (`true` เสมอ — แก้ `updateRepo` ได้เฉพาะใน `config.json`), `configLoadDegraded` (`true` เมื่ออ่าน `config.json` ล้มเหลวชั่วคราวและบล็อกการเขียนทับ + บล็อก `start_recording`), `configLoadError` (`string \| null`), `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
+| `get_runtime_info` | — | `RuntimeInfo` | คืน `mode`, `appVersion`, `uninstallMethod` (ตรวจครั้งเดียวตอนเปิดแอป), `previewUrl`, `videoDir`, `retentionDays`, `diskFreeBytes`, `diskTotalBytes`, `workUrl`, `allowedWorkHosts`, `cameraSource`, `cctvUrl`, `videoQuality` (`"compact"` \| `"balanced"` \| `"high"`), `cameraFocusMode` (`"auto"` \| `"manual"`), `cameraFocusValue` (`number \| null`), `maxRecordingMinutes`, `autoCleanupMinFreeGb`, `updateRepo`, `hasUpdateToken` (boolean เท่านั้น ไม่คืนค่า token), `issueRepo`, `hasIssueToken` (boolean), `issueRedact`, `issueEndpoint` (URL ของ Issue Relay ที่มีผลใช้งาน หรือ `""`), `issueEndpointSource` (`"config"` \| `"bundled"` \| `"env"` \| `"none"`), `hasIssueRelay` (boolean), `canSubmitDirectly` (`true` เมื่อมี `hasIssueToken` หรือ `hasIssueRelay`), `inAppUpdateEnabled` (`true` เฉพาะเมื่อฝัง `PACKING_CAM_UPDATE_PUBLIC_KEY` (Ed25519) และ/หรือ `PACKING_CAM_SIGNER_THUMBPRINT` (Authenticode) ที่ถูกต้องตอน build — รองรับกุญแจสำรอง `PACKING_CAM_UPDATE_BACKUP_PUBLIC_KEY`), `updateRepoReadOnly` (`true` เสมอ — แก้ `updateRepo` ได้เฉพาะใน `config.json`), `configLoadDegraded` (`true` เมื่ออ่าน `config.json` ล้มเหลวชั่วคราวและบล็อกการเขียนทับ + บล็อก `start_recording`), `configLoadError` (`string \| null`), `recoveredFiles` (จำนวนไฟล์ใน `recovered/`), `logDir`, `activeRecording` (`{ order, startedAtMs, width, height, fps, deviceLabel } \| null` สำหรับ sync หลัง reload) |
 | `list_cameras` | — | `CameraDevice[]` | รายการกล้องจาก Media Foundation (รันบน dedicated MTA thread) |
-| `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` (`width`, `height`, `fps`, `deviceLabel`, `deviceFallback`, `formatFallback`, `cameraGen`) | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` (เลือกจาก native mode + fallback) และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
+| `start_camera` | `{ deviceId, width, height, fps, sourceType?, cctvUrl? }` | `ActualCameraFormat` (`width`, `height`, `fps`, `deviceLabel`, `deviceFallback`, `formatFallback`, `cameraGen`, `focus: CameraFocusState`) | ปฏิเสธขณะกำลังอัด; รองรับทั้ง `usb` (เลือกจาก native mode + fallback) และ `cctv` (`rtsp://`, `rtsps://`, `http://`, `https://`), ตรวจ `width` (160–4096), `height` (120–2160), `fps` (1–120) |
 | `stop_camera` | `{ expectedGen? }` | `()` | ปฏิเสธขณะกำลังอัด; ปิดกล้อง (ข้ามคำสั่งเก่าเมื่อ `expectedGen` ไม่ตรงกับ session ปัจจุบัน) |
 | `start_recording` | `{ order, operator, station }` | `()` | `order` 1–64 ตัวอักษร ห้าม control chars; ปฏิเสธเมื่อ `configLoadDegraded = true`; เช็กพื้นที่ดิสก์ >= 500 MB; คลิปจะถูกจบอัตโนมัติเมื่อถึง `max_recording_minutes` หรือดิสก์เหลือ < 200 MB |
 | `stop_recording` | — | `VideoItemDto` | Finalize, rename แบบ retry (ไม่ลบไฟล์ที่บันทึกแล้วเมื่อผิดพลาด), คำนวณ `sha256`, บันทึก SQLite แบบลงนาม (`record_mac` v2 ครอบ `id` และ `origin`) + audit `record` (มี timeout 60 วินาที และ final `try_recv()` หลัง timeout; หากบันทึกเสร็จช้ากว่า timeout จะส่ง event `recording-finalize-late`) |
@@ -31,6 +31,9 @@
 | `set_work_url` | `{ url }` | `RuntimeInfo` | ตรวจ `validate_work_url` (`https://` + `allowed_work_hosts`, ห้าม userinfo/IP/localhost) แล้วบันทึกใน `config.json` แบบ transaction |
 | `set_camera_source` | `{ sourceType, cctvUrl }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; สลับ `usb`/`cctv` และตรวจ `validate_cctv_url` แล้วบันทึกใน `config.json` แบบ transaction |
 | `set_recording_policy` | `{ retentionDays, maxRecordingMinutes, autoCleanupMinFreeGb? }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด; ตั้งค่าอายุเก็บคลิป (`0–3650` วัน), เวลาอัดสูงสุด (`0–480` นาที) และเกณฑ์ลบคลิปเก่าสุดเมื่อพื้นที่ว่างต่ำกว่า (`0–500` GB, `0` = ปิด) แล้วบันทึกใน `config.json` แบบ transaction |
+| `set_video_quality` | `{ quality }` | `RuntimeInfo` | ปฏิเสธขณะกำลังอัด/finalize; ตั้งค่าระดับคุณภาพและเป้าหมาย bitrate ของ H.264 VBR (`"compact"` \| `"balanced"` \| `"high"`, ค่าเริ่มต้น `"balanced"`) แล้วบันทึกใน `config.json` แบบ transaction (มีผลตั้งแต่คลิปถัดไป) |
+| `get_camera_focus` | — | `CameraFocusState` | อ่านสถานะโฟกัสปัจจุบันของกล้อง USB ผ่าน `IAMCameraControl` (คืน `supported: false`, `mode: "unsupported"` เมื่อไม่มีกล้อง USB หรือกล้องเป็น fixed-focus) |
+| `set_camera_focus` | `{ mode, value? }` | `CameraFocusState` | ปฏิเสธขณะกำลังอัด/finalize; ตั้งโหมดโฟกัสกล้อง USB (`"auto"` \| `"manual"`, โดย `value` ถูก clamp ให้อยู่ในช่วง `min..=max` และปัดตาม `step`), สั่งกล้องผ่าน `IAMCameraControl` แล้วบันทึก `cameraFocusMode` / `cameraFocusValue` ใน `config.json` แบบ transaction |
 | `sync_work_webview` | `{ url, x, y, width, height, visible, action? }` | `()` | สร้าง/ปรับตำแหน่ง/แสดง/ซ่อน child webview `work-site` ภายในหน้าต่างหลัก (serialized lock, unprivileged, allowlist-only, redirect ลิงก์ popup ภายใน `work-site` เอง, deny permissions) |
 | `launch_uninstaller` | — | `string` | ปฏิเสธขณะกำลังอัด/อัปเดต; ตั้ง shutdown guard กันเริ่มอัดใหม่, เปิด `uninstall.exe` ผ่าน `ShellExecuteExW` (รองรับ UAC), `msiexec /x {GUID} /norestart` (ตรวจ `Publisher`), หรือ `ms-settings:appsfeatures` และจะปิดกล้อง/`work-site`/โปรแกรมหลังจากเปิดสำเร็จเท่านั้น (ยกเลิก UAC แล้วสถานีทำงานต่อได้ตามปกติ) |
 | `check_for_update` | — | `UpdateCheckResult` | ตรวจเวอร์ชันล่าสุดจาก GitHub Releases (`updateRepo`, รองรับ Token สำหรับ Private Repo, จำกัดขนาดคำตอบ JSON และตัด URL ออกจาก error) โดยบังคับชนิดตัวติดตั้งตรงกับการติดตั้งปัจจุบัน (ไม่ fallback ข้าม NSIS↔MSI) คืน `currentVersion`, `latestVersion`, `updateAvailable`, `releaseUrl`, `releaseNotes`, `publishedAt`, `installerName`, `installerSize`, `installerKind`, `inAppUpdateEnabled`, `updateRepoReadOnly` |
@@ -83,6 +86,24 @@
 }
 ```
 
+## โครงสร้าง `CameraFocusState`
+
+```json
+{
+  "supported": true,
+  "supportsAuto": true,
+  "supportsManual": true,
+  "mode": "auto",
+  "value": 30,
+  "min": 0,
+  "max": 250,
+  "step": 5,
+  "defaultValue": 30
+}
+```
+
+หมายเหตุ `CameraFocusState`: `mode` มีค่าเป็น `"auto"` \| `"manual"` \| `"unsupported"` (เมื่อไม่ได้เชื่อมต่อกล้อง USB หรือกล้องไม่รองรับ `IAMCameraControl` จะคืน `supported: false`, `supportsAuto: false`, `supportsManual: false`, `mode: "unsupported"`, `step: 1`)
+
 ## Local Media Server (`axum`, `127.0.0.1:0`)
 
 - ทุก endpoint ตรวจ `Host: 127.0.0.1:<port>` และ constant-time `token`
@@ -91,12 +112,15 @@
 
 หมายเหตุ `VideoItemDto`: `created_at` คือเวลาเริ่มคลิป (UTC) และ `ended_at` คือเวลาจบคลิป — แถวที่บันทึกก่อน schema v2 (v1.0.10 ลงไป) เก็บเวลาจบไว้ใน `created_at` และ `ended_at` เป็นค่าว่าง
 
-## `config.json` ที่เกี่ยวข้องกับการบันทึก
+## `config.json` ที่เกี่ยวข้องกับการบันทึกและการบีบอัด/โฟกัสกล้อง
 
 - `retentionDays` (ค่าเริ่มต้น `30`, สูงสุด `3650`, `0` = ไม่ลบอัตโนมัติ)
 - `maxRecordingMinutes` (ค่าเริ่มต้น `60`, สูงสุด `480`, `0` = ไม่จำกัด)
 - `autoCleanupMinFreeGb` (ค่าเริ่มต้น `0` = ปิด, สูงสุด `500` GB — ลบคลิปเก่าสุดที่ไม่ได้ปักหมุดเมื่อพื้นที่ว่างต่ำกว่าเกณฑ์)
-- ปรับค่าทั้ง 3 รายการได้ทันทีในหน้า **ตั้งค่า → นโยบายการบันทึก** ผ่าน `set_recording_policy` (หรือแก้ใน `%APPDATA%\PackingCam\PackingCam\config\config.json` แล้วเปิดโปรแกรมใหม่)
+- `videoQuality` (`"compact"` \| `"balanced"` \| `"high"`, ค่าเริ่มต้น `"balanced"`) — ระดับคุณภาพและ bitrate เป้าหมายสำหรับการเข้ารหัส H.264 VBR (ค่าที่ไม่ถูกต้องจะปรับกลับเป็น `"balanced"` ตอนโหลด); ปรับค่าได้ทันทีใน **ตั้งค่า → กล้อง** ผ่าน `set_video_quality`
+- `cameraFocusMode` (`"auto"` \| `"manual"`, ค่าเริ่มต้น `"auto"`) — โหมดโฟกัสของกล้อง USB (ค่าที่ไม่ถูกต้องจะปรับกลับเป็น `"auto"` ตอนโหลด)
+- `cameraFocusValue` (`number | null`, ค่าเริ่มต้น `null`) — ค่าโฟกัสที่จำไว้สำหรับโหมด `"manual"` (นำกลับมาตั้งให้กล้อง USB แบบ best-effort เมื่อเปิดหรือเชื่อมต่อกล้องใหม่); ปรับค่าได้ทันทีใน **ตั้งค่า → กล้อง** ผ่าน `set_camera_focus`
+- ปรับค่า `retentionDays` / `maxRecordingMinutes` / `autoCleanupMinFreeGb` ได้ทันทีในหน้า **ตั้งค่า → นโยบายการบันทึก** ผ่าน `set_recording_policy` (หรือแก้ใน `%APPDATA%\PackingCam\PackingCam\config\config.json` แล้วเปิดโปรแกรมใหม่)
 
 ## `config.json` ที่เกี่ยวข้องกับการรายงานปัญหา
 

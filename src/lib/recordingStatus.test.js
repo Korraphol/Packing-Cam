@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  VIDEO_QUALITY_OPTIONS,
+  computeTargetBitrateBps,
   describeAuditStatus,
   describeAutoStopReason,
   describeRecordSignature,
   describeVideoOrigin,
   estimateRemainingRecordingHours,
   evaluateAutoCleanupThreshold,
+  formatEstimatedBitrate,
   formatMaxRecording,
   formatRemainingHours,
 } from './recordingStatus.js'
@@ -112,14 +115,62 @@ test('evaluateAutoCleanupThreshold warns when threshold exceeds 50% of total dis
   assert.match(highFree.text, /3 วัน/)
 })
 
+test('VIDEO_QUALITY_OPTIONS exposes compact, balanced, and high presets', () => {
+  assert.deepEqual(
+    VIDEO_QUALITY_OPTIONS.map((item) => item.value),
+    ['compact', 'balanced', 'high'],
+  )
+  for (const item of VIDEO_QUALITY_OPTIONS) {
+    assert.ok(item.label.length > 0)
+    assert.ok(item.description.length > 0)
+  }
+})
+
+test('computeTargetBitrateBps matches shared bitrate formula across resolutions, fps, and quality', () => {
+  assert.equal(computeTargetBitrateBps('720p', 30, 'balanced'), 1_400_000)
+  assert.equal(computeTargetBitrateBps('1080p', 30, 'balanced'), 2_500_000)
+  assert.equal(computeTargetBitrateBps('1440p', 30, 'balanced'), 4_500_000)
+  assert.equal(computeTargetBitrateBps('4k', 30, 'balanced'), 7_500_000)
+  assert.equal(computeTargetBitrateBps('4K', 30, 'balanced'), 7_500_000)
+
+  // Quality multipliers
+  assert.equal(computeTargetBitrateBps('1080p', 30, 'compact'), 1_650_000)
+  assert.equal(computeTargetBitrateBps('1080p', 30, 'high'), 3_750_000)
+
+  // FPS scaling & clamping
+  assert.equal(computeTargetBitrateBps('1080p', 15, 'balanced'), 1_650_000)
+  assert.equal(computeTargetBitrateBps('1080p', 20, 'balanced'), 1_950_000)
+  assert.equal(computeTargetBitrateBps('1080p', 60, 'balanced'), 3_800_000)
+  assert.equal(computeTargetBitrateBps('720p', 1, 'compact'), 450_000)
+  assert.equal(computeTargetBitrateBps('4k', 120, 'high'), 17_450_000)
+
+  // Fallbacks for unknown or invalid inputs
+  assert.equal(computeTargetBitrateBps('unknown', 0, 'unknown'), 2_500_000)
+  assert.equal(computeTargetBitrateBps(undefined, NaN, undefined), 2_500_000)
+})
+
+test('formatEstimatedBitrate formats Thai MB/min and GB/hour estimate', () => {
+  const est = formatEstimatedBitrate('1080p', 30, 'balanced')
+  assert.match(est, /^~\d+\.\d MB\/นาที · ~\d+\.\d{2} GB\/ชม\.$/)
+  const compactEst = formatEstimatedBitrate('1080p', 15, 'compact')
+  assert.match(compactEst, /^~\d+\.\d MB\/นาที · ~\d+\.\d{2} GB\/ชม\.$/)
+  assert.notEqual(est, compactEst)
+})
+
 test('estimateRemainingRecordingHours and formatRemainingHours calculate capacity after 500 MB reserve', () => {
   assert.equal(estimateRemainingRecordingHours(undefined, '1080p'), null)
   assert.equal(estimateRemainingRecordingHours(400 * 1024 * 1024, '1080p'), 0)
   assert.equal(formatRemainingHours(400 * 1024 * 1024, '1080p'), 'อัดเพิ่มไม่ได้ (< 500 MB)')
-  const approx10h = 22.5 * 1024 * 1024 * 1024 + 500 * 1024 * 1024
+  const approx10h = 11.25 * GIB + 500 * 1024 * 1024
   const hours = estimateRemainingRecordingHours(approx10h, '1080p')
   assert.ok(hours > 10 && hours < 11)
   assert.match(formatRemainingHours(approx10h, '1080p'), /อัดได้อีก ~\d+\.\d ชม\./)
+
+  // Lower fps / compact quality extends remaining recording hours.
+  const compactHours = estimateRemainingRecordingHours(approx10h, '1080p', 15, 'compact')
+  const highHours = estimateRemainingRecordingHours(approx10h, '1080p', 60, 'high')
+  assert.ok(compactHours > hours)
+  assert.ok(highHours < hours)
 })
 
 test('signature and audit descriptions carry a tone for the message bar', () => {

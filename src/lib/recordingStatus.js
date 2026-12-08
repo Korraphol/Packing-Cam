@@ -112,14 +112,64 @@ export function formatMaxRecording(minutes) {
   return `สูงสุด ${value} นาที/คลิป`
 }
 
-const BITRATES_BPS = {
-  '720p': 3_000_000,
-  '1080p': 5_000_000,
-  '1440p': 8_000_000,
-  '4k': 12_000_000,
+export const VIDEO_QUALITY_OPTIONS = [
+  {
+    value: 'compact',
+    label: 'ประหยัดพื้นที่',
+    description: 'ไฟล์เล็กลง ~35% เหมาะสำหรับเก็บคลิประยะยาว',
+  },
+  {
+    value: 'balanced',
+    label: 'สมดุล (แนะนำ)',
+    description: 'คมชัดพอเหมาะ อ่านใบปะหน้า/บาร์โค้ดได้ชัดและประหยัดพื้นที่',
+  },
+  {
+    value: 'high',
+    label: 'คมชัดสูง',
+    description: 'บิตเรตสูงกว่าปกติ 1.5× เก็บรายละเอียดสูงสุด (ใช้พื้นที่มากขึ้น)',
+  },
+]
+
+const BASE_BITRATES_BPS = {
+  '720p': 1_400_000,
+  '1080p': 2_500_000,
+  '1440p': 4_500_000,
+  '4k': 7_500_000,
 }
+
+const QUALITY_BITRATE_MULTIPLIERS = {
+  compact: 0.65,
+  balanced: 1.0,
+  high: 1.5,
+}
+
+const MIN_TARGET_BITRATE_BPS = 350_000
+const MAX_TARGET_BITRATE_BPS = 18_000_000
+const BITRATE_ROUND_STEP_BPS = 50_000
 const DISK_RESERVE_BYTES = 500 * 1024 * 1024
+const MIB = 1024 * 1024
 const GIB = 1024 * 1024 * 1024
+
+export function computeTargetBitrateBps(resolutionId, fps = 30, videoQuality = 'balanced') {
+  const resKey = typeof resolutionId === 'string' ? resolutionId.trim().toLowerCase() : ''
+  const qualityKey = typeof videoQuality === 'string' ? videoQuality.trim().toLowerCase() : ''
+  const base = BASE_BITRATES_BPS[resKey] ?? BASE_BITRATES_BPS['1080p']
+  const qualityMult =
+    QUALITY_BITRATE_MULTIPLIERS[qualityKey] ?? QUALITY_BITRATE_MULTIPLIERS.balanced
+  const fpsClamped = Math.min(120, Math.max(1, Number(fps) || 30))
+  const fpsFactor = Math.min(1.55, Math.max(0.5, Math.pow(fpsClamped / 30, 0.6)))
+  const raw = base * qualityMult * fpsFactor
+  const rounded = Math.round(raw / BITRATE_ROUND_STEP_BPS) * BITRATE_ROUND_STEP_BPS
+  return Math.min(MAX_TARGET_BITRATE_BPS, Math.max(MIN_TARGET_BITRATE_BPS, rounded))
+}
+
+export function formatEstimatedBitrate(resolutionId, fps = 30, videoQuality = 'balanced') {
+  const bps = computeTargetBitrateBps(resolutionId, fps, videoQuality)
+  const bytesPerSec = bps / 8
+  const mbPerMin = (bytesPerSec * 60) / MIB
+  const gbPerHour = (bytesPerSec * 3600) / GIB
+  return `~${mbPerMin.toFixed(1)} MB/นาที · ~${gbPerHour.toFixed(2)} GB/ชม.`
+}
 
 export function evaluateAutoCleanupThreshold(
   minFreeGb,
@@ -159,19 +209,29 @@ export function evaluateAutoCleanupThreshold(
   }
 }
 
-export function estimateRemainingRecordingHours(freeBytes, resolutionId = '1080p') {
+export function estimateRemainingRecordingHours(
+  freeBytes,
+  resolutionId = '1080p',
+  fps = 30,
+  videoQuality = 'balanced',
+) {
   if (typeof freeBytes !== 'number' || !Number.isFinite(freeBytes) || freeBytes < 0) {
     return null
   }
   const usable = Math.max(0, freeBytes - DISK_RESERVE_BYTES)
   if (usable === 0) return 0
-  const bps = BITRATES_BPS[resolutionId] ?? BITRATES_BPS['1080p']
+  const bps = computeTargetBitrateBps(resolutionId, fps, videoQuality)
   const bytesPerHour = (bps / 8) * 3600
   return usable / bytesPerHour
 }
 
-export function formatRemainingHours(freeBytes, resolutionId = '1080p') {
-  const hours = estimateRemainingRecordingHours(freeBytes, resolutionId)
+export function formatRemainingHours(
+  freeBytes,
+  resolutionId = '1080p',
+  fps = 30,
+  videoQuality = 'balanced',
+) {
+  const hours = estimateRemainingRecordingHours(freeBytes, resolutionId, fps, videoQuality)
   if (hours === null) return ''
   if (hours <= 0) return 'อัดเพิ่มไม่ได้ (< 500 MB)'
   if (hours < 1) {

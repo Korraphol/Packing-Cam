@@ -102,6 +102,9 @@ export function installTauriMock() {
     workUrl: '',
     cameraSource: 'usb',
     cctvUrl: '',
+    videoQuality: 'balanced',
+    cameraFocusMode: 'auto',
+    cameraFocusValue: null,
     retentionDays: 30,
     maxRecordingMinutes: 60,
     autoCleanupMinFreeGb: 0,
@@ -147,6 +150,9 @@ export function installTauriMock() {
       allowedWorkHosts: ['cloudapp.eflowsys.com'],
       cameraSource: state.cameraSource,
       cctvUrl: state.cctvUrl,
+      videoQuality: state.videoQuality,
+      cameraFocusMode: state.cameraFocusMode,
+      cameraFocusValue: state.cameraFocusValue,
       maxRecordingMinutes: state.maxRecordingMinutes,
       autoCleanupMinFreeGb: state.autoCleanupMinFreeGb,
       updateRepo: state.updateRepo,
@@ -188,6 +194,45 @@ export function installTauriMock() {
       sessionId: 'mock',
       summary,
       details: '',
+    }
+  }
+
+  function unsupportedFocusState() {
+    return {
+      supported: false,
+      supportsAuto: false,
+      supportsManual: false,
+      mode: 'unsupported',
+      value: 0,
+      min: 0,
+      max: 0,
+      step: 1,
+      defaultValue: 0,
+    }
+  }
+
+  function currentFocusState() {
+    if (state.camera?.source !== 'usb' || state.camera?.device?.id !== 'usb-c920') {
+      return unsupportedFocusState()
+    }
+    const mode = state.cameraFocusMode === 'manual' ? 'manual' : 'auto'
+    const min = 0
+    const max = 250
+    const step = 5
+    const defaultValue = 30
+    const rawVal = typeof state.cameraFocusValue === 'number' ? state.cameraFocusValue : defaultValue
+    const clamped = Math.min(max, Math.max(min, rawVal))
+    const value = Math.round((clamped - min) / step) * step + min
+    return {
+      supported: true,
+      supportsAuto: true,
+      supportsManual: true,
+      mode,
+      value,
+      min,
+      max,
+      step,
+      defaultValue,
     }
   }
 
@@ -247,6 +292,7 @@ export function installTauriMock() {
           deviceFallback: false,
           formatFallback: false,
           cameraGen: state.cameraGen,
+          focus: unsupportedFocusState(),
         }
       }
       const found = cameras.find((c) => c.id === args.deviceId)
@@ -261,6 +307,7 @@ export function installTauriMock() {
         deviceFallback: Boolean(args.deviceId) && !found,
         formatFallback: fallback,
         cameraGen: state.cameraGen,
+        focus: currentFocusState(),
       }
     },
     stop_camera: () => {
@@ -383,6 +430,39 @@ export function installTauriMock() {
       state.cameraSource = args.sourceType === 'cctv' ? 'cctv' : 'usb'
       state.cctvUrl = url
       return runtimeInfo()
+    },
+    set_video_quality: (args) => {
+      if (state.recording) throw new Error('กรุณาจบคลิปที่กำลังอัดก่อนเปลี่ยนคุณภาพวิดีโอ')
+      const quality = String(args.quality ?? '').trim().toLowerCase()
+      if (!['compact', 'balanced', 'high'].includes(quality)) {
+        throw new Error('ระดับคุณภาพวิดีโอไม่ถูกต้อง')
+      }
+      state.videoQuality = quality
+      return runtimeInfo()
+    },
+    get_camera_focus: () => currentFocusState(),
+    set_camera_focus: (args) => {
+      if (state.recording) throw new Error('กรุณาจบคลิปที่กำลังอัดก่อนปรับโฟกัสกล้อง')
+      const current = currentFocusState()
+      if (!current.supported) {
+        throw new Error('กล้องที่เชื่อมต่ออยู่ไม่รองรับการปรับโฟกัส')
+      }
+      const mode = String(args.mode ?? '').trim().toLowerCase()
+      if (mode !== 'auto' && mode !== 'manual') {
+        throw new Error('โหมดโฟกัสไม่ถูกต้อง (ต้องเป็น auto หรือ manual)')
+      }
+      state.cameraFocusMode = mode
+      if (mode === 'manual') {
+        const raw =
+          typeof args.value === 'number' && Number.isFinite(args.value)
+            ? args.value
+            : (state.cameraFocusValue ?? current.defaultValue)
+        const clamped = Math.min(current.max, Math.max(current.min, raw))
+        const stepped =
+          Math.round((clamped - current.min) / current.step) * current.step + current.min
+        state.cameraFocusValue = stepped
+      }
+      return currentFocusState()
     },
     set_recording_policy: (args) => {
       state.retentionDays = args.retentionDays

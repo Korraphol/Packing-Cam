@@ -41,6 +41,57 @@ pub struct CameraConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    #[serde(default = "crate::config::default_camera_focus_mode")]
+    pub focus_mode: String,
+    #[serde(default)]
+    pub focus_value: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraFocusState {
+    pub supported: bool,
+    pub supports_auto: bool,
+    pub supports_manual: bool,
+    pub mode: String,
+    pub value: i32,
+    pub min: i32,
+    pub max: i32,
+    pub step: i32,
+    pub default_value: i32,
+}
+
+impl CameraFocusState {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            supports_auto: false,
+            supports_manual: false,
+            mode: "unsupported".to_string(),
+            value: 0,
+            min: 0,
+            max: 0,
+            step: 1,
+            default_value: 0,
+        }
+    }
+}
+
+/// Clamps and snaps a manual focus value to `[min, max]` aligned to `step` from `min`.
+pub fn clamp_focus_value(value: i32, min: i32, max: i32, step: i32) -> i32 {
+    if min >= max {
+        return min;
+    }
+    let clamped = value.clamp(min, max);
+    if step <= 1 {
+        return clamped;
+    }
+    let min64 = i64::from(min);
+    let max64 = i64::from(max);
+    let step64 = i64::from(step);
+    let offset = i64::from(clamped) - min64;
+    let snapped_steps = (offset + step64 / 2) / step64;
+    (min64 + snapped_steps * step64).clamp(min64, max64) as i32
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +108,56 @@ pub struct ActualCameraFormat {
     pub format_fallback: bool,
     /// Monotonic generation ID of this camera session (prevents stale stop races).
     pub camera_gen: u64,
+    /// Current software-controllable focus capability and state (USB cameras only).
+    pub focus: CameraFocusState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodingProfile {
+    pub avg_bitrate: u32,
+    pub peak_bitrate: u32,
+    pub gop_frames: u32,
+}
+
+/// Computes H.264 Peak-Constrained VBR encoding parameters from resolution, FPS, and quality preset.
+pub fn compute_encoding_profile(
+    width: u32,
+    _height: u32,
+    fps: u32,
+    quality: &str,
+) -> EncodingProfile {
+    let base: u32 = if width >= 3840 {
+        7_500_000
+    } else if width >= 2560 {
+        4_500_000
+    } else if width >= 1920 {
+        2_500_000
+    } else {
+        1_400_000
+    };
+
+    let quality_mult: f64 = match quality.trim().to_ascii_lowercase().as_str() {
+        "compact" => 0.65,
+        "high" => 1.5,
+        _ => 1.0,
+    };
+
+    let fps_clamped = fps.clamp(1, 120);
+    let fps_factor = (f64::from(fps_clamped) / 30.0)
+        .powf(0.60)
+        .clamp(0.50, 1.55);
+
+    let raw_avg = (f64::from(base) * quality_mult * fps_factor).round() as u32;
+    let rounded_avg = ((raw_avg + 25_000) / 50_000) * 50_000;
+    let avg_bitrate = rounded_avg.clamp(350_000, 18_000_000);
+    let peak_bitrate = (avg_bitrate.saturating_mul(3) / 2).clamp(avg_bitrate, 25_000_000);
+    let gop_frames = fps_clamped.saturating_mul(2).clamp(15, 120);
+
+    EncodingProfile {
+        avg_bitrate,
+        peak_bitrate,
+        gop_frames,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,6 +413,8 @@ pub struct RecordingMeta {
     pub base_dir: PathBuf,
     /// Auto-stop the clip after this many seconds (0 = no limit).
     pub max_duration_secs: u64,
+    /// Video quality preset (`compact`, `balanced`, `high`).
+    pub video_quality: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -778,6 +881,16 @@ enum EngineCommand {
     StopRecording {
         reply: Sender<Result<FinalizedRecording, String>>,
     },
+    GetCameraFocus {
+        deadline: Instant,
+        reply: Sender<Result<CameraFocusState, String>>,
+    },
+    SetCameraFocus {
+        mode: String,
+        value: Option<i32>,
+        deadline: Instant,
+        reply: Sender<Result<CameraFocusState, String>>,
+    },
     /// Finalizes any active clip (without hashing), releases the camera, and stops the capture thread.
     Shutdown {
         reply: Sender<Option<Result<FinalizedRecording, String>>>,
@@ -1107,6 +1220,39 @@ impl CameraEngine {
         )
     }
 
+    pub fn get_camera_focus(&self) -> Result<CameraFocusState, String> {
+        let deadline = engine_cmd_deadline(CAMERA_CMD_TIMEOUT);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(EngineCommand::GetCameraFocus {
+            deadline,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv_timeout(CAMERA_CMD_TIMEOUT)
+            .map_err(|_| "ไม่สามารถอ่านสถานะโฟกัสกล้องได้ (หมดเวลา)".to_string())?
+    }
+
+    pub fn set_camera_focus(
+        &self,
+        mode: String,
+        value: Option<i32>,
+    ) -> Result<CameraFocusState, String> {
+        if self.is_shutting_down() {
+            return Err("โปรแกรมกำลังปิดหรืออัปเดต ไม่สามารถปรับโฟกัสกล้องได้".to_string());
+        }
+        let deadline = engine_cmd_deadline(CAMERA_CMD_TIMEOUT);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.send(EngineCommand::SetCameraFocus {
+            mode,
+            value,
+            deadline,
+            reply: reply_tx,
+        })?;
+        reply_rx
+            .recv_timeout(CAMERA_CMD_TIMEOUT)
+            .map_err(|_| "ไม่สามารถปรับโฟกัสกล้องได้ (หมดเวลา)".to_string())?
+    }
+
     fn send(&self, cmd: EngineCommand) -> Result<(), String> {
         let tx = self
             .tx
@@ -1135,27 +1281,34 @@ mod platform {
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::{Interface, GUID, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
+    use windows::Win32::Media::DirectShow::{
+        IAMCameraControl, CameraControl_Flags_Auto, CameraControl_Flags_Manual,
+        CameraControl_Focus,
+    };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::Media::MediaFoundation::{
-        IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample,
-        IMFSinkWriter, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
-        MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-        MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFShutdown, MFStartup,
-        MFVideoFormat_H264, MFVideoFormat_RGB32, MFVideoInterlace_Progressive,
+        eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, IMFActivate,
+        IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType, IMFSample, IMFSinkWriter,
+        IMFSourceReader, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
+        MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromMediaSource,
+        MFEnumDeviceSources, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
+        MFVideoFormat_RGB32, MFVideoInterlace_Progressive, CODECAPI_AVEncCommonMaxBitRate,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize,
         MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_ALL_SAMPLES_INDEPENDENT,
-        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_NO_MORE_TYPES,
+        MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+        MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_CURRENT_TYPE_INDEX,
         MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MFMediaType_Video, MFSTARTUP_FULL, MF_E_NO_MORE_TYPES, MF_VERSION,
+        MFSTARTUP_FULL, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -1343,7 +1496,10 @@ mod platform {
     }
 
     enum ActiveSource {
-        Usb(IMFSourceReader),
+        Usb {
+            reader: IMFSourceReader,
+            source: IMFMediaSource,
+        },
         Cctv(CctvReader),
     }
 
@@ -1719,6 +1875,7 @@ mod platform {
                     device_fallback: false,
                     format_fallback: false,
                     camera_gen: 0,
+                    focus: CameraFocusState::unsupported(),
                 },
                 fps_num: fps,
                 fps_den: 1,
@@ -1835,6 +1992,131 @@ mod platform {
             None,
             &requested_type,
         )
+    }
+
+    fn query_usb_focus(source: &IMFMediaSource) -> CameraFocusState {
+        let Ok(ctrl) = source.cast::<IAMCameraControl>() else {
+            return CameraFocusState::unsupported();
+        };
+
+        let mut min = 0i32;
+        let mut max = 0i32;
+        let mut step = 1i32;
+        let mut default_value = 0i32;
+        let mut caps_flags = 0i32;
+        if unsafe {
+            ctrl.GetRange(
+                CameraControl_Focus.0,
+                &mut min,
+                &mut max,
+                &mut step,
+                &mut default_value,
+                &mut caps_flags,
+            )
+        }
+        .is_err()
+        {
+            return CameraFocusState::unsupported();
+        }
+
+        if min > max {
+            return CameraFocusState::unsupported();
+        }
+
+        let supports_auto = (caps_flags & CameraControl_Flags_Auto.0) != 0;
+        let supports_manual = (caps_flags & CameraControl_Flags_Manual.0) != 0;
+        if !supports_auto && !supports_manual {
+            return CameraFocusState::unsupported();
+        }
+
+        let mut cur_val = default_value;
+        let mut cur_flags = if supports_auto {
+            CameraControl_Flags_Auto.0
+        } else {
+            CameraControl_Flags_Manual.0
+        };
+        if unsafe { ctrl.Get(CameraControl_Focus.0, &mut cur_val, &mut cur_flags) }.is_err() {
+            return CameraFocusState::unsupported();
+        }
+
+        let step = step.max(1);
+        let mode = if (cur_flags & CameraControl_Flags_Manual.0) != 0 && supports_manual {
+            "manual".to_string()
+        } else if (cur_flags & CameraControl_Flags_Auto.0) != 0 && supports_auto {
+            "auto".to_string()
+        } else if supports_manual {
+            "manual".to_string()
+        } else {
+            "auto".to_string()
+        };
+
+        CameraFocusState {
+            supported: true,
+            supports_auto,
+            supports_manual,
+            mode,
+            value: clamp_focus_value(cur_val, min, max, step),
+            min,
+            max,
+            step,
+            default_value: clamp_focus_value(default_value, min, max, step),
+        }
+    }
+
+    fn apply_usb_focus(
+        source: &IMFMediaSource,
+        mode: &str,
+        value: Option<i32>,
+    ) -> Result<CameraFocusState, String> {
+        let state = query_usb_focus(source);
+        if !state.supported {
+            return Err("กล้องนี้ไม่รองรับการปรับโฟกัสผ่านซอฟต์แวร์ (Fixed Focus)".to_string());
+        }
+
+        let ctrl = source
+            .cast::<IAMCameraControl>()
+            .map_err(|e| format!("ไม่สามารถเข้าถึงตัวควบคุมโฟกัสกล้องได้: {e}"))?;
+
+        let clean_mode = mode.trim().to_ascii_lowercase();
+        match clean_mode.as_str() {
+            "auto" => {
+                if !state.supports_auto {
+                    return Err("กล้องนี้ไม่รองรับโหมดโฟกัสอัตโนมัติ (Auto)".to_string());
+                }
+                unsafe {
+                    ctrl.Set(
+                        CameraControl_Focus.0,
+                        state.default_value,
+                        CameraControl_Flags_Auto.0,
+                    )
+                }
+                .map_err(|e| format!("ตั้งค่าโฟกัสอัตโนมัติไม่สำเร็จ: {e}"))?;
+            }
+            "manual" => {
+                if !state.supports_manual {
+                    return Err("กล้องนี้ไม่รองรับโหมดโฟกัสแบบกำหนดเอง (Manual)".to_string());
+                }
+                let target = clamp_focus_value(
+                    value.unwrap_or(state.value),
+                    state.min,
+                    state.max,
+                    state.step,
+                );
+                unsafe {
+                    ctrl.Set(
+                        CameraControl_Focus.0,
+                        target,
+                        CameraControl_Flags_Manual.0,
+                    )
+                }
+                .map_err(|e| format!("ตั้งค่าโฟกัสแบบกำหนดเองไม่สำเร็จ: {e}"))?;
+            }
+            _ => {
+                return Err("โหมดโฟกัสต้องเป็น auto หรือ manual เท่านั้น".to_string());
+            }
+        }
+
+        Ok(query_usb_focus(source))
     }
 
     unsafe fn create_usb_source_reader(
@@ -2055,8 +2337,33 @@ mod platform {
                 .map(|v| v as i32)
                 .unwrap_or_else(|_| width.saturating_mul(4) as i32);
 
+            let initial_focus = query_usb_focus(&source);
+            let focus = if initial_focus.supported {
+                let want_manual = config.focus_mode.eq_ignore_ascii_case("manual");
+                let should_apply = (want_manual && initial_focus.supports_manual)
+                    || (!want_manual
+                        && initial_focus.mode != "auto"
+                        && initial_focus.supports_auto);
+                if should_apply {
+                    match apply_usb_focus(&source, &config.focus_mode, config.focus_value) {
+                        Ok(updated) => updated,
+                        Err(err) => {
+                            tracing::warn!(
+                                "best-effort USB focus restore ({}) failed: {err}",
+                                config.focus_mode
+                            );
+                            initial_focus
+                        }
+                    }
+                } else {
+                    initial_focus
+                }
+            } else {
+                initial_focus
+            };
+
             Ok(ActiveCamera {
-                source: ActiveSource::Usb(reader),
+                source: ActiveSource::Usb { reader, source },
                 format: ActualCameraFormat {
                     width,
                     height,
@@ -2065,6 +2372,7 @@ mod platform {
                     device_fallback,
                     format_fallback,
                     camera_gen: 0,
+                    focus,
                 },
                 fps_num,
                 fps_den,
@@ -2142,15 +2450,12 @@ mod platform {
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide_url.as_ptr()), None, Some(&attrs))
                 .map_err(|e| format!("สร้างไฟล์ MP4 ไม่สำเร็จ: {e}"))?;
 
-            let bitrate = if format.width >= 3840 {
-                12_000_000
-            } else if format.width >= 2560 {
-                8_000_000
-            } else if format.width >= 1920 {
-                5_000_000
-            } else {
-                3_000_000
-            };
+            let profile = compute_encoding_profile(
+                format.width,
+                format.height,
+                format.fps,
+                &meta.video_quality,
+            );
 
             let frame_size = ((format.width as u64) << 32) | (format.height as u64);
             let frame_rate = ((fps_num.max(1) as u64) << 32) | (fps_den.max(1) as u64);
@@ -2163,7 +2468,7 @@ mod platform {
                 .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
                 .map_err(|e| e.to_string())?;
             out_type
-                .SetUINT32(&MF_MT_AVG_BITRATE, bitrate)
+                .SetUINT32(&MF_MT_AVG_BITRATE, profile.avg_bitrate)
                 .map_err(|e| e.to_string())?;
             out_type
                 .SetUINT64(&MF_MT_FRAME_SIZE, frame_size)
@@ -2174,10 +2479,25 @@ mod platform {
             out_type
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| e.to_string())?;
+            let set_profile_ok = out_type
+                .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)
+                .is_ok();
 
-            let stream_index = writer
-                .AddStream(&out_type)
-                .map_err(|e| format!("เพิ่ม H.264 stream ไม่สำเร็จ: {e}"))?;
+            let stream_index = match writer.AddStream(&out_type) {
+                Ok(idx) => idx,
+                Err(err) if set_profile_ok => {
+                    tracing::warn!(
+                        "AddStream with H.264 High profile failed ({err}); retrying without MF_MT_MPEG2_PROFILE"
+                    );
+                    let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                    writer
+                        .AddStream(&out_type)
+                        .map_err(|e| format!("เพิ่ม H.264 stream ไม่สำเร็จ: {e}"))?
+                }
+                Err(err) => {
+                    return Err(format!("เพิ่ม H.264 stream ไม่สำเร็จ: {err}"));
+                }
+            };
 
             let in_type = MFCreateMediaType().map_err(|e| e.to_string())?;
             in_type
@@ -2199,9 +2519,51 @@ mod platform {
                 .SetUINT32(&MF_MT_DEFAULT_STRIDE, input_stride as u32)
                 .map_err(|e| e.to_string())?;
 
-            writer
-                .SetInputMediaType(stream_index, &in_type, None)
-                .map_err(|e| format!("ตั้งค่า RGB32 input ไม่สำเร็จ: {e}"))?;
+            let mut enc_attrs: Option<IMFAttributes> = None;
+            let enc_attrs_opt = match MFCreateAttributes(&mut enc_attrs, 3) {
+                Ok(()) => enc_attrs.and_then(|attrs| {
+                    let ok_rc = attrs
+                        .SetUINT32(
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                        )
+                        .is_ok();
+                    let ok_max = attrs
+                        .SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, profile.peak_bitrate)
+                        .is_ok();
+                    let ok_gop = attrs
+                        .SetUINT32(&CODECAPI_AVEncMPVGOPSize, profile.gop_frames)
+                        .is_ok();
+                    if ok_rc && ok_max && ok_gop {
+                        Some(attrs)
+                    } else {
+                        tracing::warn!(
+                            "failed to set H.264 VBR/GOP attributes; falling back to default rate control"
+                        );
+                        None
+                    }
+                }),
+                Err(err) => {
+                    tracing::warn!(
+                        "MFCreateAttributes for encoder attributes failed ({err}); falling back to default rate control"
+                    );
+                    None
+                }
+            };
+            let set_input_res = if let Some(ref enc_attrs) = enc_attrs_opt {
+                match writer.SetInputMediaType(stream_index, &in_type, Some(enc_attrs)) {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        tracing::warn!(
+                            "SetInputMediaType with PeakConstrainedVBR/GOP attributes failed ({err}); retrying without encoder attributes"
+                        );
+                        writer.SetInputMediaType(stream_index, &in_type, None)
+                    }
+                }
+            } else {
+                writer.SetInputMediaType(stream_index, &in_type, None)
+            };
+            set_input_res.map_err(|e| format!("ตั้งค่า RGB32 input ไม่สำเร็จ: {e}"))?;
 
             writer
                 .BeginWriting()
@@ -2809,6 +3171,58 @@ mod platform {
                     Some(&shared.pending_persist),
                 );
             }
+            EngineCommand::GetCameraFocus { deadline, reply } => {
+                if is_command_expired(deadline, Instant::now()) {
+                    tracing::warn!("skipping expired GetCameraFocus command");
+                    let _ = reply.send(Err("คำสั่งอ่านสถานะโฟกัสกล้องหมดอายุแล้ว".to_string()));
+                    return LoopControl::Continue;
+                }
+                let focus = match camera.as_ref().map(|c| &c.source) {
+                    Some(ActiveSource::Usb { source, .. }) => query_usb_focus(source),
+                    _ => CameraFocusState::unsupported(),
+                };
+                let _ = reply.send(Ok(focus));
+            }
+            EngineCommand::SetCameraFocus {
+                mode,
+                value,
+                deadline,
+                reply,
+            } => {
+                if is_command_expired(deadline, Instant::now()) {
+                    tracing::warn!("skipping expired SetCameraFocus command");
+                    let _ = reply.send(Err("คำสั่งปรับโฟกัสกล้องหมดอายุแล้ว".to_string()));
+                    return LoopControl::Continue;
+                }
+                if shared.shutting_down.load(Ordering::Acquire) {
+                    let _ = reply.send(Err(
+                        "โปรแกรมกำลังปิดหรืออัปเดต ไม่สามารถปรับโฟกัสกล้องได้".to_string(),
+                    ));
+                    return LoopControl::Continue;
+                }
+                if recording.is_some() {
+                    let _ = reply.send(Err("กรุณาจบคลิปก่อนปรับโฟกัสกล้อง".to_string()));
+                    return LoopControl::Continue;
+                }
+                let res = match camera.as_mut() {
+                    Some(cam) => match &cam.source {
+                        ActiveSource::Usb { source, .. } => {
+                            let applied = apply_usb_focus(source, &mode, value);
+                            if let Ok(ref updated) = applied {
+                                cam.format.focus = updated.clone();
+                            }
+                            applied
+                        }
+                        ActiveSource::Cctv(_) => {
+                            Err("การปรับโฟกัสใช้ได้กับกล้อง USB เท่านั้น".to_string())
+                        }
+                    },
+                    None => Err(
+                        "กล้องยังไม่พร้อม กรุณาเชื่อมต่อกล้อง USB ก่อนปรับโฟกัส".to_string(),
+                    ),
+                };
+                let _ = reply.send(res);
+            }
             EngineCommand::Shutdown { reply } => {
                 let _finalizing = FinalizingGuard::enter(&shared.finalizing_flag);
                 shared.recording_flag.store(false, Ordering::Release);
@@ -2869,7 +3283,7 @@ mod platform {
 
             if let Some(ref cam) = camera {
                 match cam.source {
-                    ActiveSource::Usb(ref reader) => {
+                    ActiveSource::Usb { ref reader, .. } => {
                         let mut stream_idx = 0u32;
                         let mut flags = 0u32;
                         let mut timestamp = 0i64;
@@ -3171,6 +3585,30 @@ mod platform {
                         "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
                     ));
                 }
+                EngineCommand::GetCameraFocus { deadline, reply } => {
+                    if is_command_expired(deadline, Instant::now()) {
+                        let _ = reply.send(Err("คำสั่งอ่านสถานะโฟกัสกล้องหมดอายุแล้ว".to_string()));
+                        continue;
+                    }
+                    let _ = reply.send(Ok(CameraFocusState::unsupported()));
+                }
+                EngineCommand::SetCameraFocus {
+                    deadline, reply, ..
+                } => {
+                    if is_command_expired(deadline, Instant::now()) {
+                        let _ = reply.send(Err("คำสั่งปรับโฟกัสกล้องหมดอายุแล้ว".to_string()));
+                        continue;
+                    }
+                    if shared.shutting_down.load(Ordering::Acquire) {
+                        let _ = reply.send(Err(
+                            "โปรแกรมกำลังปิดหรืออัปเดต ไม่สามารถปรับโฟกัสกล้องได้".to_string(),
+                        ));
+                        continue;
+                    }
+                    let _ = reply.send(Err(
+                        "Native Windows Media Foundation รองรับเฉพาะบน Windows 64-bit".to_string(),
+                    ));
+                }
                 EngineCommand::Shutdown { reply } => {
                     let _ = reply.send(None);
                     break;
@@ -3423,6 +3861,7 @@ mod tests {
             rel_path: "expired.mp4".to_string(),
             base_dir: PathBuf::from("."),
             max_duration_secs: 60,
+            video_quality: "balanced".to_string(),
         };
         engine
             .send(EngineCommand::StartRecording {
@@ -3459,6 +3898,7 @@ mod tests {
             rel_path: "shutdown.mp4".to_string(),
             base_dir: PathBuf::from("."),
             max_duration_secs: 60,
+            video_quality: "balanced".to_string(),
         };
         let err = engine.start_recording(meta.clone()).unwrap_err();
         assert!(
@@ -3720,5 +4160,110 @@ mod tests {
         assert_eq!(capture_respawn_backoff(3), Duration::from_secs(4));
         assert_eq!(capture_respawn_backoff(4), Duration::from_secs(5));
         assert_eq!(capture_respawn_backoff(10), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn compute_encoding_profile_matches_resolution_fps_and_quality_formula() {
+        // 1080p @ 30fps balanced: base=2_500_000, mult=1.0, fps_factor=1.0
+        let p1080_30_bal = compute_encoding_profile(1920, 1080, 30, "balanced");
+        assert_eq!(
+            p1080_30_bal,
+            EncodingProfile {
+                avg_bitrate: 2_500_000,
+                peak_bitrate: 3_750_000,
+                gop_frames: 60,
+            }
+        );
+
+        // 1080p @ 30fps compact: 2_500_000 * 0.65 = 1_625_000 -> rounds to 1_650_000
+        let p1080_30_cmp = compute_encoding_profile(1920, 1080, 30, "compact");
+        assert_eq!(
+            p1080_30_cmp,
+            EncodingProfile {
+                avg_bitrate: 1_650_000,
+                peak_bitrate: 2_475_000,
+                gop_frames: 60,
+            }
+        );
+
+        // 1080p @ 15fps balanced: 15/30 = 0.5, 0.5^0.60 = 0.659753955 -> 1_649_385 -> 1_650_000, gop = 30
+        let p1080_15_bal = compute_encoding_profile(1920, 1080, 15, "balanced");
+        assert_eq!(
+            p1080_15_bal,
+            EncodingProfile {
+                avg_bitrate: 1_650_000,
+                peak_bitrate: 2_475_000,
+                gop_frames: 30,
+            }
+        );
+
+        // 1080p @ 20fps compact: 2_500_000 * 0.65 * (20/30)^0.60 = 1_274_142 -> 1_250_000, gop = 40
+        let p1080_20_cmp = compute_encoding_profile(1920, 1080, 20, "compact");
+        assert_eq!(
+            p1080_20_cmp,
+            EncodingProfile {
+                avg_bitrate: 1_250_000,
+                peak_bitrate: 1_875_000,
+                gop_frames: 40,
+            }
+        );
+
+        // 720p @ 30fps high: 1_400_000 * 1.5 = 2_100_000
+        let p720_30_high = compute_encoding_profile(1280, 720, 30, "high");
+        assert_eq!(
+            p720_30_high,
+            EncodingProfile {
+                avg_bitrate: 2_100_000,
+                peak_bitrate: 3_150_000,
+                gop_frames: 60,
+            }
+        );
+
+        // 1440p @ 30fps balanced: base=4_500_000
+        assert_eq!(
+            compute_encoding_profile(2560, 1440, 30, "balanced").avg_bitrate,
+            4_500_000
+        );
+
+        // 4K @ 60fps high: 7_500_000 * 1.5 * 2^0.60 = 17_051_811 -> 17_050_000, peak clamped to 25_000_000, gop=120
+        let p4k_60_high = compute_encoding_profile(3840, 2160, 60, "high");
+        assert_eq!(
+            p4k_60_high,
+            EncodingProfile {
+                avg_bitrate: 17_050_000,
+                peak_bitrate: 25_000_000,
+                gop_frames: 120,
+            }
+        );
+
+        // Clamping lower bound: 640p @ 0fps (clamped to 1) compact -> fps_factor clamped to 0.50 -> 450_000, gop=15
+        let p_low = compute_encoding_profile(640, 480, 0, "compact");
+        assert_eq!(p_low.avg_bitrate, 450_000);
+        assert_eq!(p_low.gop_frames, 15);
+
+        // Unknown quality falls back to balanced (1.0)
+        assert_eq!(
+            compute_encoding_profile(1920, 1080, 30, "unknown"),
+            p1080_30_bal
+        );
+    }
+
+    #[test]
+    fn clamp_focus_value_clamps_bounds_and_snaps_to_step() {
+        assert_eq!(clamp_focus_value(-10, 0, 250, 5), 0);
+        assert_eq!(clamp_focus_value(300, 0, 250, 5), 250);
+        assert_eq!(clamp_focus_value(32, 0, 250, 5), 30);
+        assert_eq!(clamp_focus_value(33, 0, 250, 5), 35);
+        assert_eq!(clamp_focus_value(17, 10, 100, 10), 20);
+        assert_eq!(clamp_focus_value(14, 10, 100, 10), 10);
+        assert_eq!(clamp_focus_value(42, 0, 100, 1), 42);
+        assert_eq!(clamp_focus_value(42, 0, 100, 0), 42);
+        assert_eq!(clamp_focus_value(50, 10, 10, 5), 10);
+        assert_eq!(clamp_focus_value(50, 20, 10, 5), 20);
+
+        let unsup = CameraFocusState::unsupported();
+        assert!(!unsup.supported);
+        assert_eq!(unsup.mode, "unsupported");
+        assert_eq!(unsup.step, 1);
     }
 }

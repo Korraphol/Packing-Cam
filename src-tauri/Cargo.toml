@@ -1,6 +1,6 @@
 [package]
 name = "packing-cam"
-version = "1.0.23"
+version = "1.0.24"
 description = "Packing Cam — Warehouse Packing Video Station"
 authors = ["Korraphol Dararattanasilp"]
 license = "MIT"
@@ -39,6 +39,7 @@ jpeg-encoder = "0.6"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
+  "Win32_Media_DirectShow",
   "Win32_Media_MediaFoundation",
   "Win32_Security",
   "Win32_Security_Cryptography",

@@ -96,6 +96,18 @@ export function setCameraSource(sourceType, cctvUrl) {
   return tauriInvoke('set_camera_source', { sourceType, cctvUrl })
 }
 
+export function setVideoQuality(quality) {
+  return tauriInvoke('set_video_quality', { quality })
+}
+
+export function getCameraFocus() {
+  return tauriInvoke('get_camera_focus')
+}
+
+export function setCameraFocus({ mode, value = null } = {}) {
+  return tauriInvoke('set_camera_focus', { mode, value })
+}
+
 export function setRecordingPolicy(
   retentionDays,
   maxRecordingMinutes,

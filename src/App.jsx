@@ -13,6 +13,7 @@ import StatusBar from './components/StatusBar.jsx'
 import { useTheme } from './hooks/useTheme.js'
 import {
   checkForUpdate,
+  getCameraFocus,
   getPendingIncidents,
   getRuntimeInfo,
   installUpdate,
@@ -79,7 +80,7 @@ const RESOLUTIONS = [
   { id: '4k', label: '4K', width: 3840, height: 2160 },
 ]
 
-const FPS_OPTIONS = [15, 24, 30, 60]
+const FPS_OPTIONS = [15, 20, 24, 30, 60]
 
 function loadSettings() {
   const defaults = {
@@ -157,6 +158,7 @@ export default function App() {
   const [fps, setFps] = useState(initialSettings.fps)
   const [workUrl, setWorkUrl] = useState('')
   const [actualVideo, setActualVideo] = useState(null)
+  const [cameraFocus, setCameraFocus] = useState(null)
   const [search, setSearch] = useState('')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
@@ -562,6 +564,7 @@ export default function App() {
     subscribe('camera-disconnected', (event) => {
       setReady(false)
       setCameraDisconnected(true)
+      setCameraFocus(null)
       setError(
         typeof event.payload === 'string' && event.payload
           ? event.payload
@@ -687,6 +690,7 @@ export default function App() {
               height: actual.height,
               frameRate: actual.fps,
             })
+            setCameraFocus(actual.focus ?? null)
             setCameraDisconnected(false)
             reconnectAttemptsRef.current = 0
             setReady(true)
@@ -716,6 +720,7 @@ export default function App() {
             frameRate: actual.fps,
             label: actual.deviceLabel || '',
           })
+          setCameraFocus(actual.focus ?? null)
           if (actual.deviceFallback) {
             setScanNotice(
               `ไม่พบกล้องที่เลือกไว้ จึงใช้ "${actual.deviceLabel || 'กล้องตัวแรก'}" แทน — กรุณาตรวจสอบมุมกล้องหรือเลือกกล้องใหม่ใน ตั้งค่า → กล้อง`,
@@ -730,6 +735,7 @@ export default function App() {
           setReady(true)
         } catch (err) {
           if (!cancelled) {
+            setCameraFocus(null)
             setError(`เปิดกล้องไม่ได้: ${err.message}`)
           }
         }
@@ -751,6 +757,19 @@ export default function App() {
       }
     }
   }, [runtimeLoaded, cameraSource, cctvUrl, deviceId, restartToken, resolutionId, fps])
+
+  useEffect(() => {
+    if (view !== 'settings' || !runtimeLoaded || cameraSource !== 'usb' || !ready) return undefined
+    let cancelled = false
+    getCameraFocus()
+      .then((focus) => {
+        if (!cancelled) setCameraFocus(focus ?? null)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [view, runtimeLoaded, cameraSource, ready])
 
   // T28 (S91): Never schedule a reconnect timer while an attempt is still in flight;
   // schedule the next retry only after the current attempt finishes and fails.
@@ -1197,6 +1216,20 @@ export default function App() {
     resolutions: RESOLUTIONS,
     fpsOptions: FPS_OPTIONS,
     actualVideo,
+    cameraFocus,
+    onCameraFocusChange: (nextFocus) => {
+      setCameraFocus(nextFocus ?? null)
+      setRuntimeInfo((prev) =>
+        prev && nextFocus && nextFocus.supported
+          ? {
+              ...prev,
+              cameraFocusMode: nextFocus.mode === 'manual' ? 'manual' : 'auto',
+              cameraFocusValue:
+                typeof nextFocus.value === 'number' ? nextFocus.value : prev.cameraFocusValue,
+            }
+          : prev,
+      )
+    },
     onRestartCamera: () => {
       reconnectAttemptsRef.current = 0
       setRestartToken((value) => value + 1)
@@ -1491,6 +1524,8 @@ export default function App() {
         operator={operator}
         diskFreeBytes={runtimeInfo?.diskFreeBytes}
         resolutionId={resolutionId}
+        fps={fps}
+        videoQuality={runtimeInfo?.videoQuality || 'balanced'}
         lowDisk={isLowDisk}
         appVersion={runtimeInfo?.appVersion || ''}
         updateInfo={updateInfo}

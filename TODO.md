@@ -194,6 +194,11 @@
 - [ ] S94 **(เอกสารคู่มือ `[x]`; ดำเนินการจริงบนสถานี & นโยบาย repo `[ ]`)** — เพิ่มคู่มืออัปเกรดสถานี `<= v1.0.15` ด้วยมือใน [`docs/05-self-signed-code-signing.md`](docs/05-self-signed-code-signing.md) แล้ว (`[x]`); ยังเหลือดำเนินการอัปเกรดจริงบนสถานีเก่า และตัดสินใจเรื่องอีเมลใน commit (`R55` / `S71` / `D13`) (T50)
 - [x] S95 แยก `issue_report.rs` เป็นโมดูล (`src-tauri/src/issue_report/{mod,incidents,watchdog,redact,report,submit}.rs`) และเพิ่ม unit test ตาม `T49` (scanMachine P1–P5, Kedmanee ข้อความผสม, `T5`/`T6`/`T8`/`T22`/`T23`/`T24`/`T25`, relay markdown neutralization/idempotency/daily cap) (T48, T49)
 
+## ปรับแต่งการบีบอัดวิดีโอ & ควบคุมโฟกัสกล้อง USB (2026-12-08)
+
+- [x] ปรับแต่งการบีบอัด H.264 VBR (`IMFSinkWriter` Peak-Constrained VBR + High Profile fallback + GOP 2 วินาที + preset `videoQuality`: `compact` / `balanced` / `high` + `20` FPS + ประมาณการขนาด/ชั่วโมงใน UI) และเพิ่มระบบควบคุมโฟกัสกล้อง USB แบบ Auto/Manual (`IAMCameraControl`, `get_camera_focus` / `set_camera_focus` + slider/reset/preview ในหน้าตั้งค่ากล้อง)
+- [ ] ทดสอบบน Windows 10/11 + ฮาร์ดแวร์จริง: ขนาดไฟล์ H.264 VBR (`compact` / `balanced` / `high` ที่ 1080p 15–30 fps) ลดลงตามเป้าหมายโดยภาพคมชัดและไม่ drop frame, และการสลับ/ปรับโฟกัส Auto ↔ Manual (`IAMCameraControl`) กับกล้อง USB หลายรุ่นทำงานจริงรวมถึงคืนค่าที่บันทึกไว้เมื่อเปิดกล้องใหม่
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย
