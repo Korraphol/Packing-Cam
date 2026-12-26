@@ -1120,3 +1120,19 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 171 passed, 0 failed
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+
+## [2026-12-26] Antigravity | fix(deps): อัปเดต serde/serde_core/serde_derive จาก 1.0.229 (yanked) เพื่อผ่าน cargo audit — ผ่าน
+
+- **สาเหตุ:** `verify-windows` CI บน PR #3 ตกที่ขั้น `cargo audit -f src-tauri/Cargo.lock --deny unsound --deny yanked` เนื่องจาก `serde`, `serde_core`, และ `serde_derive` `1.0.229` ถูก yank บน crates.io
+- **การแก้ไข (`src-tauri/Cargo.lock`, `THIRD_PARTY_NOTICES.md`):**
+  - อัปเดต `serde`, `serde_core`, และ `serde_derive` จาก `1.0.229` → `1.0.230` (รวมการ re-resolve dependency `cssparser-macros` ไป `syn 2.0.119`)
+  - อัปเดตเวอร์ชันใน `THIRD_PARTY_NOTICES.md` ให้ตรงกับ `Cargo.lock`
+- **ผลตรวจจริง:**
+  - `npm test` — 108 passed, 0 failed (รวม `scripts/check-notices.test.mjs`)
+  - `npm run test:relay` — 28 passed, 0 failed
+  - `npm run build` — passed (`vite build`, 373ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 171 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - หมายเหตุ: เครื่องนี้ไม่ได้ติดตั้ง `cargo-audit` — ให้ CI บน PR #3 ตรวจยืนยัน `cargo audit --deny unsound --deny yanked` ต่อหลัง push
