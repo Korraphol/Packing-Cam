@@ -828,8 +828,11 @@ export default function SettingsView({
   runtimeInfo,
   onRuntimeInfo,
   workUrl,
-  allowedWorkHosts,
-  onSaveWorkUrl,
+  workSites = [],
+  restrictWorkHosts = false,
+  allowedWorkHosts = [],
+  onSaveWorkSiteSettings,
+  onSelectWorkUrl,
   onVideoDirChanged,
   onOpenedExternal = null,
   onOpenLicense,
@@ -969,8 +972,20 @@ export default function SettingsView({
             onRuntimeInfo={onRuntimeInfo}
           />
 
-          <SettingsGroup id="worksite" icon="globe" title="เว็บงาน">
-            <WorkSiteSettings url={workUrl} allowedHosts={allowedWorkHosts} onSave={onSaveWorkUrl} />
+          <SettingsGroup
+            id="worksite"
+            icon="globe"
+            title="เว็บงาน"
+            description="บันทึกหลายเว็บงานเพื่อสลับใช้คู่กับกล้อง และจัดการนโยบายโดเมนที่อนุญาต"
+          >
+            <WorkSiteSettings
+              url={workUrl}
+              workSites={workSites}
+              restrictHosts={restrictWorkHosts}
+              allowedHosts={allowedWorkHosts}
+              onSaveSettings={onSaveWorkSiteSettings}
+              onSelectUrl={onSelectWorkUrl}
+            />
           </SettingsGroup>
 
           <StorageSettings

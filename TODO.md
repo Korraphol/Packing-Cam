@@ -199,6 +199,10 @@
 - [x] ปรับแต่งการบีบอัด H.264 VBR (`IMFSinkWriter` Peak-Constrained VBR + High Profile fallback + GOP 2 วินาที + preset `videoQuality`: `compact` / `balanced` / `high` + `20` FPS + ประมาณการขนาด/ชั่วโมงใน UI) และเพิ่มระบบควบคุมโฟกัสกล้อง USB แบบ Auto/Manual (`IAMCameraControl`, `get_camera_focus` / `set_camera_focus` + slider/reset/preview ในหน้าตั้งค่ากล้อง)
 - [ ] ทดสอบบน Windows 10/11 + ฮาร์ดแวร์จริง: ขนาดไฟล์ H.264 VBR (`compact` / `balanced` / `high` ที่ 1080p 15–30 fps) ลดลงตามเป้าหมายโดยภาพคมชัดและไม่ drop frame, และการสลับ/ปรับโฟกัส Auto ↔ Manual (`IAMCameraControl`) กับกล้อง USB หลายรุ่นทำงานจริงรวมถึงคืนค่าที่บันทึกไว้เมื่อเปิดกล้องใหม่
 
+## อัปเกรดเว็บงาน (`work-site`) — หลายเว็บงาน & เปิดรับทุกเว็บ HTTPS (2026-12-26)
+
+- [x] รองรับหลายเว็บงาน/บุ๊กมาร์ก (`workSites` สูงสุด 20 เว็บ, ชื่อสูงสุด 48 ตัวอักษร, แถบสลับเร็วใน `BrowserPanel` + หน้าจัดการใน `WorkSiteSettings`, auto-migrate `workUrl` เดิมเป็น `site-1`), เปิดรับทุกเว็บ `https://` สาธารณะเป็นค่าเริ่มต้น (`restrictWorkHosts: false`) โดยคงการบล็อก `http://`/userinfo/`localhost`/`.local`/IP/single-label host/URL เกิน 2048 ตัวอักษรเสมอ, เพิ่มโหมดจำกัดโดเมนแบบเลือกเปิดได้ (`allowedWorkHosts` สูงสุด 50 โดเมนผ่าน `set_work_site_settings`), และบังคับใช้นโยบายแบบสดใน `sync_work_webview` (`on_navigation` / `on_new_window`) พร้อมอัปเดต `docs/03-api.md`
+
 ## หมายเหตุการทำงาน
 
 - Antigravity prompt/instruction ใช้ภาษาอังกฤษได้; UI คงเป็นภาษาไทย

@@ -1100,3 +1100,39 @@
   - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 167 passed, 0 failed
   - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
   - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+## [2026-12-26] Antigravity | feat(work-site): รองรับหลายเว็บงานและเปิดรับทุกเว็บ HTTPS พร้อมโหมดจำกัดโดเมนแบบเลือกเปิดได้ — ผ่าน
+
+- **Backend (`src-tauri/src/{config,commands,lib}.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `docs/03-api.md`):**
+  - เพิ่ม `WorkSite` (`id`, `name`, `url`), ค่าคงที่ (`MAX_WORK_SITES = 20`, `MAX_ALLOWED_WORK_HOSTS = 50`, `MAX_WORK_SITE_NAME_CHARS = 48`, `MAX_WORK_URL_CHARS = 2048`), และฟิลด์ `workSites` กับ `restrictWorkHosts` (ค่าเริ่มต้น `false` เพื่อรองรับ `https://` สาธารณะได้ทุกโดเมน) ใน `AppConfig` และ `RuntimeInfo`
+  - อัปเดต `validate_work_url(..., restrict_hosts)` ให้บังคับ security invariants เสมอทั้งสองโหมด (`https://` เท่านั้น, ห้าม control chars / userinfo / `localhost` / `.localhost` / `.local` / IPv4-IPv6 / single-label host, TLD สาธารณะ >= 2 ตัวอักษรไม่เป็นตัวเลขล้วน, และจำกัดความยาว `<= 2048` ทั้งก่อนและหลัง percent-encoding), เพิ่ม `parse_allowed_host`, `validate_allowed_hosts_list`, `validate_work_sites`, และย้าย `workUrl` เดิมเป็น `workSites[0]` (`site-1`) อัตโนมัติใน `AppConfig::load()`
+  - เพิ่มและลงทะเบียนคำสั่ง `set_work_site_settings` ใน `lib.rs`, `build.rs` (`AppManifest`), และ `capabilities/default.json` (เฉพาะ webview `"main"`, ไม่ให้ IPC capability กับ `"work-site"`) แบบ transactional พร้อมปฏิเสธ allowlist ว่างเมื่อเปิดจำกัดโดเมน และปิด `"work-site"` webview ทันทีหากหน้าปัจจุบันผิดนโยบายที่เปิดใหม่
+  - อัปเดต `sync_work_webview` ให้อ่านนโยบายสดจาก `state.config` ใน `.on_navigation` และ `.on_new_window` (ไม่ใช้ snapshot เก่า), ปิด webview เดิมเมื่อ URL ไม่ผ่านการตรวจสอบ, คง `PermissionResponse::Deny` และ `on_download` เป็น `false`, พร้อมอัปเดต `docs/03-api.md`
+- **Frontend (`src/lib/{workUrl,workUrl.test,api}.js`, `src/dev/tauriMock.js`, `src/components/{BrowserPanel,WorkSiteSettings,SettingsView,AppMaintenanceSettings}.jsx`, `src/App.jsx`, `src/styles.css`):**
+  - อัปเกรด `workUrl.js` ให้สอดคล้องกับ backend (`<= 2048`, TLD สาธารณะ, `restrictHosts`, `normalizeAllowedHost`, `getWorkSiteLabel`, `WORK_SITE_PRESETS`) พร้อม unit tests
+  - เพิ่ม `setWorkSiteSettings` ใน `api.js` และรองรับเต็มรูปแบบใน `tauriMock.js`
+  - อัปเกรด `BrowserPanel.jsx` ด้วยแถบสลับบุ๊กมาร์กหลายเว็บงาน (`.browser-bookmarks`), ชื่อเว็บปัจจุบัน, สถานะถูกบล็อกพร้อมปุ่มเปิดตั้งค่า, และ re-sync bounds อัตโนมัติ
+  - อัปเกรด `WorkSiteSettings.jsx` ให้จัดการบุ๊กมาร์กได้สูงสุด 20 เว็บ (เพิ่ม/แก้ไข/ลบ/presets, `maxLength = 48`), สลับโหมดเปิดทุกเว็บ HTTPS / จำกัดโดเมน (`Segmented`), แก้รายการ `allowedWorkHosts` แบบ chip และนำเข้าโดเมนจากบุ๊กมาร์กที่บันทึกไว้ พร้อมเชื่อมใน `App.jsx`, `SettingsView.jsx`, `AppMaintenanceSettings.jsx`, และธีมสว่าง/มืดใน `styles.css`
+- **ผลตรวจจริง (verified โดย `@verifier` หลังแก้ไฟล์ทั้งหมด):**
+  - `npm test` — 108 passed, 0 failed (รวม `scripts/check-notices.test.mjs`)
+  - `npm run test:relay` — 28 passed, 0 failed
+  - `npm run build` — passed (`vite build`, 369ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 171 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+
+
+## [2026-12-26] Antigravity | fix(deps): อัปเดต serde/serde_core/serde_derive จาก 1.0.229 (yanked) เพื่อผ่าน cargo audit — ผ่าน
+
+- **สาเหตุ:** `verify-windows` CI บน PR #3 ตกที่ขั้น `cargo audit -f src-tauri/Cargo.lock --deny unsound --deny yanked` เนื่องจาก `serde`, `serde_core`, และ `serde_derive` `1.0.229` ถูก yank บน crates.io
+- **การแก้ไข (`src-tauri/Cargo.lock`, `THIRD_PARTY_NOTICES.md`):**
+  - อัปเดต `serde`, `serde_core`, และ `serde_derive` จาก `1.0.229` → `1.0.230` (รวมการ re-resolve dependency `cssparser-macros` ไป `syn 2.0.119`)
+  - อัปเดตเวอร์ชันใน `THIRD_PARTY_NOTICES.md` ให้ตรงกับ `Cargo.lock`
+- **ผลตรวจจริง:**
+  - `npm test` — 108 passed, 0 failed (รวม `scripts/check-notices.test.mjs`)
+  - `npm run test:relay` — 28 passed, 0 failed
+  - `npm run build` — passed (`vite build`, 373ms)
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked` — 171 passed, 0 failed
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings` — passed (0 warnings)
+  - `cargo xwin clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings` — passed (0 warnings)
+  - หมายเหตุ: เครื่องนี้ไม่ได้ติดตั้ง `cargo-audit` — ให้ CI บน PR #3 ตรวจยืนยัน `cargo audit --deny unsound --deny yanked` ต่อหลัง push

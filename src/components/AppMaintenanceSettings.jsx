@@ -313,8 +313,7 @@ export default function AppMaintenanceSettings({
               />
               <span className="update-source-hint">
                 ไม่สามารถเปลี่ยนที่อยู่ Repository จากหน้าจอได้ — หากต้องการเปลี่ยน กรุณาแก้ไขค่า{' '}
-                <code>updateRepo</code> ในไฟล์ <code>config.json</code> โดยตรง (เช่นเดียวกับ{' '}
-                <code>allowedWorkHosts</code>)
+                <code>updateRepo</code> ในไฟล์ <code>config.json</code> โดยตรง
               </span>
             </label>
             <label className="update-source-field" htmlFor="update-token-input">

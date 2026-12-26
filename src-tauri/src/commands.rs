@@ -1,8 +1,9 @@
 use crate::config::{
     build_video_rel_path, disk_free_bytes, disk_total_bytes, ensure_dir_writable, logs_dir,
-    rename_with_retry, resolve_safe_video_path, updates_dir, validate_camera_focus_mode,
-    validate_cctv_url, validate_video_dir, validate_video_quality, validate_work_url, AppConfig,
-    MAX_AUTO_CLEANUP_MIN_FREE_GB, MAX_RECORDING_MINUTES_LIMIT, MAX_RETENTION_DAYS,
+    rename_with_retry, resolve_safe_video_path, updates_dir, validate_allowed_hosts_list,
+    validate_camera_focus_mode, validate_cctv_url, validate_video_dir, validate_video_quality,
+    validate_work_sites, validate_work_url, AppConfig, WorkSite, MAX_AUTO_CLEANUP_MIN_FREE_GB,
+    MAX_RECORDING_MINUTES_LIMIT, MAX_RETENTION_DAYS,
 };
 use crate::db::{
     record_base_dir, AuditStatus, Database, NewVideo, RecordSignature, VideoCalendarDto,
@@ -193,6 +194,8 @@ pub struct RuntimeInfo {
     pub disk_free_bytes: Option<u64>,
     pub disk_total_bytes: Option<u64>,
     pub work_url: String,
+    pub work_sites: Vec<WorkSite>,
+    pub restrict_work_hosts: bool,
     pub allowed_work_hosts: Vec<String>,
     pub camera_source: String,
     pub cctv_url: String,
@@ -395,6 +398,8 @@ pub(crate) fn build_runtime_info(
         disk_total_bytes: disk_total_bytes(&cfg.video_dir),
         recovered_files: count_recovered_files(&cfg.video_dir),
         work_url: cfg.work_url,
+        work_sites: cfg.work_sites,
+        restrict_work_hosts: cfg.restrict_work_hosts,
         allowed_work_hosts: cfg.allowed_work_hosts,
         camera_source: cfg.camera_source,
         cctv_url: cfg.cctv_url,
@@ -1208,7 +1213,11 @@ pub async fn set_work_url(state: State<'_, AppState>, url: String) -> Result<Run
                 if trimmed.is_empty() {
                     cfg.work_url = String::new();
                 } else {
-                    let parsed = validate_work_url(&trimmed, &cfg.allowed_work_hosts)?;
+                    let parsed = validate_work_url(
+                        &trimmed,
+                        &cfg.allowed_work_hosts,
+                        cfg.restrict_work_hosts,
+                    )?;
                     cfg.work_url = parsed.to_string();
                 }
                 Ok(())
@@ -1224,6 +1233,115 @@ pub async fn set_work_url(state: State<'_, AppState>, url: String) -> Result<Run
         ))
     })
     .await
+}
+
+fn apply_work_site_settings_to_config(
+    cfg: &mut AppConfig,
+    work_url: Option<String>,
+    work_sites: Option<Vec<WorkSite>>,
+    restrict_work_hosts: Option<bool>,
+    allowed_work_hosts: Option<Vec<String>>,
+) -> Result<(), String> {
+    if let Some(raw) = allowed_work_hosts {
+        cfg.allowed_work_hosts = validate_allowed_hosts_list(&raw)?;
+    }
+    if let Some(flag) = restrict_work_hosts {
+        cfg.restrict_work_hosts = flag;
+    }
+    if cfg.restrict_work_hosts && cfg.allowed_work_hosts.is_empty() {
+        return Err(
+            "กรุณาระบุโดเมนที่อนุญาตอย่างน้อย 1 รายการเมื่อเปิดโหมดจำกัดโดเมน".to_string(),
+        );
+    }
+    if let Some(raw) = work_sites {
+        cfg.work_sites = validate_work_sites(&raw)?;
+    }
+    if let Some(raw) = work_url {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            cfg.work_url.clear();
+        } else {
+            cfg.work_url = validate_work_url(
+                trimmed,
+                &cfg.allowed_work_hosts,
+                cfg.restrict_work_hosts,
+            )?
+            .to_string();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_work_site_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    work_url: Option<String>,
+    work_sites: Option<Vec<WorkSite>>,
+    restrict_work_hosts: Option<bool>,
+    allowed_work_hosts: Option<Vec<String>>,
+) -> Result<RuntimeInfo, String> {
+    let config_arc = state.config.clone();
+    let uninstall_method = state.uninstall_method;
+    let media_base_url = state.media_base_url.clone();
+    let media_token = state.media_token.clone();
+    let active_recording = state.engine.active_recording();
+
+    let (snapshot, info) = run_blocking(move || {
+        let snapshot = update_config_transactionally(
+            &config_arc,
+            |cfg| {
+                apply_work_site_settings_to_config(
+                    cfg,
+                    work_url,
+                    work_sites,
+                    restrict_work_hosts,
+                    allowed_work_hosts,
+                )
+            },
+            AppConfig::save,
+        )?;
+        let info = build_runtime_info(
+            snapshot.clone(),
+            uninstall_method,
+            &media_base_url,
+            &media_token,
+            active_recording,
+        );
+        Ok((snapshot, info))
+    })
+    .await?;
+
+    {
+        let _webview_guard = state.work_webview_lock.lock().await;
+        if snapshot.restrict_work_hosts {
+            let last_invalid = state
+                .last_work_webview_url
+                .lock()
+                .map(|last| {
+                    !last.is_empty()
+                        && validate_work_url(&last, &snapshot.allowed_work_hosts, true).is_err()
+                })
+                .unwrap_or(false);
+            let current_invalid = app
+                .get_webview("work-site")
+                .and_then(|wv| wv.url().ok())
+                .map(|u| {
+                    validate_work_url(u.as_str(), &snapshot.allowed_work_hosts, true).is_err()
+                })
+                .unwrap_or(false);
+            if last_invalid || current_invalid {
+                if let Some(wv) = app.get_webview("work-site") {
+                    let _ = wv.close();
+                }
+                if let Ok(mut last) = state.last_work_webview_url.lock() {
+                    last.clear();
+                }
+            }
+        }
+    }
+
+    Ok(info)
 }
 
 #[tauri::command]
@@ -1411,6 +1529,13 @@ pub async fn set_camera_focus(
     .await
 }
 
+fn is_work_navigation_allowed(config: &Mutex<AppConfig>, url: &str) -> bool {
+    let Ok(guard) = config.lock() else {
+        return false;
+    };
+    validate_work_url(url, &guard.allowed_work_hosts, guard.restrict_work_hosts).is_ok()
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_work_webview(
@@ -1450,9 +1575,23 @@ pub async fn sync_work_webview(
         return Ok(());
     }
 
-    let allowed_hosts = state.config_snapshot()?.allowed_work_hosts;
-
-    let parsed = validate_work_url(trimmed, &allowed_hosts)?;
+    let cfg_snapshot = state.config_snapshot()?;
+    let parsed = match validate_work_url(
+        trimmed,
+        &cfg_snapshot.allowed_work_hosts,
+        cfg_snapshot.restrict_work_hosts,
+    ) {
+        Ok(url) => url,
+        Err(err) => {
+            if let Some(wv) = app.get_webview("work-site") {
+                let _ = wv.close();
+            }
+            if let Ok(mut last) = state.last_work_webview_url.lock() {
+                last.clear();
+            }
+            return Err(err);
+        }
+    };
     let pos = tauri::LogicalPosition::new(x.max(0.0), y.max(0.0));
     let size = tauri::LogicalSize::new(width.clamp(80.0, 7680.0), height.clamp(80.0, 4320.0));
 
@@ -1485,15 +1624,17 @@ pub async fn sync_work_webview(
     let parent = app
         .get_window("main")
         .ok_or_else(|| "ไม่พบหน้าต่างหลักของโปรแกรม".to_string())?;
-    let nav_hosts = allowed_hosts.clone();
-    let popup_hosts = allowed_hosts;
+    let nav_config = state.config.clone();
+    let popup_config = state.config.clone();
     let popup_app = app.clone();
 
     let builder =
         tauri::webview::WebviewBuilder::new("work-site", tauri::WebviewUrl::External(parsed.clone()))
-            .on_navigation(move |nav_url| validate_work_url(nav_url.as_str(), &nav_hosts).is_ok())
+            .on_navigation(move |nav_url| {
+                is_work_navigation_allowed(&nav_config, nav_url.as_str())
+            })
             .on_new_window(move |win_url, _features| {
-                if validate_work_url(win_url.as_str(), &popup_hosts).is_ok() {
+                if is_work_navigation_allowed(&popup_config, win_url.as_str()) {
                     if let Some(wv) = popup_app.get_webview("work-site") {
                         let _ = wv.navigate(win_url);
                     }
@@ -1501,8 +1642,7 @@ pub async fn sync_work_webview(
                 NewWindowResponse::Deny
             })
             .on_permission_request(|_webview, _kind| PermissionResponse::Deny)
-            // Sites in the allowlist (or a compromised one) must not drop files on the
-            // packing station.
+            // Sites in the embedded webview must not drop files on the packing station.
             .on_download(|_webview, _event| false);
 
     parent
@@ -2092,6 +2232,7 @@ mod tests {
     #[test]
     fn runtime_info_serializes_video_quality_and_focus_fields() {
         use super::build_runtime_info;
+        use crate::config::WorkSite;
 
         let dir = std::env::temp_dir().join(format!(
             "packing-cam-cmd-rt-{}-{}",
@@ -2102,11 +2243,105 @@ mod tests {
         cfg.video_quality = "compact".to_string();
         cfg.camera_focus_mode = "manual".to_string();
         cfg.camera_focus_value = Some(45);
+        cfg.restrict_work_hosts = true;
+        cfg.work_sites = vec![WorkSite {
+            id: "site-1".to_string(),
+            name: "Shopee".to_string(),
+            url: "https://seller.shopee.co.th/".to_string(),
+        }];
 
         let info = build_runtime_info(cfg, "msi", "http://127.0.0.1:1234", "tok", None);
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["videoQuality"], "compact");
         assert_eq!(json["cameraFocusMode"], "manual");
         assert_eq!(json["cameraFocusValue"], 45);
+        assert_eq!(json["restrictWorkHosts"], true);
+        assert_eq!(json["workSites"][0]["id"], "site-1");
+        assert_eq!(json["workSites"][0]["name"], "Shopee");
+        assert_eq!(json["workSites"][0]["url"], "https://seller.shopee.co.th/");
+    }
+
+    #[test]
+    fn work_site_settings_and_live_navigation_policy() {
+        use super::{apply_work_site_settings_to_config, is_work_navigation_allowed};
+        use crate::config::WorkSite;
+
+        let dir = std::env::temp_dir().join(format!(
+            "packing-cam-cmd-ws-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let initial = AppConfig::load_from_paths(&dir.join("cfg"), &dir.join("data"));
+        let config_mutex = Mutex::new(initial);
+
+        // Default restrict_work_hosts = false allows public https:// sites live.
+        assert!(is_work_navigation_allowed(
+            &config_mutex,
+            "https://seller.shopee.co.th/portal"
+        ));
+        assert!(!is_work_navigation_allowed(
+            &config_mutex,
+            "http://seller.shopee.co.th/portal"
+        ));
+
+        // Enabling restriction with empty allowed_work_hosts is rejected.
+        let empty_err = update_config_transactionally(
+            &config_mutex,
+            |cfg| {
+                apply_work_site_settings_to_config(cfg, None, None, Some(true), Some(vec![]))
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(empty_err.contains("โดเมนที่อนุญาตอย่างน้อย 1 รายการ"));
+
+        // Enabling restriction with custom hosts and bookmarks takes effect live.
+        update_config_transactionally(
+            &config_mutex,
+            |cfg| {
+                apply_work_site_settings_to_config(
+                    cfg,
+                    Some("https://wms.company.co.th/pack".to_string()),
+                    Some(vec![
+                        WorkSite {
+                            id: "wms".to_string(),
+                            name: "WMS".to_string(),
+                            url: "https://wms.company.co.th/pack".to_string(),
+                        },
+                        WorkSite {
+                            id: "shopee".to_string(),
+                            name: "Shopee".to_string(),
+                            url: "https://seller.shopee.co.th/".to_string(),
+                        },
+                    ]),
+                    Some(true),
+                    Some(vec!["https://wms.company.co.th/login".to_string()]),
+                )
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        assert!(is_work_navigation_allowed(
+            &config_mutex,
+            "https://wms.company.co.th/order/1"
+        ));
+        assert!(!is_work_navigation_allowed(
+            &config_mutex,
+            "https://seller.shopee.co.th/portal"
+        ));
+
+        // Disabling restriction restores public https:// access live without losing bookmarks.
+        let updated = update_config_transactionally(
+            &config_mutex,
+            |cfg| apply_work_site_settings_to_config(cfg, None, None, Some(false), None),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(updated.work_sites.len(), 2);
+        assert!(is_work_navigation_allowed(
+            &config_mutex,
+            "https://seller.shopee.co.th/portal"
+        ));
     }
 }
