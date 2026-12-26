@@ -1070,13 +1070,92 @@ textarea,
 }
 
 .browser-url {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+.browser-site-name {
+  flex: 0 0 auto;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.browser-url-text {
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
-  color: var(--text-2);
-  font-size: 12.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.browser-bookmarks {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-pane);
+}
+
+.browser-bookmark-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  max-width: 190px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: default;
+  transition: background-color 0.08s ease, border-color 0.08s ease, color 0.08s ease;
+}
+.browser-bookmark-btn:hover:not(:disabled):not(.is-active) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.browser-bookmark-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.browser-bookmark-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.browser-bookmark-btn.is-blocked {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning);
+  opacity: 0.78;
+}
+
+.browser-empty-sites {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  max-width: 460px;
+  margin-top: 4px;
+}
+.browser-empty-sites .btn {
+  margin-top: 0;
 }
 
 .browser-error {
@@ -2143,6 +2222,164 @@ textarea,
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: cover;
+}
+
+/* Work site settings (bookmarks & domain allowlist) */
+
+.work-site-active-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.work-site-active-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.work-site-list {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+}
+
+.work-site-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.work-site-item.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.work-site-item.is-editing {
+  background: var(--surface);
+}
+
+.work-site-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.work-site-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.work-site-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.work-site-url {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.work-site-add-form,
+.work-site-edit-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: wrap;
+}
+.work-site-name-input {
+  width: 180px;
+  flex: 0 1 180px;
+}
+
+.work-site-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.work-site-presets-label {
+  color: var(--text-2);
+  font-size: 12px;
+}
+.work-preset-chip.is-added {
+  opacity: 0.6;
+}
+
+.work-policy-note {
+  padding-top: 0;
+}
+
+.work-host-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.work-host-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+}
+.work-host-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-2);
+  cursor: default;
+}
+.work-host-chip-remove:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.work-host-chip-remove:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.work-host-chip-remove:disabled {
+  opacity: 0.45;
+}
+
+.work-host-add-form {
+  margin-bottom: 0;
+}
+
+.work-host-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
 }
 
 /* Segmented control */

@@ -445,6 +445,7 @@ pub fn run() {
             commands::open_video_dir,
             commands::set_video_dir,
             commands::set_work_url,
+            commands::set_work_site_settings,
             commands::set_camera_source,
             commands::set_recording_policy,
             commands::set_video_quality,

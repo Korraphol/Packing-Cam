@@ -18,6 +18,7 @@ fn main() {
             "open_video_dir",
             "set_video_dir",
             "set_work_url",
+            "set_work_site_settings",
             "set_camera_source",
             "set_recording_policy",
             "set_video_quality",

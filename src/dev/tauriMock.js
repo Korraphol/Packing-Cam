@@ -3,6 +3,13 @@
 // never part of the production bundle. Shapes follow src-tauri/src/commands.rs DTOs.
 
 import { version as APP_VERSION } from '../../package.json'
+import {
+  EFLOW_HOST,
+  getWorkSiteLabel,
+  isAllowedWorkHost,
+  normalizeAllowedHost,
+  normalizeUrl,
+} from '../lib/workUrl.js'
 
 const GB = 1024 * 1024 * 1024
 const OPERATORS = ['สมชาย ใจดี', 'Nok', 'EMP-0142', 'วิภาวรรณ']
@@ -100,6 +107,9 @@ export function installTauriMock() {
   const state = {
     videoDir: 'D:\\PackingCam\\videos',
     workUrl: '',
+    workSites: [],
+    restrictWorkHosts: false,
+    allowedWorkHosts: [EFLOW_HOST],
     cameraSource: 'usb',
     cctvUrl: '',
     videoQuality: 'balanced',
@@ -147,7 +157,9 @@ export function installTauriMock() {
       diskFreeBytes: state.diskFreeBytes,
       diskTotalBytes: state.diskTotalBytes,
       workUrl: state.workUrl,
-      allowedWorkHosts: ['cloudapp.eflowsys.com'],
+      workSites: state.workSites.map((site) => ({ ...site })),
+      restrictWorkHosts: state.restrictWorkHosts,
+      allowedWorkHosts: [...state.allowedWorkHosts],
       cameraSource: state.cameraSource,
       cctvUrl: state.cctvUrl,
       videoQuality: state.videoQuality,
@@ -418,7 +430,91 @@ export function installTauriMock() {
       return runtimeInfo()
     },
     set_work_url: (args) => {
-      state.workUrl = String(args.url ?? '')
+      const raw = String(args.url ?? '').trim()
+      if (!raw) {
+        state.workUrl = ''
+        return runtimeInfo()
+      }
+      const normalized = normalizeUrl(raw)
+      if (!normalized) {
+        throw new Error('URL เว็บงานไม่ถูกต้อง (ต้องเป็น https:// และห้ามใช้ userinfo, IP หรือ localhost)')
+      }
+      if (state.restrictWorkHosts && !isAllowedWorkHost(normalized, state.allowedWorkHosts, true)) {
+        throw new Error(`โดเมนไม่อยู่ในรายการที่อนุญาต (${state.allowedWorkHosts.join(', ')})`)
+      }
+      state.workUrl = normalized
+      return runtimeInfo()
+    },
+    set_work_site_settings: (args) => {
+      const nextRestrict =
+        typeof args.restrictWorkHosts === 'boolean'
+          ? args.restrictWorkHosts
+          : state.restrictWorkHosts
+
+      let nextHosts = [...state.allowedWorkHosts]
+      if (Array.isArray(args.allowedWorkHosts)) {
+        const seenHosts = new Set()
+        nextHosts = []
+        for (const item of args.allowedWorkHosts) {
+          const normalizedHost = normalizeAllowedHost(item)
+          if (!normalizedHost) {
+            throw new Error(`โดเมนไม่ถูกต้องหรือไม่ปลอดภัย: ${String(item ?? '')}`)
+          }
+          if (!seenHosts.has(normalizedHost)) {
+            seenHosts.add(normalizedHost)
+            nextHosts.push(normalizedHost)
+          }
+        }
+        if (nextHosts.length > 50) {
+          throw new Error('จำกัดรายการโดเมนที่อนุญาตได้สูงสุด 50 โดเมน')
+        }
+      }
+      if (nextRestrict && nextHosts.length === 0) {
+        throw new Error('ต้องมีโดเมนที่อนุญาตอย่างน้อย 1 รายการเมื่อเปิดโหมดจำกัดโดเมน')
+      }
+
+      let nextSites = state.workSites.map((site) => ({ ...site }))
+      if (Array.isArray(args.workSites)) {
+        if (args.workSites.length > 20) {
+          throw new Error('บันทึกเว็บงานได้สูงสุด 20 รายการ')
+        }
+        const seenIds = new Set()
+        nextSites = args.workSites.map((site, index) => {
+          const normalizedSiteUrl = normalizeUrl(site?.url)
+          if (!normalizedSiteUrl) {
+            throw new Error(`URL ของเว็บงานไม่ถูกต้อง: ${String(site?.url ?? '')}`)
+          }
+          let id = String(site?.id ?? '').trim() || `site-${index + 1}`
+          while (seenIds.has(id)) id = `${id}-${index + 1}`
+          seenIds.add(id)
+          const name =
+            Array.from(String(site?.name ?? '').trim()).slice(0, 48).join('') ||
+            getWorkSiteLabel(normalizedSiteUrl)
+          return { id, name, url: normalizedSiteUrl }
+        })
+      }
+
+      let nextUrl = state.workUrl
+      if (args.workUrl !== null && args.workUrl !== undefined) {
+        const raw = String(args.workUrl).trim()
+        if (!raw) {
+          nextUrl = ''
+        } else {
+          const normalized = normalizeUrl(raw)
+          if (!normalized) {
+            throw new Error('URL เว็บงานไม่ถูกต้อง (ต้องเป็น https:// และห้ามใช้ userinfo, IP หรือ localhost)')
+          }
+          if (nextRestrict && !isAllowedWorkHost(normalized, nextHosts, true)) {
+            throw new Error(`โดเมนไม่อยู่ในรายการที่อนุญาต (${nextHosts.join(', ')})`)
+          }
+          nextUrl = normalized
+        }
+      }
+
+      state.restrictWorkHosts = nextRestrict
+      state.allowedWorkHosts = nextHosts
+      state.workSites = nextSites
+      state.workUrl = nextUrl
       return runtimeInfo()
     },
     set_camera_source: (args) => {

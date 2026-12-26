@@ -92,6 +92,20 @@ export function setWorkUrl(url) {
   return tauriInvoke('set_work_url', { url })
 }
 
+export function setWorkSiteSettings({
+  workUrl = undefined,
+  workSites = undefined,
+  restrictWorkHosts = undefined,
+  allowedWorkHosts = undefined,
+} = {}) {
+  return tauriInvoke('set_work_site_settings', {
+    workUrl: workUrl === undefined ? null : workUrl,
+    workSites: workSites === undefined ? null : workSites,
+    restrictWorkHosts: restrictWorkHosts === undefined ? null : restrictWorkHosts,
+    allowedWorkHosts: allowedWorkHosts === undefined ? null : allowedWorkHosts,
+  })
+}
+
 export function setCameraSource(sourceType, cctvUrl) {
   return tauriInvoke('set_camera_source', { sourceType, cctvUrl })
 }

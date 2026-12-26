@@ -12,8 +12,20 @@ pub const DEFAULT_MAX_RECORDING_MINUTES: u32 = 60;
 pub const MAX_RECORDING_MINUTES_LIMIT: u32 = 480;
 pub const MAX_AUTO_CLEANUP_MIN_FREE_GB: u32 = 500;
 pub const DEFAULT_UPDATE_REPO: &str = "Korraphol/Packing-Cam";
+pub const MAX_WORK_SITES: usize = 20;
+pub const MAX_ALLOWED_WORK_HOSTS: usize = 50;
+pub const MAX_WORK_SITE_NAME_CHARS: usize = 48;
+pub const MAX_WORK_URL_CHARS: usize = 2048;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_INSTALLER_DIR_BYTES: u64 = 4096;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSite {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+}
 
 pub fn default_retention_days() -> u32 {
     30
@@ -94,6 +106,10 @@ pub struct AppConfig {
     pub db_file: PathBuf,
     #[serde(default)]
     pub work_url: String,
+    #[serde(default)]
+    pub work_sites: Vec<WorkSite>,
+    #[serde(default)]
+    pub restrict_work_hosts: bool,
     #[serde(default = "default_allowed_work_hosts")]
     pub allowed_work_hosts: Vec<String>,
     #[serde(default = "default_camera_source")]
@@ -224,6 +240,8 @@ impl AppConfig {
             retention_days: default_retention_days(),
             db_file: data_dir.join("packing-cam.db"),
             work_url: String::new(),
+            work_sites: Vec::new(),
+            restrict_work_hosts: false,
             allowed_work_hosts: default_allowed_work_hosts(),
             camera_source: default_camera_source(),
             cctv_url: String::new(),
@@ -308,18 +326,36 @@ impl AppConfig {
                                     parsed.db_file = defaults.db_file.clone();
                                 }
                                 parsed.allowed_work_hosts =
-                                    sanitize_allowed_hosts(&parsed.allowed_work_hosts);
-                                if !parsed.work_url.trim().is_empty() {
-                                    if let Ok(valid_url) = validate_work_url(
+                                    clean_allowed_hosts(&parsed.allowed_work_hosts);
+                                if parsed.allowed_work_hosts.is_empty()
+                                    && parsed.restrict_work_hosts
+                                {
+                                    parsed.allowed_work_hosts = default_allowed_work_hosts();
+                                }
+                                let validated_work_url = if !parsed.work_url.trim().is_empty() {
+                                    validate_work_url(
                                         &parsed.work_url,
                                         &parsed.allowed_work_hosts,
-                                    ) {
-                                        parsed.work_url = valid_url.to_string();
-                                    } else {
-                                        parsed.work_url = String::new();
-                                    }
+                                        parsed.restrict_work_hosts,
+                                    )
+                                    .ok()
                                 } else {
-                                    parsed.work_url = String::new();
+                                    None
+                                };
+                                parsed.work_url = validated_work_url
+                                    .as_ref()
+                                    .map(url::Url::to_string)
+                                    .unwrap_or_default();
+                                parsed.work_sites = sanitize_work_sites_for_load(&parsed.work_sites);
+                                if parsed.work_sites.is_empty() {
+                                    if let Some(valid_url) = validated_work_url {
+                                        let host_name = default_work_site_name_for_url(&valid_url);
+                                        parsed.work_sites.push(WorkSite {
+                                            id: "site-1".to_string(),
+                                            name: host_name,
+                                            url: parsed.work_url.clone(),
+                                        });
+                                    }
                                 }
                                 parsed.camera_source = match parsed
                                     .camera_source
@@ -576,6 +612,28 @@ pub fn validate_github_repo(raw: &str) -> Result<String, String> {
     Ok(format!("{owner}/{repo}"))
 }
 
+fn is_valid_public_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return false;
+        }
+    }
+    let tld = labels.last().copied().unwrap_or("");
+    tld.len() >= 2 && !tld.chars().all(|c| c.is_ascii_digit())
+}
+
 fn is_valid_allowed_host(host: &str) -> bool {
     const PUBLIC_TWO_LABEL_SUFFIXES: &[&str] = &[
         "co.th", "or.th", "ac.th", "go.th", "in.th", "co.uk", "org.uk", "com.au", "co.jp",
@@ -597,38 +655,32 @@ fn is_valid_allowed_host(host: &str) -> bool {
     if ip_candidate.parse::<IpAddr>().is_ok() {
         return false;
     }
-    if !host.contains('.') || PUBLIC_TWO_LABEL_SUFFIXES.contains(&host) {
+    if PUBLIC_TWO_LABEL_SUFFIXES.contains(&host) {
         return false;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    for label in &labels {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return false;
+    is_valid_public_hostname(host)
+}
+
+fn clean_allowed_hosts(hosts: &[String]) -> Vec<String> {
+    let mut cleaned = Vec::new();
+    for raw in hosts {
+        let candidate = raw
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if is_valid_allowed_host(&candidate) && !cleaned.contains(&candidate) {
+            cleaned.push(candidate);
+            if cleaned.len() >= MAX_ALLOWED_WORK_HOSTS {
+                break;
+            }
         }
     }
-    let tld = labels.last().copied().unwrap_or("");
-    tld.len() >= 2 && !tld.chars().all(|c| c.is_ascii_digit())
+    cleaned
 }
 
 fn sanitize_allowed_hosts(hosts: &[String]) -> Vec<String> {
-    let cleaned: Vec<String> = hosts
-        .iter()
-        .map(|h| {
-            h.trim()
-                .trim_start_matches('.')
-                .trim_end_matches('.')
-                .to_ascii_lowercase()
-        })
-        .filter(|h| is_valid_allowed_host(h))
-        .collect();
+    let cleaned = clean_allowed_hosts(hosts);
     if cleaned.is_empty() {
         default_allowed_work_hosts()
     } else {
@@ -636,13 +688,179 @@ fn sanitize_allowed_hosts(hosts: &[String]) -> Vec<String> {
     }
 }
 
-pub fn validate_work_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url, String> {
+pub fn parse_allowed_host(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || raw.chars().any(|c| c.is_control()) {
+        return Err("รูปแบบโดเมนที่อนุญาตไม่ถูกต้อง".to_string());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let candidate = if lowered.contains("://") {
+        if !lowered.starts_with("https://") {
+            return Err("โดเมนที่อนุญาตต้องเป็นชื่อโดเมนหรือ https:// เท่านั้น".to_string());
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| format!("รูปแบบโดเมนหรือ URL ไม่ถูกต้อง: '{trimmed}'"))?;
+        if parsed.scheme() != "https" {
+            return Err("โดเมนที่อนุญาตต้องเป็นชื่อโดเมนหรือ https:// เท่านั้น".to_string());
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err("ไม่อนุญาตให้ใส่ username/password ในโดเมนที่อนุญาต".to_string());
+        }
+        let Some(host_raw) = parsed.host_str() else {
+            return Err(format!("ไม่พบชื่อโฮสต์ใน '{trimmed}'"));
+        };
+        host_raw
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    } else {
+        lowered
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_string()
+    };
+
+    if !is_valid_allowed_host(&candidate) {
+        return Err(format!(
+            "โดเมน '{trimmed}' ไม่ถูกต้องหรือไม่ปลอดภัย (ห้ามใช้ wildcard, IP, localhost หรือ TLD สาธารณะ)"
+        ));
+    }
+    Ok(candidate)
+}
+
+pub fn validate_allowed_hosts_list(hosts: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for raw in hosts {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let host = parse_allowed_host(raw)?;
+        if !out.contains(&host) {
+            if out.len() >= MAX_ALLOWED_WORK_HOSTS {
+                return Err(format!(
+                    "ระบุโดเมนที่อนุญาตได้สูงสุด {MAX_ALLOWED_WORK_HOSTS} รายการ"
+                ));
+            }
+            out.push(host);
+        }
+    }
+    Ok(out)
+}
+
+fn default_work_site_name_for_url(parsed: &url::Url) -> String {
+    let host = parsed
+        .host_str()
+        .unwrap_or("work")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let capped: String = host.chars().take(MAX_WORK_SITE_NAME_CHARS).collect();
+    if capped.is_empty() {
+        "work".to_string()
+    } else {
+        capped
+    }
+}
+
+fn normalize_work_site_id(
+    raw: &str,
+    used_ids: &mut std::collections::HashSet<String>,
+) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if !cleaned.is_empty() && used_ids.insert(cleaned.clone()) {
+        return cleaned;
+    }
+    let mut counter = 1usize;
+    loop {
+        let candidate = format!("site-{counter}");
+        if used_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn normalize_work_site(
+    site: &WorkSite,
+    used_ids: &mut std::collections::HashSet<String>,
+) -> Result<WorkSite, String> {
+    let parsed = validate_work_url(&site.url, &[], false)?;
+    let cleaned_name: String = site
+        .name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_WORK_SITE_NAME_CHARS)
+        .collect();
+    let name = if cleaned_name.is_empty() {
+        default_work_site_name_for_url(&parsed)
+    } else {
+        cleaned_name
+    };
+    let id = normalize_work_site_id(&site.id, used_ids);
+    Ok(WorkSite {
+        id,
+        name,
+        url: parsed.to_string(),
+    })
+}
+
+pub fn validate_work_sites(sites: &[WorkSite]) -> Result<Vec<WorkSite>, String> {
+    if sites.len() > MAX_WORK_SITES {
+        return Err(format!(
+            "บันทึกเว็บงานได้สูงสุด {MAX_WORK_SITES} รายการ"
+        ));
+    }
+    let mut out = Vec::with_capacity(sites.len());
+    let mut used_ids = std::collections::HashSet::with_capacity(sites.len());
+    for site in sites {
+        out.push(normalize_work_site(site, &mut used_ids)?);
+    }
+    Ok(out)
+}
+
+fn sanitize_work_sites_for_load(sites: &[WorkSite]) -> Vec<WorkSite> {
+    let mut out = Vec::new();
+    let mut used_ids = std::collections::HashSet::new();
+    for site in sites {
+        if out.len() >= MAX_WORK_SITES {
+            break;
+        }
+        if let Ok(valid) = normalize_work_site(site, &mut used_ids) {
+            out.push(valid);
+        }
+    }
+    out
+}
+
+pub fn validate_work_url(
+    raw: &str,
+    allowed_hosts: &[String],
+    restrict_hosts: bool,
+) -> Result<url::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || raw.chars().any(|c| c.is_control()) {
         return Err("รูปแบบ URL ของเว็บงานไม่ถูกต้อง".to_string());
     }
+    if raw.len() > MAX_WORK_URL_CHARS {
+        return Err(format!(
+            "URL ของเว็บงานยาวเกิน {MAX_WORK_URL_CHARS} ตัวอักษร"
+        ));
+    }
     let parsed = url::Url::parse(trimmed)
         .map_err(|_| "รูปแบบ URL ของเว็บงานไม่ถูกต้อง".to_string())?;
+    if parsed.as_str().len() > MAX_WORK_URL_CHARS {
+        return Err(format!(
+            "URL ของเว็บงานยาวเกิน {MAX_WORK_URL_CHARS} ตัวอักษร"
+        ));
+    }
     if parsed.scheme() != "https" {
         return Err("เว็บงานต้องเป็น https:// เท่านั้น".to_string());
     }
@@ -664,16 +882,21 @@ pub fn validate_work_url(raw: &str, allowed_hosts: &[String]) -> Result<url::Url
     if ip_candidate.parse::<IpAddr>().is_ok() {
         return Err("ไม่อนุญาตให้ใช้ IP address เป็น URL เว็บงาน".to_string());
     }
+    if !is_valid_public_hostname(&host) {
+        return Err("ชื่อโฮสต์ของเว็บงานไม่ถูกต้อง (ต้องเป็นโดเมนสาธารณะ)".to_string());
+    }
 
-    let allowed = sanitize_allowed_hosts(allowed_hosts);
-    let is_allowed = allowed
-        .iter()
-        .any(|pattern| host == *pattern || host.ends_with(&format!(".{pattern}")));
-    if !is_allowed {
-        return Err(format!(
-            "โดเมน '{host}' ไม่อยู่ในรายการเว็บงานที่อนุญาต ({})",
-            allowed.join(", ")
-        ));
+    if restrict_hosts {
+        let allowed = sanitize_allowed_hosts(allowed_hosts);
+        let is_allowed = allowed
+            .iter()
+            .any(|pattern| host == *pattern || host.ends_with(&format!(".{pattern}")));
+        if !is_allowed {
+            return Err(format!(
+                "โดเมน '{host}' ไม่อยู่ในรายการเว็บงานที่อนุญาต ({})",
+                allowed.join(", ")
+            ));
+        }
     }
 
     Ok(parsed)
@@ -1500,14 +1723,193 @@ mod tests {
     #[test]
     fn validate_work_url_enforces_https_allowlist_and_blocks_userinfo_and_ips() {
         let allowed = default_allowed_work_hosts();
-        assert!(validate_work_url("https://cloudapp.eflowsys.com/cm_login/index", &allowed).is_ok());
-        assert!(validate_work_url("https://sub.cloudapp.eflowsys.com/wms", &allowed).is_ok());
-        assert!(validate_work_url("http://cloudapp.eflowsys.com", &allowed).is_err());
-        assert!(validate_work_url("https://evil.example/phish", &allowed).is_err());
-        assert!(validate_work_url("https://cloudapp.eflowsys.com@evil.example/", &allowed).is_err());
-        assert!(validate_work_url("https://127.0.0.1:8443/", &allowed).is_err());
-        assert!(validate_work_url("https://192.168.1.10/", &allowed).is_err());
-        assert!(validate_work_url("https://localhost/app", &allowed).is_err());
+        // Restrict mode ON: enforces allowlist.
+        assert!(validate_work_url("https://cloudapp.eflowsys.com/cm_login/index", &allowed, true).is_ok());
+        assert!(validate_work_url("https://sub.cloudapp.eflowsys.com/wms", &allowed, true).is_ok());
+        assert!(validate_work_url("http://cloudapp.eflowsys.com", &allowed, true).is_err());
+        assert!(validate_work_url("https://evil.example/phish", &allowed, true).is_err());
+        assert!(validate_work_url("https://cloudapp.eflowsys.com@evil.example/", &allowed, true).is_err());
+        assert!(validate_work_url("https://127.0.0.1:8443/", &allowed, true).is_err());
+        assert!(validate_work_url("https://192.168.1.10/", &allowed, true).is_err());
+        assert!(validate_work_url("https://localhost/app", &allowed, true).is_err());
+
+        // Restrict mode OFF: allows any valid public https:// URL while preserving security invariants.
+        assert!(validate_work_url("https://seller.shopee.co.th/portal/sale", &allowed, false).is_ok());
+        assert!(validate_work_url("https://seller-th.tiktok.com/order", &[], false).is_ok());
+        assert!(validate_work_url("https://cloudapp.eflowsys.com/app", &[], false).is_ok());
+        assert!(validate_work_url("http://seller.shopee.co.th/portal", &[], false).is_err());
+        assert!(validate_work_url("javascript:alert(1)", &[], false).is_err());
+        assert!(validate_work_url("file:///C:/Windows/win.ini", &[], false).is_err());
+        assert!(validate_work_url("https://user:pass@seller.shopee.co.th/", &[], false).is_err());
+        assert!(validate_work_url("https://user@seller.shopee.co.th/", &[], false).is_err());
+        assert!(validate_work_url("https://localhost/app", &[], false).is_err());
+        assert!(validate_work_url("https://sub.localhost/app", &[], false).is_err());
+        assert!(validate_work_url("https://printer.local/status", &[], false).is_err());
+        assert!(validate_work_url("https://intranet/orders", &[], false).is_err());
+        assert!(validate_work_url("https://127.0.0.1/app", &[], false).is_err());
+        assert!(validate_work_url("https://192.168.1.10/app", &[], false).is_err());
+        assert!(validate_work_url("https://[::1]/app", &[], false).is_err());
+        assert!(validate_work_url("https://[2001:db8::1]/app", &[], false).is_err());
+        assert!(validate_work_url("https://foo.123/app", &[], false).is_err());
+        assert!(validate_work_url("https://foo.a/app", &[], false).is_err());
+        assert!(validate_work_url("https://example.com/\nfoo", &[], false).is_err());
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_WORK_URL_CHARS));
+        assert!(validate_work_url(&too_long, &[], false).is_err());
+        // Raw URL <= MAX_WORK_URL_CHARS bytes, but percent-encoded form exceeds MAX_WORK_URL_CHARS.
+        let encoded_too_long = format!("https://example.com/{}", "ก".repeat(300));
+        assert!(encoded_too_long.len() <= MAX_WORK_URL_CHARS);
+        assert!(validate_work_url(&encoded_too_long, &[], false).is_err());
+    }
+
+    #[test]
+    fn parse_allowed_host_and_list_validation() {
+        assert_eq!(
+            parse_allowed_host("  .CloudApp.EflowSys.com. ").unwrap(),
+            "cloudapp.eflowsys.com"
+        );
+        assert_eq!(
+            parse_allowed_host("https://Seller.Shopee.co.th/portal/order").unwrap(),
+            "seller.shopee.co.th"
+        );
+        assert!(parse_allowed_host("").is_err());
+        assert!(parse_allowed_host("http://seller.shopee.co.th").is_err());
+        assert!(parse_allowed_host("ftp://example.com").is_err());
+        assert!(parse_allowed_host("https://user:pass@example.com").is_err());
+        assert!(parse_allowed_host("*.example.com").is_err());
+        assert!(parse_allowed_host("co.th").is_err());
+        assert!(parse_allowed_host("com").is_err());
+        assert!(parse_allowed_host("localhost").is_err());
+        assert!(parse_allowed_host("app.local").is_err());
+        assert!(parse_allowed_host("192.168.1.1").is_err());
+        assert!(parse_allowed_host("example.com\n").is_err());
+
+        let list = validate_allowed_hosts_list(&[
+            "  ".to_string(),
+            "https://CloudApp.EflowSys.com/login".to_string(),
+            "seller.shopee.co.th".to_string(),
+            "cloudapp.eflowsys.com".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            list,
+            vec![
+                "cloudapp.eflowsys.com".to_string(),
+                "seller.shopee.co.th".to_string(),
+            ]
+        );
+
+        let too_many: Vec<String> = (0..=MAX_ALLOWED_WORK_HOSTS)
+            .map(|i| format!("site{i}.example.com"))
+            .collect();
+        assert!(validate_allowed_hosts_list(&too_many).is_err());
+    }
+
+    #[test]
+    fn validate_work_sites_normalizes_ids_names_urls_and_enforces_limits() {
+        let sites = vec![
+            WorkSite {
+                id: " eflow!@# ".to_string(),
+                name: "  EFLOW\nWMS  ".to_string(),
+                url: "https://cloudapp.eflowsys.com/cm_login/index".to_string(),
+            },
+            WorkSite {
+                id: "eflow".to_string(), // duplicate after cleaning -> gets site-1
+                name: "   ".to_string(), // empty -> defaults to host
+                url: "https://seller.shopee.co.th".to_string(),
+            },
+            WorkSite {
+                id: String::new(),
+                name: "ก".repeat(MAX_WORK_SITE_NAME_CHARS + 10),
+                url: "https://seller-th.tiktok.com/order".to_string(),
+            },
+        ];
+
+        let validated = validate_work_sites(&sites).unwrap();
+        assert_eq!(validated.len(), 3);
+        assert_eq!(validated[0].id, "eflow");
+        assert_eq!(validated[0].name, "EFLOWWMS");
+        assert_eq!(validated[0].url, "https://cloudapp.eflowsys.com/cm_login/index");
+        assert_eq!(validated[1].id, "site-1");
+        assert_eq!(validated[1].name, "seller.shopee.co.th");
+        assert_eq!(validated[1].url, "https://seller.shopee.co.th/");
+        assert_eq!(validated[2].id, "site-2");
+        assert_eq!(validated[2].name.chars().count(), MAX_WORK_SITE_NAME_CHARS);
+        assert_eq!(validated[2].url, "https://seller-th.tiktok.com/order");
+
+        // Rejects invalid URL in work sites.
+        assert!(validate_work_sites(&[WorkSite {
+            id: "bad".to_string(),
+            name: "Bad".to_string(),
+            url: "http://example.com".to_string(),
+        }])
+        .is_err());
+
+        // Rejects more than MAX_WORK_SITES.
+        let too_many: Vec<WorkSite> = (0..=MAX_WORK_SITES)
+            .map(|i| WorkSite {
+                id: format!("s-{i}"),
+                name: format!("Site {i}"),
+                url: format!("https://site{i}.example.com/"),
+            })
+            .collect();
+        assert!(validate_work_sites(&too_many).is_err());
+    }
+
+    #[test]
+    fn load_from_paths_migrates_legacy_work_url_and_sanitizes_work_sites() {
+        let root = std::env::temp_dir().join(format!(
+            "packing-cam-cfg-work-mig-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("config");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.json");
+
+        // Legacy config with only workUrl: defaults restrictWorkHosts = false and auto-migrates into workSites.
+        fs::write(
+            &cfg_path,
+            r#"{"workUrl":"https://cloudapp.eflowsys.com/app"}"#,
+        )
+        .unwrap();
+        let legacy = AppConfig::load_from_paths(&cfg_dir, &data_dir);
+        assert!(!legacy.restrict_work_hosts);
+        assert_eq!(legacy.allowed_work_hosts, default_allowed_work_hosts());
+        assert_eq!(legacy.work_url, "https://cloudapp.eflowsys.com/app");
+        assert_eq!(
+            legacy.work_sites,
+            vec![WorkSite {
+                id: "site-1".to_string(),
+                name: "cloudapp.eflowsys.com".to_string(),
+                url: "https://cloudapp.eflowsys.com/app".to_string(),
+            }]
+        );
+
+        // Corrupt workSites entries are ignored safely; restrictWorkHosts=true with empty allowedWorkHosts falls back to defaults.
+        fs::write(
+            &cfg_path,
+            r#"{
+                "restrictWorkHosts": true,
+                "allowedWorkHosts": ["com", "127.0.0.1"],
+                "workUrl": "https://other.example.com/app",
+                "workSites": [
+                    {"id": "ok", "name": "Shopee", "url": "https://seller.shopee.co.th/"},
+                    {"id": "bad", "name": "Bad", "url": "http://insecure.example.com/"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let restricted = AppConfig::load_from_paths(&cfg_dir, &data_dir);
+        assert!(restricted.restrict_work_hosts);
+        assert_eq!(restricted.allowed_work_hosts, default_allowed_work_hosts());
+        assert_eq!(restricted.work_url, ""); // cleared because not in default allowed_work_hosts
+        assert_eq!(restricted.work_sites.len(), 1); // bookmarks kept via base HTTPS rules
+        assert_eq!(restricted.work_sites[0].id, "ok");
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

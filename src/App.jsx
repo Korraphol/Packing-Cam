@@ -20,6 +20,7 @@ import {
   listNativeCameras,
   listVideoDates,
   listVideos,
+  setWorkSiteSettings as persistWorkSiteSettings,
   setWorkUrl as persistWorkUrl,
   startNativeCamera,
   startNativeRecording,
@@ -1085,6 +1086,15 @@ export default function App() {
     return saved
   }
 
+  async function handleSaveWorkSiteSettings(payload) {
+    const next = await persistWorkSiteSettings(payload)
+    setRuntimeInfo(next)
+    const saved = next.workUrl || ''
+    setWorkUrl(saved)
+    clearWorkUrl()
+    return next
+  }
+
   function stopRecording() {
     void controller.stopRecordingNow().finally(() => focusScanInput())
   }
@@ -1180,7 +1190,9 @@ export default function App() {
   if (cameraState === 'error') statusText = 'กล้องไม่พร้อม'
   if (recording) statusText = `${statusText} · ${elapsedText}`
 
-  const allowedWorkHosts = runtimeInfo?.allowedWorkHosts?.length
+  const workSites = Array.isArray(runtimeInfo?.workSites) ? runtimeInfo.workSites : []
+  const restrictWorkHosts = Boolean(runtimeInfo?.restrictWorkHosts)
+  const allowedWorkHosts = Array.isArray(runtimeInfo?.allowedWorkHosts)
     ? runtimeInfo.allowedWorkHosts
     : [EFLOW_HOST]
 
@@ -1386,8 +1398,11 @@ export default function App() {
         <div className="view station-view" hidden={view !== 'station'}>
           <BrowserPanel
             url={workUrl}
+            workSites={workSites}
+            restrictHosts={restrictWorkHosts}
             allowedHosts={allowedWorkHosts}
             hidden={licenseOpen || reportDialog.open || view !== 'station'}
+            onSelectSite={handleSaveWorkUrl}
             onOpenSettings={() => navigate('settings', 'worksite')}
           />
           <CapturePanel
@@ -1496,8 +1511,11 @@ export default function App() {
               runtimeInfo={runtimeInfo}
               onRuntimeInfo={setRuntimeInfo}
               workUrl={workUrl}
+              workSites={workSites}
+              restrictWorkHosts={restrictWorkHosts}
               allowedWorkHosts={allowedWorkHosts}
-              onSaveWorkUrl={handleSaveWorkUrl}
+              onSaveWorkSiteSettings={handleSaveWorkSiteSettings}
+              onSelectWorkUrl={handleSaveWorkUrl}
               onVideoDirChanged={() => refreshAllLists({ silent: false, preserveCount: false })}
               onOpenedExternal={handleOpenedExternal}
               onOpenLicense={() => setLicenseOpen(true)}
